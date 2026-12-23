@@ -1,0 +1,510 @@
+//! Chargement, génération par défaut et validation de `config.json`.
+
+use crate::safety;
+use crate::win_utils;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+pub const DEFAULT_HIGH_PERF_PLAN_GUID: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+
+/// Catégorie de ressource principalement libérée par la fermeture d'un processus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResourceCategory {
+    Ram,
+    Cpu,
+    Gpu,
+}
+
+impl fmt::Display for ResourceCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ResourceCategory::Ram => write!(f, "ram"),
+            ResourceCategory::Cpu => write!(f, "cpu"),
+            ResourceCategory::Gpu => write!(f, "gpu"),
+        }
+    }
+}
+
+/// Règle de fermeture d'une application user-space autorisée.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessRule {
+    pub name: String,
+    pub category: ResourceCategory,
+    pub enabled: bool,
+    #[serde(default)]
+    pub force_kill: bool,
+    #[serde(default)]
+    pub relaunch_on_exit: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Règle d'arrêt d'un service Windows non essentiel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceRule {
+    pub name: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Configuration complète de `gamemode-rs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default = "default_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_start_delay_secs")]
+    pub start_delay_secs: u64,
+    #[serde(default = "default_stop_grace_secs")]
+    pub stop_grace_secs: u64,
+    #[serde(default = "default_graceful_timeout_secs")]
+    pub graceful_timeout_secs: u64,
+    #[serde(default = "default_watch_processes")]
+    pub watch_processes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub manage_power_plan: bool,
+    #[serde(default = "default_power_plan_guid")]
+    pub game_power_plan_guid: String,
+    #[serde(default)]
+    pub kill_processes: Vec<ProcessRule>,
+    #[serde(default)]
+    pub stop_services: Vec<ServiceRule>,
+}
+
+fn default_poll_interval_secs() -> u64 {
+    2
+}
+fn default_start_delay_secs() -> u64 {
+    3
+}
+fn default_stop_grace_secs() -> u64 {
+    10
+}
+fn default_graceful_timeout_secs() -> u64 {
+    3
+}
+fn default_true() -> bool {
+    true
+}
+fn default_power_plan_guid() -> String {
+    DEFAULT_HIGH_PERF_PLAN_GUID.to_string()
+}
+fn default_watch_processes() -> Vec<String> {
+    vec!["VALORANT-Win64-Shipping.exe".to_string()]
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            poll_interval_secs: default_poll_interval_secs(),
+            start_delay_secs: default_start_delay_secs(),
+            stop_grace_secs: default_stop_grace_secs(),
+            graceful_timeout_secs: default_graceful_timeout_secs(),
+            watch_processes: default_watch_processes(),
+            manage_power_plan: true,
+            game_power_plan_guid: default_power_plan_guid(),
+            kill_processes: vec![
+                // Activés par défaut (faible risque, utiles à fermer en jeu)
+                ProcessRule {
+                    name: "Widgets.exe".to_string(),
+                    category: ResourceCategory::Gpu,
+                    enabled: true,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Widgets Windows 11 (utilise WebView2, RAM et GPU).".to_string(),
+                },
+                ProcessRule {
+                    name: "WidgetService.exe".to_string(),
+                    category: ResourceCategory::Ram,
+                    enabled: true,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Service compagnon des Widgets Windows 11.".to_string(),
+                },
+                // Désactivés par défaut : l'utilisateur choisit ce qu'il accepte de fermer
+                ProcessRule {
+                    name: "chrome.exe".to_string(),
+                    category: ResourceCategory::Gpu,
+                    enabled: false,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Google Chrome : forte consommation RAM/VRAM/GPU si onglets ouverts. Désactivé par défaut pour éviter toute perte de travail.".to_string(),
+                },
+                ProcessRule {
+                    name: "msedge.exe".to_string(),
+                    category: ResourceCategory::Gpu,
+                    enabled: false,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Microsoft Edge : forte consommation RAM/VRAM/GPU. Désactivé par défaut.".to_string(),
+                },
+                ProcessRule {
+                    name: "brave.exe".to_string(),
+                    category: ResourceCategory::Gpu,
+                    enabled: false,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Brave Browser : consommation RAM/VRAM/GPU. Désactivé par défaut.".to_string(),
+                },
+                ProcessRule {
+                    name: "firefox.exe".to_string(),
+                    category: ResourceCategory::Gpu,
+                    enabled: false,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Mozilla Firefox : consommation RAM/VRAM/GPU. Désactivé par défaut.".to_string(),
+                },
+                ProcessRule {
+                    name: "Discord.exe".to_string(),
+                    category: ResourceCategory::Gpu,
+                    enabled: false,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Discord (Electron) : consomme RAM/GPU. Laissez désactivé si vous utilisez le vocal en jeu.".to_string(),
+                },
+                ProcessRule {
+                    name: "Spotify.exe".to_string(),
+                    category: ResourceCategory::Ram,
+                    enabled: false,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Spotify : consomme RAM et accélération matérielle. Désactivé par défaut.".to_string(),
+                },
+                ProcessRule {
+                    name: "msedgewebview2.exe".to_string(),
+                    category: ResourceCategory::Gpu,
+                    enabled: false,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Processus WebView2 partagé par plusieurs applis (Teams, Widgets, etc.). Activez avec prudence.".to_string(),
+                },
+                ProcessRule {
+                    name: "PhoneExperienceHost.exe".to_string(),
+                    category: ResourceCategory::Ram,
+                    enabled: false,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Application Mobile connecté (Phone Link). Désactivé par défaut.".to_string(),
+                },
+                ProcessRule {
+                    name: "CrossDeviceService.exe".to_string(),
+                    category: ResourceCategory::Ram,
+                    enabled: false,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Service d'appareils associés Windows 11. Désactivé par défaut.".to_string(),
+                },
+                ProcessRule {
+                    name: "wallpaper64.exe".to_string(),
+                    category: ResourceCategory::Gpu,
+                    enabled: false,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Wallpaper Engine (64-bit) : libère de la VRAM et de la charge GPU 3D. Désactivé par défaut.".to_string(),
+                },
+                ProcessRule {
+                    name: "wallpaper32.exe".to_string(),
+                    category: ResourceCategory::Gpu,
+                    enabled: false,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Wallpaper Engine (32-bit) : libère de la VRAM et de la charge GPU 3D. Désactivé par défaut.".to_string(),
+                },
+            ],
+            stop_services: vec![
+                ServiceRule {
+                    name: "DiagTrack".to_string(),
+                    enabled: true,
+                    note: "Télémétrie et expériences utilisateur connectées (CPU/I/O en arrière-plan).".to_string(),
+                },
+                ServiceRule {
+                    name: "MapsBroker".to_string(),
+                    enabled: true,
+                    note: "Gestionnaire des cartes téléchargées.".to_string(),
+                },
+                ServiceRule {
+                    name: "WSearch".to_string(),
+                    enabled: true,
+                    note: "Indexation Windows Search (réduit l'I/O disque et le CPU).".to_string(),
+                },
+                ServiceRule {
+                    name: "SysMain".to_string(),
+                    enabled: true,
+                    note: "Superfetch / préchargement mémoire (réduit l'activité disque/RAM).".to_string(),
+                },
+                ServiceRule {
+                    name: "Spooler".to_string(),
+                    enabled: false,
+                    note: "Spouleur d'impression : désactivé par défaut (activez seulement si vous n'imprimez pas).".to_string(),
+                },
+            ],
+        }
+    }
+}
+
+/// Entrée de `config.json` ignorée par la denylist de sécurité ou par `watch_processes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedEntry {
+    pub name: String,
+    pub reason: String,
+}
+
+/// Rapport d'audit de sécurité retourné après validation de la configuration.
+#[derive(Debug, Default, Clone)]
+pub struct ValidationReport {
+    pub blocked_processes: Vec<BlockedEntry>,
+    pub blocked_services: Vec<BlockedEntry>,
+}
+
+impl ValidationReport {
+    pub fn print_warnings(&self) {
+        for entry in &self.blocked_processes {
+            eprintln!(
+                "[SECURITE] Processus '{}' bloqué dans config.json ({}).",
+                entry.name, entry.reason
+            );
+        }
+        for entry in &self.blocked_services {
+            eprintln!(
+                "[SECURITE] Service '{}' bloqué dans config.json ({}).",
+                entry.name, entry.reason
+            );
+        }
+    }
+}
+
+impl Config {
+    /// Valide la cohérence de la configuration et signale les entrées bloquées par la denylist.
+    /// Les entrées en denylist ne font pas échouer le chargement : elles restent simplement
+    /// ignorées de manière inconditionnelle à l'exécution.
+    pub fn validate(&self) -> Result<ValidationReport, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut report = ValidationReport::default();
+
+        if self.poll_interval_secs == 0 {
+            errors.push("poll_interval_secs doit être >= 1 seconde.".to_string());
+        }
+
+        if self.manage_power_plan && !win_utils::is_valid_guid(&self.game_power_plan_guid) {
+            errors.push(format!(
+                "game_power_plan_guid invalide : '{}' (format UUID attendu).",
+                self.game_power_plan_guid
+            ));
+        }
+
+        for watched in &self.watch_processes {
+            if watched.trim().is_empty() {
+                errors.push("watch_processes contient une entrée vide.".to_string());
+            }
+        }
+
+        for rule in &self.kill_processes {
+            if rule.name.trim().is_empty() {
+                errors.push("kill_processes contient une entrée avec un nom vide.".to_string());
+                continue;
+            }
+            if let Some(reason) = safety::denylist_reason_process(&rule.name) {
+                report.blocked_processes.push(BlockedEntry {
+                    name: rule.name.clone(),
+                    reason: reason.to_string(),
+                });
+            } else if safety::is_watched_process(&rule.name, &self.watch_processes) {
+                report.blocked_processes.push(BlockedEntry {
+                    name: rule.name.clone(),
+                    reason: "présent dans watch_processes (jeu surveillé)".to_string(),
+                });
+            }
+        }
+
+        for rule in &self.stop_services {
+            if rule.name.trim().is_empty() {
+                errors.push("stop_services contient une entrée avec un nom vide.".to_string());
+                continue;
+            }
+            if let Some(reason) = safety::denylist_reason_service(&rule.name) {
+                report.blocked_services.push(BlockedEntry {
+                    name: rule.name.clone(),
+                    reason: reason.to_string(),
+                });
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(report)
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Charge et valide un fichier `config.json`.
+    pub fn load_from_path(path: &Path) -> Result<(Self, ValidationReport), String> {
+        let content = fs::read_to_string(path).map_err(|e| {
+            format!(
+                "Impossible de lire '{}' : {e}. Lancez --init-config pour générer une configuration par défaut.",
+                path.display()
+            )
+        })?;
+        let config: Config = serde_json::from_str(&content)
+            .map_err(|e| format!("JSON invalide dans '{}' : {e}", path.display()))?;
+        let report = config.validate().map_err(|errs| {
+            format!(
+                "Configuration invalide dans '{}' :\n  - {}",
+                path.display(),
+                errs.join("\n  - ")
+            )
+        })?;
+        Ok((config, report))
+    }
+}
+
+/// Génère le fichier `config.json` par défaut sans écraser l'existant sauf si `force == true`.
+pub fn init_config_file(path: &Path, force: bool) -> Result<(), String> {
+    if path.exists() && !force {
+        return Err(format!(
+            "Le fichier '{}' existe déjà. Utilisez --force pour l'écraser.",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Impossible de créer le dossier '{}' : {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let json = serde_json::to_string_pretty(&Config::default())
+        .map_err(|e| format!("Erreur de sérialisation JSON : {e}"))?;
+    fs::write(path, format!("{json}\n"))
+        .map_err(|e| format!("Impossible d'écrire '{}' : {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_config_path(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "gamemode_rs_cfg_{label}_{}_{nanos}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn default_config_is_valid_and_matches_spec() {
+        let cfg = Config::default();
+        let report = cfg.validate().expect("default config must be valid");
+        assert!(report.blocked_processes.is_empty());
+        assert!(report.blocked_services.is_empty());
+
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.start_delay_secs, 3);
+        assert_eq!(parsed.stop_grace_secs, 10);
+        assert_eq!(parsed.graceful_timeout_secs, 3);
+        assert_eq!(parsed.watch_processes, vec!["VALORANT-Win64-Shipping.exe"]);
+        assert_eq!(parsed.game_power_plan_guid, DEFAULT_HIGH_PERF_PLAN_GUID);
+
+        let enabled_procs: Vec<&str> = parsed
+            .kill_processes
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(enabled_procs, vec!["Widgets.exe", "WidgetService.exe"]);
+        assert!(parsed.kill_processes.iter().all(|p| !p.force_kill));
+
+        let enabled_svcs: Vec<&str> = parsed
+            .stop_services
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(enabled_svcs, vec!["DiagTrack", "MapsBroker", "WSearch", "SysMain"]);
+
+        let spooler = parsed
+            .stop_services
+            .iter()
+            .find(|s| s.name == "Spooler")
+            .unwrap();
+        assert!(!spooler.enabled);
+    }
+
+    #[test]
+    fn reports_denylist_and_watched_conflicts_without_crashing() {
+        let mut cfg = Config::default();
+        cfg.watch_processes.push("MyGame.exe".to_string());
+        cfg.kill_processes.push(ProcessRule {
+            name: "MsMpEng.exe".to_string(),
+            category: ResourceCategory::Cpu,
+            enabled: true,
+            force_kill: true,
+            relaunch_on_exit: false,
+            note: "test".to_string(),
+        });
+        cfg.kill_processes.push(ProcessRule {
+            name: "mygame".to_string(),
+            category: ResourceCategory::Gpu,
+            enabled: true,
+            force_kill: false,
+            relaunch_on_exit: false,
+            note: "test".to_string(),
+        });
+        cfg.stop_services.push(ServiceRule {
+            name: "WinDefend".to_string(),
+            enabled: true,
+            note: "test".to_string(),
+        });
+
+        let report = cfg.validate().expect("should still load with warnings");
+        assert_eq!(report.blocked_processes.len(), 2);
+        assert_eq!(report.blocked_services.len(), 1);
+    }
+
+    #[test]
+    fn rejects_invalid_config_fields() {
+        let mut cfg = Config::default();
+        cfg.poll_interval_secs = 0;
+        cfg.game_power_plan_guid = "bad-guid".to_string();
+        cfg.watch_processes.push("  ".to_string());
+        cfg.kill_processes.push(ProcessRule {
+            name: "".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: true,
+            force_kill: false,
+            relaunch_on_exit: false,
+            note: String::new(),
+        });
+
+        let errs = cfg.validate().unwrap_err();
+        assert_eq!(errs.len(), 4);
+    }
+
+    #[test]
+    fn init_config_respects_force_flag() {
+        let path = temp_config_path("init");
+        let _ = fs::remove_file(&path);
+
+        init_config_file(&path, false).expect("initial creation should succeed");
+        assert!(path.exists());
+
+        let err = init_config_file(&path, false);
+        assert!(err.is_err(), "should refuse to overwrite without --force");
+
+        init_config_file(&path, true).expect("overwrite with --force should succeed");
+        let (loaded, _) = Config::load_from_path(&path).expect("generated config should parse");
+        assert_eq!(loaded.poll_interval_secs, 2);
+
+        let _ = fs::remove_file(&path);
+    }
+}

@@ -1,0 +1,424 @@
+//! Persistance atomique de `state.json` et mécanisme de rollback partiel/complet.
+
+use crate::win_utils;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Processus à relancer automatiquement lors de la restauration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelaunchEntry {
+    pub name: String,
+    pub executable_path: String,
+}
+
+/// État persistant d'une session d'optimisation active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionState {
+    pub created_at_unix: u64,
+    pub updated_at_unix: u64,
+    pub reason: String,
+    #[serde(default)]
+    pub stopped_services: Vec<String>,
+    #[serde(default)]
+    pub original_power_plan_guid: Option<String>,
+    #[serde(default)]
+    pub relaunch_processes: Vec<RelaunchEntry>,
+}
+
+impl SessionState {
+    pub fn new(reason: impl Into<String>) -> Self {
+        let now = win_utils::unix_timestamp_secs();
+        Self {
+            created_at_unix: now,
+            updated_at_unix: now,
+            reason: reason.into(),
+            stopped_services: Vec::new(),
+            original_power_plan_guid: None,
+            relaunch_processes: Vec::new(),
+        }
+    }
+
+    pub fn touch(&mut self) {
+        self.updated_at_unix = win_utils::unix_timestamp_secs();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stopped_services.is_empty()
+            && self.original_power_plan_guid.is_none()
+            && self.relaunch_processes.is_empty()
+    }
+}
+
+/// Détail d'un échec lors de la restauration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreFailure {
+    pub kind: &'static str,
+    pub target: String,
+    pub error: String,
+}
+
+/// Résumé d'une opération de restauration depuis `state.json`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub services_restored: usize,
+    pub power_plan_restored: bool,
+    pub processes_relaunched: usize,
+    pub failures: Vec<RestoreFailure>,
+    pub state_file_removed: bool,
+}
+
+impl RestoreReport {
+    pub fn print_summary(&self) {
+        println!(
+            "[RESTAURATION] Services relancés : {}, Plan d'alimentation restauré : {}, Processus relancés : {}.",
+            self.services_restored,
+            if self.power_plan_restored { "oui" } else { "non" },
+            self.processes_relaunched
+        );
+        if self.failures.is_empty() {
+            if self.state_file_removed {
+                println!("[RESTAURATION] État complet restauré ; state.json supprimé.");
+            }
+        } else {
+            eprintln!(
+                "[RESTAURATION] {} échec(s) ; les éléments restants sont conservés dans state.json :",
+                self.failures.len()
+            );
+            for failure in &self.failures {
+                eprintln!(
+                    "  - [{}] {} : {}",
+                    failure.kind, failure.target, failure.error
+                );
+            }
+        }
+    }
+}
+
+/// Abstraction de restauration système permettant de tester le rollback sans modifier l'OS.
+pub trait SystemRestorer {
+    fn start_service(&self, service_name: &str) -> Result<(), String>;
+    fn set_power_plan(&self, guid: &str) -> Result<(), String>;
+    fn relaunch_process(&self, entry: &RelaunchEntry) -> Result<(), String>;
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state.json".to_string());
+    let temp_name = format!("{file_name}.tmp.{}", std::process::id());
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
+        _ => PathBuf::from(temp_name),
+    }
+}
+
+/// Écrit `state.json` de manière atomique : fichier temporaire + `sync_all()` + `rename()`.
+pub fn save_atomic(path: &Path, state: &SessionState) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Impossible de créer le dossier '{}' : {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("Erreur de sérialisation de state.json : {e}"))?;
+    let tmp_path = temp_path_for(path);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Impossible d'écrire le fichier temporaire '{}' : {e}",
+            tmp_path.display()
+        ));
+    }
+
+    // Sous Windows, fs::rename remplace déjà un fichier existant via MoveFileExW(REPLACE_EXISTING)
+    // depuis Rust 1.x sur NTFS ; on nettoie le fichier temporaire en cas d'échec.
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Impossible de renommer '{}' vers '{}' : {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Charge `state.json` s'il existe.
+pub fn load(path: &Path) -> Result<Option<SessionState>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Impossible de lire '{}' : {e}", path.display()))?;
+    let state: SessionState = serde_json::from_str(&content)
+        .map_err(|e| format!("JSON invalide dans '{}' : {e}", path.display()))?;
+    Ok(Some(state))
+}
+
+/// Supprime `state.json` s'il existe.
+pub fn remove_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Impossible de supprimer '{}' : {e}", path.display())),
+    }
+}
+
+/// Restaure tous les éléments enregistrés dans `state.json`.
+///
+/// - Si toutes les restaurations réussissent, supprime `state.json`.
+/// - Sinon, ne conserve dans `state.json` que les éléments en échec et retourne les erreurs.
+pub fn restore_from_state(
+    state_path: &Path,
+    restorer: &dyn SystemRestorer,
+    verbose: bool,
+) -> Result<Option<RestoreReport>, String> {
+    let Some(state) = load(state_path)? else {
+        return Ok(None);
+    };
+
+    let mut report = RestoreReport::default();
+    let mut remaining = SessionState {
+        created_at_unix: state.created_at_unix,
+        updated_at_unix: win_utils::unix_timestamp_secs(),
+        reason: state.reason,
+        stopped_services: Vec::new(),
+        original_power_plan_guid: None,
+        relaunch_processes: Vec::new(),
+    };
+
+    // 1. Plan d'alimentation
+    if let Some(guid) = state.original_power_plan_guid {
+        if verbose {
+            println!("[VERBOSE] Restauration du plan d'alimentation : {guid}");
+        }
+        match restorer.set_power_plan(&guid) {
+            Ok(()) => report.power_plan_restored = true,
+            Err(error) => {
+                report.failures.push(RestoreFailure {
+                    kind: "power_plan",
+                    target: guid.clone(),
+                    error,
+                });
+                remaining.original_power_plan_guid = Some(guid);
+            }
+        }
+    }
+
+    // 2. Services arrêtés par l'outil
+    for service in state.stopped_services {
+        if verbose {
+            println!("[VERBOSE] Redémarrage du service : {service}");
+        }
+        match restorer.start_service(&service) {
+            Ok(()) => report.services_restored += 1,
+            Err(error) => {
+                report.failures.push(RestoreFailure {
+                    kind: "service",
+                    target: service.clone(),
+                    error,
+                });
+                remaining.stopped_services.push(service);
+            }
+        }
+    }
+
+    // 3. Processus à relancer
+    for entry in state.relaunch_processes {
+        if verbose {
+            println!(
+                "[VERBOSE] Relance du processus : {} ({})",
+                entry.name, entry.executable_path
+            );
+        }
+        match restorer.relaunch_process(&entry) {
+            Ok(()) => report.processes_relaunched += 1,
+            Err(error) => {
+                report.failures.push(RestoreFailure {
+                    kind: "process",
+                    target: entry.name.clone(),
+                    error,
+                });
+                remaining.relaunch_processes.push(entry);
+            }
+        }
+    }
+
+    if remaining.is_empty() {
+        remove_if_exists(state_path)?;
+        report.state_file_removed = true;
+    } else {
+        save_atomic(state_path, &remaining)?;
+        report.state_file_removed = false;
+    }
+
+    Ok(Some(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    struct MockRestorer {
+        fail_services: HashSet<String>,
+        fail_power: bool,
+        fail_processes: HashSet<String>,
+    }
+
+    impl SystemRestorer for MockRestorer {
+        fn start_service(&self, service_name: &str) -> Result<(), String> {
+            if self.fail_services.contains(service_name) {
+                Err("accès refusé simulé".to_string())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_power_plan(&self, _guid: &str) -> Result<(), String> {
+            if self.fail_power {
+                Err("powercfg erreur simulée".to_string())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn relaunch_process(&self, entry: &RelaunchEntry) -> Result<(), String> {
+            if self.fail_processes.contains(&entry.name) {
+                Err("binaire introuvable simulé".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn temp_state_path(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "gamemode_rs_state_{label}_{}_{nanos}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn atomic_save_and_load_round_trip() {
+        let path = temp_state_path("roundtrip");
+        let tmp_path = temp_path_for(&path);
+        let mut state = SessionState::new("test");
+        state.stopped_services = vec!["DiagTrack".to_string(), "SysMain".to_string()];
+        state.original_power_plan_guid =
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e".to_string());
+        state.relaunch_processes = vec![RelaunchEntry {
+            name: "Spotify.exe".to_string(),
+            executable_path: r"C:\Apps\Spotify.exe".to_string(),
+        }];
+
+        save_atomic(&path, &state).unwrap();
+        assert!(path.exists());
+        assert!(!tmp_path.exists(), "le fichier temporaire doit être renommé");
+
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded, state);
+
+        remove_if_exists(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn full_restore_deletes_state_file() {
+        let path = temp_state_path("full");
+        let mut state = SessionState::new("Steam 730");
+        state.stopped_services = vec!["DiagTrack".to_string()];
+        state.original_power_plan_guid =
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e".to_string());
+        state.relaunch_processes = vec![RelaunchEntry {
+            name: "Discord.exe".to_string(),
+            executable_path: r"C:\Apps\Discord.exe".to_string(),
+        }];
+        save_atomic(&path, &state).unwrap();
+
+        let restorer = MockRestorer {
+            fail_services: HashSet::new(),
+            fail_power: false,
+            fail_processes: HashSet::new(),
+        };
+        let report = restore_from_state(&path, &restorer, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.services_restored, 1);
+        assert!(report.power_plan_restored);
+        assert_eq!(report.processes_relaunched, 1);
+        assert!(report.failures.is_empty());
+        assert!(report.state_file_removed);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn partial_restore_keeps_only_failed_items_then_cleans_up_on_retry() {
+        let path = temp_state_path("partial");
+        let mut state = SessionState::new("Valorant");
+        state.stopped_services = vec!["DiagTrack".to_string(), "WSearch".to_string()];
+        state.original_power_plan_guid =
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e".to_string());
+        state.relaunch_processes = vec![RelaunchEntry {
+            name: "Spotify.exe".to_string(),
+            executable_path: r"C:\Apps\Spotify.exe".to_string(),
+        }];
+        save_atomic(&path, &state).unwrap();
+
+        let failing_restorer = MockRestorer {
+            fail_services: HashSet::from(["WSearch".to_string()]),
+            fail_power: false,
+            fail_processes: HashSet::from(["Spotify.exe".to_string()]),
+        };
+        let report = restore_from_state(&path, &failing_restorer, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.services_restored, 1);
+        assert!(report.power_plan_restored);
+        assert_eq!(report.processes_relaunched, 0);
+        assert_eq!(report.failures.len(), 2);
+        assert!(!report.state_file_removed);
+
+        let remaining = load(&path).unwrap().unwrap();
+        assert_eq!(remaining.stopped_services, vec!["WSearch".to_string()]);
+        assert_eq!(remaining.original_power_plan_guid, None);
+        assert_eq!(remaining.relaunch_processes.len(), 1);
+        assert_eq!(remaining.relaunch_processes[0].name, "Spotify.exe");
+
+        // Second essai : tout réussit et state.json est supprimé
+        let ok_restorer = MockRestorer {
+            fail_services: HashSet::new(),
+            fail_power: false,
+            fail_processes: HashSet::new(),
+        };
+        let retry_report = restore_from_state(&path, &ok_restorer, false)
+            .unwrap()
+            .unwrap();
+        assert!(retry_report.failures.is_empty());
+        assert!(retry_report.state_file_removed);
+        assert!(!path.exists());
+    }
+}

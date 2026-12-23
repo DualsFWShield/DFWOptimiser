@@ -1,0 +1,161 @@
+//! Interface ligne de commande (`clap` derive) et résolution des chemins par défaut.
+
+use clap::{ArgGroup, Parser};
+use std::path::PathBuf;
+
+/// Outil CLI portable et local-first pour optimiser RAM/CPU/VRAM pendant le jeu sous Windows 11.
+#[derive(Debug, Parser)]
+#[command(
+    name = "gamemode-rs",
+    version,
+    about = "Libère RAM, CPU et VRAM pendant qu'un jeu Steam ou Valorant tourne, puis restaure l'état précédent.",
+    group(
+        ArgGroup::new("mode")
+            .args(["watch", "on", "off", "restore", "status", "init_config"])
+            .multiple(false)
+    )
+)]
+pub struct Cli {
+    /// Boucle passive continue de détection Steam + watch_processes (mode par défaut).
+    #[arg(long)]
+    pub watch: bool,
+
+    /// Applique immédiatement l'optimisation (test ou jeu non détecté).
+    #[arg(long)]
+    pub on: bool,
+
+    /// Restaure immédiatement à partir de state.json.
+    #[arg(long)]
+    pub off: bool,
+
+    /// Alias de --off : restaure immédiatement à partir de state.json.
+    #[arg(long)]
+    pub restore: bool,
+
+    /// Simule entièrement l'exécution sans rien fermer, arrêter ni modifier.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Affiche l'élévation admin, le jeu détecté, state.json et un snapshot RAM/CPU/VRAM.
+    #[arg(long)]
+    pub status: bool,
+
+    /// Génère le fichier config.json par défaut s'il n'existe pas déjà.
+    #[arg(long)]
+    pub init_config: bool,
+
+    /// Autorise --init-config à écraser un config.json existant.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Chemin personnalisé vers config.json (défaut : à côté de l'exécutable).
+    #[arg(long, value_name = "CHEMIN")]
+    pub config: Option<PathBuf>,
+
+    /// Affiche les logs détaillés de chaque étape.
+    #[arg(long)]
+    pub verbose: bool,
+
+    /// Masque la fenêtre console sous Windows (utilisé par le démarrage automatique).
+    #[arg(long)]
+    pub hidden: bool,
+}
+
+/// Mode d'exécution résolu depuis les flags CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Watch,
+    On,
+    Restore,
+    Status,
+    InitConfig,
+}
+
+impl Cli {
+    /// Détermine le mode d'exécution.
+    /// - Si `--dry-run` est fourni seul, exécute une simulation ponctuelle (`Mode::On`).
+    /// - Si aucun mode n'est fourni, démarre `Mode::Watch` (mode par défaut).
+    pub fn resolved_mode(&self) -> Mode {
+        if self.init_config {
+            Mode::InitConfig
+        } else if self.status {
+            Mode::Status
+        } else if self.off || self.restore {
+            Mode::Restore
+        } else if self.on {
+            Mode::On
+        } else if self.watch {
+            Mode::Watch
+        } else if self.dry_run {
+            Mode::On
+        } else {
+            Mode::Watch
+        }
+    }
+
+    /// Chemin effectif de `config.json`.
+    pub fn config_path(&self) -> PathBuf {
+        self.config.clone().unwrap_or_else(default_config_path)
+    }
+
+    /// Chemin effectif de `state.json` (toujours stocké à côté de l'exécutable par défaut).
+    pub fn state_path(&self) -> PathBuf {
+        default_state_path()
+    }
+}
+
+/// Dossier de l'exécutable courant, avec repli sur le répertoire de travail.
+pub fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.to_path_buf()))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Chemin par défaut de `config.json` (à côté de l'exécutable).
+pub fn default_config_path() -> PathBuf {
+    exe_dir().join("config.json")
+}
+
+/// Chemin par défaut de `state.json` (à côté de l'exécutable).
+pub fn default_state_path() -> PathBuf {
+    exe_dir().join("state.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_default_and_explicit_modes() {
+        let cli = Cli::try_parse_from(["gamemode-rs"]).unwrap();
+        assert_eq!(cli.resolved_mode(), Mode::Watch);
+        assert!(!cli.dry_run);
+
+        let cli_dry = Cli::try_parse_from(["gamemode-rs", "--dry-run"]).unwrap();
+        assert_eq!(cli_dry.resolved_mode(), Mode::On);
+        assert!(cli_dry.dry_run);
+
+        let cli_watch_dry = Cli::try_parse_from(["gamemode-rs", "--watch", "--dry-run"]).unwrap();
+        assert_eq!(cli_watch_dry.resolved_mode(), Mode::Watch);
+        assert!(cli_watch_dry.dry_run);
+        assert!(!cli_watch_dry.hidden);
+
+        let cli_hidden = Cli::try_parse_from(["gamemode-rs", "--watch", "--hidden"]).unwrap();
+        assert_eq!(cli_hidden.resolved_mode(), Mode::Watch);
+        assert!(cli_hidden.hidden);
+
+        let cli_restore = Cli::try_parse_from(["gamemode-rs", "--restore"]).unwrap();
+        assert_eq!(cli_restore.resolved_mode(), Mode::Restore);
+
+        let cli_off = Cli::try_parse_from(["gamemode-rs", "--off"]).unwrap();
+        assert_eq!(cli_off.resolved_mode(), Mode::Restore);
+    }
+
+    #[test]
+    fn rejects_conflicting_modes() {
+        let err = Cli::try_parse_from(["gamemode-rs", "--on", "--off"]);
+        assert!(err.is_err());
+    }
+}

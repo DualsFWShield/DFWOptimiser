@@ -1,0 +1,386 @@
+//! Télémétrie locale avant / après : RAM, CPU global et VRAM dédiée (PDH ou fallback nvidia-smi).
+
+use crate::win_utils;
+
+/// Instantané local des ressources système.
+#[derive(Debug, Clone, Default)]
+pub struct SystemMetrics {
+    pub ram_total_mb: u64,
+    pub ram_used_mb: u64,
+    pub ram_free_mb: u64,
+    pub cpu_percent: f64,
+    pub vram_used_mb: Option<u64>,
+    pub vram_source: &'static str,
+}
+
+/// Compteurs des actions réellement effectuées lors de l'activation.
+#[derive(Debug, Clone, Default)]
+pub struct ActionCounts {
+    pub processes_ram: usize,
+    pub processes_cpu: usize,
+    pub processes_gpu: usize,
+    pub services_stopped: usize,
+}
+
+impl ActionCounts {
+    pub fn total_processes(&self) -> usize {
+        self.processes_ram + self.processes_cpu + self.processes_gpu
+    }
+}
+
+/// Calcule le pourcentage CPU entre deux échantillons `GetSystemTimes`.
+/// Attention : sous Windows, `kernel` inclut déjà `idle`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn compute_cpu_percent(
+    idle1: u64,
+    kernel1: u64,
+    user1: u64,
+    idle2: u64,
+    kernel2: u64,
+    user2: u64,
+) -> f64 {
+    let idle_delta = idle2.saturating_sub(idle1);
+    let kernel_delta = kernel2.saturating_sub(kernel1);
+    let user_delta = user2.saturating_sub(user1);
+    let total = kernel_delta.saturating_add(user_delta);
+    if total == 0 {
+        return 0.0;
+    }
+    let busy = total.saturating_sub(idle_delta);
+    (busy as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+}
+
+/// Parse la sortie CSV de `nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits`
+/// et retourne la somme de la VRAM utilisée en Mo.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_nvidia_smi_vram_mb(output: &str) -> Option<u64> {
+    let mut total_used = 0u64;
+    let mut found = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(first_col) = trimmed.split(',').next() else {
+            continue;
+        };
+        if let Ok(used) = first_col.trim().parse::<u64>() {
+            total_used = total_used.saturating_add(used);
+            found = true;
+        }
+    }
+    if found {
+        Some(total_used)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn read_ram_mb() -> (u64, u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut status) == 0 {
+            return (0, 0, 0);
+        }
+        let total_mb = status.ullTotalPhys / (1024 * 1024);
+        let free_mb = status.ullAvailPhys / (1024 * 1024);
+        let used_mb = total_mb.saturating_sub(free_mb);
+        (total_mb, used_mb, free_mb)
+    }
+}
+
+#[cfg(windows)]
+fn filetime_to_u64(ft: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+#[cfg(windows)]
+fn read_cpu_percent() -> f64 {
+    use std::thread;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+
+    let mut idle1 = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel1 = idle1;
+    let mut user1 = idle1;
+    let mut idle2 = idle1;
+    let mut kernel2 = idle1;
+    let mut user2 = idle1;
+
+    unsafe {
+        if GetSystemTimes(&mut idle1, &mut kernel1, &mut user1) == 0 {
+            return 0.0;
+        }
+    }
+    thread::sleep(Duration::from_millis(500));
+    unsafe {
+        if GetSystemTimes(&mut idle2, &mut kernel2, &mut user2) == 0 {
+            return 0.0;
+        }
+    }
+
+    compute_cpu_percent(
+        filetime_to_u64(idle1),
+        filetime_to_u64(kernel1),
+        filetime_to_u64(user1),
+        filetime_to_u64(idle2),
+        filetime_to_u64(kernel2),
+        filetime_to_u64(user2),
+    )
+}
+
+/// Lit la VRAM dédiée globale via les compteurs Windows PDH (`\GPU Adapter Memory(*)\Dedicated Usage`).
+#[cfg(windows)]
+fn read_vram_pdh_mb() -> Option<u64> {
+    use windows_sys::Win32::System::Performance::{
+        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+        PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE,
+    };
+
+    const ERROR_SUCCESS_U32: u32 = 0;
+    const PDH_MORE_DATA_U32: u32 = 0x8000_07D2;
+
+    let counter_path = win_utils::to_wide_null(r"\GPU Adapter Memory(*)\Dedicated Usage");
+    let mut query: isize = 0;
+    let mut counter: isize = 0;
+
+    unsafe {
+        if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != ERROR_SUCCESS_U32 {
+            return None;
+        }
+
+        let result = (|| -> Option<u64> {
+            if PdhAddEnglishCounterW(query, counter_path.as_ptr(), 0, &mut counter)
+                != ERROR_SUCCESS_U32
+            {
+                return None;
+            }
+            if PdhCollectQueryData(query) != ERROR_SUCCESS_U32 {
+                return None;
+            }
+
+            let mut buf_size: u32 = 0;
+            let mut item_count: u32 = 0;
+            let probe = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_LARGE,
+                &mut buf_size,
+                &mut item_count,
+                std::ptr::null_mut(),
+            );
+            if probe != PDH_MORE_DATA_U32 && probe != ERROR_SUCCESS_U32 {
+                return None;
+            }
+            if buf_size == 0 {
+                return None;
+            }
+
+            let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            let capacity = (buf_size as usize).div_ceil(item_size).max(1);
+            let mut buffer: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = Vec::with_capacity(capacity);
+            buffer.resize(capacity, std::mem::zeroed());
+
+            let status = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_LARGE,
+                &mut buf_size,
+                &mut item_count,
+                buffer.as_mut_ptr(),
+            );
+            if status != ERROR_SUCCESS_U32 || item_count == 0 {
+                return None;
+            }
+
+            let mut total_bytes: u64 = 0;
+            for item in &buffer[..item_count as usize] {
+                if item.FmtValue.CStatus == ERROR_SUCCESS_U32 {
+                    let val = item.FmtValue.Anonymous.largeValue;
+                    if val > 0 {
+                        total_bytes = total_bytes.saturating_add(val as u64);
+                    }
+                }
+            }
+            Some(total_bytes / (1024 * 1024))
+        })();
+
+        PdhCloseQuery(query);
+        result
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_vram_nvidia_smi_mb() -> Option<u64> {
+    let output = win_utils::run_hidden_command(
+        "nvidia-smi",
+        &[
+            "--query-gpu=memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_nvidia_smi_vram_mb(&stdout)
+}
+
+/// Capture un snapshot complet des métriques système (RAM, CPU, VRAM).
+#[cfg(windows)]
+pub fn capture_metrics() -> SystemMetrics {
+    let (ram_total_mb, ram_used_mb, ram_free_mb) = read_ram_mb();
+    let cpu_percent = read_cpu_percent();
+    let (vram_used_mb, vram_source) = if let Some(mb) = read_vram_pdh_mb() {
+        (Some(mb), "PDH")
+    } else if let Some(mb) = read_vram_nvidia_smi_mb() {
+        (Some(mb), "nvidia-smi")
+    } else {
+        (None, "N/A")
+    };
+    SystemMetrics {
+        ram_total_mb,
+        ram_used_mb,
+        ram_free_mb,
+        cpu_percent,
+        vram_used_mb,
+        vram_source,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn capture_metrics() -> SystemMetrics {
+    SystemMetrics {
+        ram_total_mb: 0,
+        ram_used_mb: 0,
+        ram_free_mb: 0,
+        cpu_percent: 0.0,
+        vram_used_mb: None,
+        vram_source: "N/A (hors Windows)",
+    }
+}
+
+fn format_vram(metrics: &SystemMetrics) -> String {
+    match metrics.vram_used_mb {
+        Some(mb) => format!("{mb} Mo ({})", metrics.vram_source),
+        None => "N/A".to_string(),
+    }
+}
+
+/// Affiche un snapshot simple (utilisé par `--status` ou `--dry-run`).
+pub fn print_single_snapshot(metrics: &SystemMetrics) {
+    println!("┌───────────────────────┬──────────────────────────┐");
+    println!("│ Métrique              │ Valeur actuelle          │");
+    println!("├───────────────────────┼──────────────────────────┤");
+    println!(
+        "│ RAM utilisée / totale │ {:>6} / {:<6} Mo       │",
+        metrics.ram_used_mb, metrics.ram_total_mb
+    );
+    println!(
+        "│ RAM libre             │ {:>6} Mo                │",
+        metrics.ram_free_mb
+    );
+    println!(
+        "│ CPU global            │ {:>5.1} %                  │",
+        metrics.cpu_percent
+    );
+    println!(
+        "│ VRAM dédiée utilisée  │ {:<24} │",
+        format_vram(metrics)
+    );
+    println!("└───────────────────────┴──────────────────────────┘");
+}
+
+/// Affiche le tableau comparatif avant / après activation.
+pub fn print_comparison_table(
+    before: &SystemMetrics,
+    after: &SystemMetrics,
+    counts: &ActionCounts,
+    power_plan_summary: Option<&str>,
+) {
+    let ram_freed_mb = before.ram_used_mb as i64 - after.ram_used_mb as i64;
+    let cpu_delta = after.cpu_percent - before.cpu_percent;
+    let vram_delta = match (before.vram_used_mb, after.vram_used_mb) {
+        (Some(b), Some(a)) => format!("{:+} Mo", a as i64 - b as i64),
+        _ => "N/A".to_string(),
+    };
+    let vram_before = before
+        .vram_used_mb
+        .map(|v| format!("{v} Mo"))
+        .unwrap_or_else(|| "N/A".to_string());
+    let vram_after = after
+        .vram_used_mb
+        .map(|v| format!("{v} Mo"))
+        .unwrap_or_else(|| "N/A".to_string());
+
+    println!("┌───────────────────────┬──────────────┬──────────────┬──────────────┐");
+    println!("│ Métrique              │ Avant        │ Après        │ Delta        │");
+    println!("├───────────────────────┼──────────────┼──────────────┼──────────────┤");
+    println!(
+        "│ RAM utilisée          │ {:>8} Mo  │ {:>8} Mo  │ {:>+8} Mo  │",
+        before.ram_used_mb,
+        after.ram_used_mb,
+        after.ram_used_mb as i64 - before.ram_used_mb as i64
+    );
+    println!(
+        "│ RAM libre             │ {:>8} Mo  │ {:>8} Mo  │ {:>+8} Mo  │",
+        before.ram_free_mb,
+        after.ram_free_mb,
+        ram_freed_mb
+    );
+    println!(
+        "│ CPU global            │ {:>10.1} % │ {:>10.1} % │ {:>+10.1} % │",
+        before.cpu_percent, after.cpu_percent, cpu_delta
+    );
+    println!(
+        "│ VRAM dédiée utilisée  │ {:>12} │ {:>12} │ {:>12} │",
+        vram_before, vram_after, vram_delta
+    );
+    println!("└───────────────────────┴──────────────┴──────────────┴──────────────┘");
+    println!(
+        "Actions : {} processus fermé(s) (ram: {}, cpu: {}, gpu: {}), {} service(s) arrêté(s).",
+        counts.total_processes(),
+        counts.processes_ram,
+        counts.processes_cpu,
+        counts.processes_gpu,
+        counts.services_stopped
+    );
+    if ram_freed_mb > 0 {
+        println!("RAM libérée estimée : {ram_freed_mb} Mo.");
+    }
+    if let Some(summary) = power_plan_summary {
+        println!("Plan d'alimentation : {summary}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_cpu_percentage_correctly() {
+        // kernel includes idle: idle delta = 300, kernel delta = 500, user delta = 500
+        // total = 1000, busy = 700 => 70%
+        let pct = compute_cpu_percent(100, 1000, 2000, 400, 1500, 2500);
+        assert!((pct - 70.0).abs() < 0.001);
+        assert_eq!(compute_cpu_percent(10, 20, 30, 10, 20, 30), 0.0);
+    }
+
+    #[test]
+    fn parses_nvidia_smi_output() {
+        assert_eq!(parse_nvidia_smi_vram_mb("1240, 12288\n"), Some(1240));
+        assert_eq!(
+            parse_nvidia_smi_vram_mb("1000, 8192\n500, 8192\n"),
+            Some(1500)
+        );
+        assert_eq!(parse_nvidia_smi_vram_mb(""), None);
+        assert_eq!(parse_nvidia_smi_vram_mb("N/A, N/A\n"), None);
+    }
+}

@@ -1,0 +1,862 @@
+//! Orchestration des optimisations (fermeture douce/relance de processus, services SCM, powercfg)
+//! et implémentation du simulateur `--dry-run` ainsi que du restaurateur Windows.
+
+use crate::config::{Config, ProcessRule, ResourceCategory};
+use crate::detect;
+use crate::metrics::ActionCounts;
+use crate::safety;
+use crate::state::{self, RelaunchEntry, SessionState, SystemRestorer};
+use crate::win_utils;
+use std::collections::HashSet;
+use std::path::Path;
+
+/// Résumé d'une activation réelle.
+#[derive(Debug, Default)]
+pub struct ActivationSummary {
+    pub counts: ActionCounts,
+    pub power_plan_summary: Option<String>,
+}
+
+/// Cible processus retenue en simulation `--dry-run`.
+#[derive(Debug, Clone)]
+pub struct DryRunProcess {
+    pub pid: u32,
+    pub name: String,
+    pub category: ResourceCategory,
+    pub force_kill: bool,
+    pub relaunch_on_exit: bool,
+}
+
+/// Rapport complet de simulation `--dry-run`.
+#[derive(Debug, Default)]
+pub struct DryRunReport {
+    pub elevated: bool,
+    pub blocked_processes: Vec<(String, String)>,
+    pub blocked_services: Vec<(String, String)>,
+    pub target_processes: Vec<DryRunProcess>,
+    pub target_services: Vec<String>,
+    pub power_plan_note: String,
+}
+
+impl DryRunReport {
+    pub fn print(&self) {
+        println!("=== Simulation --dry-run (aucune modification effectuée) ===");
+        println!(
+            "Élévation administrateur : {}",
+            if self.elevated { "oui" } else { "non" }
+        );
+
+        if !self.blocked_processes.is_empty() || !self.blocked_services.is_empty() {
+            println!("\nEntrées de config.json bloquées par la denylist :");
+            for (name, reason) in &self.blocked_processes {
+                println!("  [BLOQUÉ processus] {name} ({reason})");
+            }
+            for (name, reason) in &self.blocked_services {
+                println!("  [BLOQUÉ service]   {name} ({reason})");
+            }
+        }
+
+        println!(
+            "\nProcessus qui seraient fermés ({}) :",
+            self.target_processes.len()
+        );
+        if self.target_processes.is_empty() {
+            println!("  (aucun processus cible actif)");
+        } else {
+            for proc_target in &self.target_processes {
+                println!(
+                    "  - {} (PID {}, catégorie: {}, force_kill: {}, relaunch_on_exit: {})",
+                    proc_target.name,
+                    proc_target.pid,
+                    proc_target.category,
+                    proc_target.force_kill,
+                    proc_target.relaunch_on_exit
+                );
+            }
+        }
+
+        println!(
+            "\nServices qui seraient arrêtés ({}) :",
+            self.target_services.len()
+        );
+        if !self.elevated {
+            println!("  [INFO] Non administrateur : l'arrêt des services serait ignoré.");
+        } else if self.target_services.is_empty() {
+            println!("  (aucun service cible actuellement en cours d'exécution)");
+        } else {
+            for svc in &self.target_services {
+                println!("  - {svc}");
+            }
+        }
+
+        println!("\nPlan d'alimentation : {}", self.power_plan_note);
+    }
+}
+
+/// Retourne la règle active correspondant au processus si et seulement s'il n'est pas
+/// bloqué par la denylist ni par `watch_processes` ni égal au processus courant.
+fn match_allowed_rule<'a>(
+    proc_name: &str,
+    pid: u32,
+    config: &'a Config,
+) -> Option<&'a ProcessRule> {
+    if pid == std::process::id() {
+        return None;
+    }
+    if safety::is_process_denied(proc_name) {
+        return None;
+    }
+    if safety::is_watched_process(proc_name, &config.watch_processes) {
+        return None;
+    }
+    let normalized = safety::normalize_process_name(proc_name);
+    config
+        .kill_processes
+        .iter()
+        .find(|rule| rule.enabled && safety::normalize_process_name(&rule.name) == normalized)
+}
+
+/// Lit le GUID du plan d'alimentation actuellement actif via `powercfg /getactivescheme`.
+pub fn get_active_power_plan_guid() -> Result<String, String> {
+    let output = win_utils::run_hidden_command("powercfg", &["/getactivescheme"])?;
+    if !output.status.success() {
+        return Err(format!(
+            "powercfg /getactivescheme a échoué (code {:?})",
+            output.status.code()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    win_utils::extract_guids(&text)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Aucun GUID trouvé dans la sortie de powercfg /getactivescheme".to_string())
+}
+
+/// Liste tous les GUIDs de plans d'alimentation disponibles via `powercfg /list`.
+pub fn list_power_plan_guids() -> Result<Vec<String>, String> {
+    let output = win_utils::run_hidden_command("powercfg", &["/list"])?;
+    if !output.status.success() {
+        return Err(format!(
+            "powercfg /list a échoué (code {:?})",
+            output.status.code()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(win_utils::extract_guids(&text))
+}
+
+/// Active un plan d'alimentation par GUID via `powercfg /setactive <guid>`.
+pub fn set_power_plan_guid(guid: &str) -> Result<(), String> {
+    if !win_utils::is_valid_guid(guid) {
+        return Err(format!("GUID de plan d'alimentation invalide : '{guid}'"));
+    }
+    let normalized = guid.trim().to_ascii_lowercase();
+    let output = win_utils::run_hidden_command("powercfg", &["/setactive", &normalized])?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "powercfg /setactive {normalized} a échoué (code {:?}) : {}",
+            output.status.code(),
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+// ---------- Implémentations Win32 réelles ----------
+
+#[cfg(windows)]
+fn query_process_image_path(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buffer = vec![0u16; 32768];
+        let mut size = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
+        CloseHandle(handle);
+        if ok != 0 && size > 0 {
+            Some(String::from_utf16_lossy(&buffer[..size as usize]))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+struct CloseWindowContext {
+    target_pid: u32,
+    sent_count: usize,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn enum_windows_close_cb(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::BOOL {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+
+    let ctx = &mut *(lparam as *mut CloseWindowContext);
+    let mut win_pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut win_pid);
+    if win_pid == ctx.target_pid {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        ctx.sent_count += 1;
+    }
+    1
+}
+
+#[cfg(windows)]
+fn send_wm_close_to_pid(pid: u32) -> usize {
+    use windows_sys::Win32::Foundation::LPARAM;
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    let mut ctx = CloseWindowContext {
+        target_pid: pid,
+        sent_count: 0,
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_windows_close_cb),
+            (&mut ctx as *mut CloseWindowContext) as LPARAM,
+        );
+    }
+    ctx.sent_count
+}
+
+#[cfg(windows)]
+fn is_pid_running(pid: u32) -> bool {
+    detect::enumerate_processes()
+        .map(|list| list.iter().any(|p| p.pid == pid))
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(handle, 1);
+        CloseHandle(handle);
+        ok != 0
+    }
+}
+
+#[cfg(windows)]
+fn close_target_process(
+    pid: u32,
+    name: &str,
+    force_kill: bool,
+    graceful_timeout_secs: u64,
+    verbose: bool,
+) -> bool {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    // Double vérification de sécurité avant tout appel OpenProcess/WM_CLOSE
+    if pid == std::process::id() || safety::is_process_denied(name) {
+        return false;
+    }
+
+    let closed_windows = send_wm_close_to_pid(pid);
+    if verbose {
+        println!(
+            "[VERBOSE] WM_CLOSE envoyé à {closed_windows} fenêtre(s) de {name} (PID {pid})."
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(graceful_timeout_secs);
+    while Instant::now() < deadline {
+        if !is_pid_running(pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    if !is_pid_running(pid) {
+        return true;
+    }
+
+    if force_kill {
+        if verbose {
+            println!("[VERBOSE] Délai expiré pour {name} (PID {pid}), appel TerminateProcess.");
+        }
+        if terminate_pid(pid) {
+            thread::sleep(Duration::from_millis(150));
+            return !is_pid_running(pid);
+        }
+        return false;
+    }
+
+    if verbose {
+        println!(
+            "[VERBOSE] {name} (PID {pid}) est toujours actif mais force_kill=false : ignoré."
+        );
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_service_running_win32(service_name: &str) -> Result<bool, String> {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
+    };
+
+    let wide_name = win_utils::to_wide_null(service_name);
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err("Impossible d'ouvrir le gestionnaire de services (SCM)".to_string());
+        }
+        let service = OpenServiceW(scm, wide_name.as_ptr(), SERVICE_QUERY_STATUS);
+        if service.is_null() {
+            CloseServiceHandle(scm);
+            return Ok(false);
+        }
+
+        let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+        let mut bytes_needed: u32 = 0;
+        let ok = QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut bytes_needed,
+        );
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+
+        if ok == 0 {
+            return Err(format!(
+                "QueryServiceStatusEx a échoué pour '{service_name}'"
+            ));
+        }
+        Ok(ssp.dwCurrentState == SERVICE_RUNNING)
+    }
+}
+
+#[cfg(windows)]
+fn stop_service_win32(service_name: &str) -> Result<bool, String> {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+        SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED,
+    };
+
+    if safety::is_service_denied(service_name) {
+        return Err(format!("Service '{service_name}' bloqué par la denylist"));
+    }
+
+    let wide_name = win_utils::to_wide_null(service_name);
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err("OpenSCManagerW a échoué (droits administrateur requis)".to_string());
+        }
+        let service = OpenServiceW(scm, wide_name.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_STOP);
+        if service.is_null() {
+            CloseServiceHandle(scm);
+            return Err(format!(
+                "Service '{service_name}' introuvable ou accès refusé"
+            ));
+        }
+
+        let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+        let mut bytes_needed: u32 = 0;
+        let query_ok = QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut bytes_needed,
+        );
+        if query_ok == 0 {
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            return Err(format!(
+                "QueryServiceStatusEx a échoué pour '{service_name}'"
+            ));
+        }
+
+        // N'arrête QUE les services actuellement en SERVICE_RUNNING (ne touche jamais StartType)
+        if ssp.dwCurrentState != SERVICE_RUNNING {
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            return Ok(false);
+        }
+
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        if ControlService(service, SERVICE_CONTROL_STOP, &mut status) == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            return Err(format!(
+                "ControlService(STOP) a échoué pour '{service_name}' : {err}"
+            ));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stopped = status.dwCurrentState == SERVICE_STOPPED;
+        while !stopped && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(250));
+            let ok = QueryServiceStatusEx(
+                service,
+                SC_STATUS_PROCESS_INFO,
+                (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut bytes_needed,
+            );
+            if ok != 0 && ssp.dwCurrentState == SERVICE_STOPPED {
+                stopped = true;
+            }
+        }
+
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+
+        if stopped {
+            Ok(true)
+        } else {
+            Err(format!(
+                "Le service '{service_name}' n'est pas passé à SERVICE_STOPPED dans le délai imparti"
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn start_service_win32(service_name: &str) -> Result<(), String> {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW,
+        SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+        SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS_PROCESS,
+    };
+
+    let wide_name = win_utils::to_wide_null(service_name);
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err("OpenSCManagerW a échoué (droits administrateur requis)".to_string());
+        }
+        let service = OpenServiceW(scm, wide_name.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_START);
+        if service.is_null() {
+            let err = std::io::Error::last_os_error();
+            CloseServiceHandle(scm);
+            return Err(format!("Impossible d'ouvrir '{service_name}' : {err}"));
+        }
+
+        let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+        let mut bytes_needed: u32 = 0;
+        let query_ok = QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut bytes_needed,
+        );
+        if query_ok != 0
+            && (ssp.dwCurrentState == SERVICE_RUNNING
+                || ssp.dwCurrentState == SERVICE_START_PENDING)
+        {
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            return Ok(());
+        }
+
+        if StartServiceW(service, 0, std::ptr::null()) == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            return Err(format!("StartServiceW a échoué pour '{service_name}' : {err}"));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut running = false;
+        while !running && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(250));
+            let ok = QueryServiceStatusEx(
+                service,
+                SC_STATUS_PROCESS_INFO,
+                (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut bytes_needed,
+            );
+            if ok != 0 && ssp.dwCurrentState == SERVICE_RUNNING {
+                running = true;
+            }
+        }
+
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+
+        if running {
+            Ok(())
+        } else {
+            Err(format!(
+                "Le service '{service_name}' n'a pas atteint SERVICE_RUNNING dans le délai imparti"
+            ))
+        }
+    }
+}
+
+// ---------- Stubs non-Windows pour compilation/tests Linux ----------
+
+#[cfg(not(windows))]
+fn query_process_image_path(_pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+fn close_target_process(
+    _pid: u32,
+    _name: &str,
+    _force_kill: bool,
+    _graceful_timeout_secs: u64,
+    _verbose: bool,
+) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn is_service_running_win32(_service_name: &str) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(not(windows))]
+fn stop_service_win32(_service_name: &str) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(not(windows))]
+fn start_service_win32(_service_name: &str) -> Result<(), String> {
+    Err("Redémarrage de service disponible uniquement sous Windows".to_string())
+}
+
+// ---------- API publique ----------
+
+/// Simule intégralement une activation sans rien fermer, arrêter ni modifier.
+pub fn simulate_dry_run(config: &Config, verbose: bool) -> DryRunReport {
+    let elevated = win_utils::is_elevated();
+    let mut report = DryRunReport {
+        elevated,
+        ..DryRunReport::default()
+    };
+
+    for rule in &config.kill_processes {
+        if let Some(reason) = safety::denylist_reason_process(&rule.name) {
+            report
+                .blocked_processes
+                .push((rule.name.clone(), reason.to_string()));
+        } else if safety::is_watched_process(&rule.name, &config.watch_processes) {
+            report.blocked_processes.push((
+                rule.name.clone(),
+                "présent dans watch_processes".to_string(),
+            ));
+        }
+    }
+
+    for rule in &config.stop_services {
+        if let Some(reason) = safety::denylist_reason_service(&rule.name) {
+            report
+                .blocked_services
+                .push((rule.name.clone(), reason.to_string()));
+        }
+    }
+
+    if let Ok(processes) = detect::enumerate_processes() {
+        for proc_info in processes {
+            if let Some(rule) = match_allowed_rule(&proc_info.name, proc_info.pid, config) {
+                report.target_processes.push(DryRunProcess {
+                    pid: proc_info.pid,
+                    name: proc_info.name,
+                    category: rule.category,
+                    force_kill: rule.force_kill,
+                    relaunch_on_exit: rule.relaunch_on_exit,
+                });
+            }
+        }
+    } else if verbose {
+        eprintln!("[VERBOSE] Impossible d'énumérer les processus pour la simulation.");
+    }
+
+    if elevated {
+        for rule in &config.stop_services {
+            if !rule.enabled || safety::is_service_denied(&rule.name) {
+                continue;
+            }
+            match is_service_running_win32(&rule.name) {
+                Ok(true) => report.target_services.push(rule.name.clone()),
+                Ok(false) => {
+                    if verbose {
+                        println!("[VERBOSE] Service '{}' non actif (ignoré).", rule.name);
+                    }
+                }
+                Err(e) => {
+                    if verbose {
+                        eprintln!("[VERBOSE] Erreur lors de la lecture de '{}': {e}", rule.name);
+                    }
+                }
+            }
+        }
+    }
+
+    report.power_plan_note = if !config.manage_power_plan {
+        "désactivé dans config.json".to_string()
+    } else if !elevated {
+        format!(
+            "non administrateur : changement vers {} serait ignoré",
+            config.game_power_plan_guid
+        )
+    } else {
+        match (get_active_power_plan_guid(), list_power_plan_guids()) {
+            (Ok(current), Ok(available)) => {
+                let target = config.game_power_plan_guid.to_ascii_lowercase();
+                if current == target {
+                    format!("déjà actif ({current})")
+                } else if available.iter().any(|g| g == &target) {
+                    format!("basculerait de {current} vers {target}")
+                } else {
+                    format!("GUID cible {target} absent de `powercfg /list` (serait ignoré)")
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => format!("indisponible ({e})"),
+        }
+    };
+
+    report
+}
+
+/// Applique les optimisations configurées et persiste `state.json` de manière atomique
+/// AVANT toute modification système (services / plan d'alimentation).
+pub fn apply_optimization(
+    config: &Config,
+    state_path: &Path,
+    reason: &str,
+    verbose: bool,
+) -> Result<ActivationSummary, String> {
+    let mut summary = ActivationSummary::default();
+    let mut session = SessionState::new(reason);
+    let elevated = win_utils::is_elevated();
+
+    // 1. Sélection et capture des chemins de relance des processus cibles (hors denylist)
+    let running = detect::enumerate_processes().unwrap_or_default();
+    let mut seen_paths = HashSet::new();
+    let mut targets: Vec<(u32, String, &ProcessRule)> = Vec::new();
+
+    for proc_info in running {
+        if let Some(rule) = match_allowed_rule(&proc_info.name, proc_info.pid, config) {
+            if rule.relaunch_on_exit {
+                if let Some(exe_path) = query_process_image_path(proc_info.pid) {
+                    let key = exe_path.to_ascii_lowercase();
+                    if seen_paths.insert(key) {
+                        session.relaunch_processes.push(RelaunchEntry {
+                            name: proc_info.name.clone(),
+                            executable_path: exe_path,
+                        });
+                    }
+                }
+            }
+            targets.push((proc_info.pid, proc_info.name, rule));
+        }
+    }
+
+    // Sauvegarde atomique initiale AVANT toute action destructive/système
+    state::save_atomic(state_path, &session)?;
+
+    // 2. Fermeture douce (WM_CLOSE puis attente ; TerminateProcess seulement si force_kill)
+    for (pid, name, rule) in targets {
+        if close_target_process(
+            pid,
+            &name,
+            rule.force_kill,
+            config.graceful_timeout_secs,
+            verbose,
+        ) {
+            match rule.category {
+                ResourceCategory::Ram => summary.counts.processes_ram += 1,
+                ResourceCategory::Cpu => summary.counts.processes_cpu += 1,
+                ResourceCategory::Gpu => summary.counts.processes_gpu += 1,
+            }
+        }
+    }
+
+    // 3. Services et plan d'alimentation (privilèges administrateur requis)
+    if !elevated {
+        eprintln!(
+            "[AVERTISSEMENT] Privilèges administrateur absents : arrêt des services et changement de plan d'alimentation ignorés."
+        );
+        summary.power_plan_summary = Some("ignoré (droits administrateur requis)".to_string());
+    } else {
+        // 3a. Services SCM
+        for rule in &config.stop_services {
+            if !rule.enabled {
+                continue;
+            }
+            if safety::is_service_denied(&rule.name) {
+                if verbose {
+                    eprintln!("[SECURITE] Service '{}' ignoré (denylist).", rule.name);
+                }
+                continue;
+            }
+
+            let was_running = match is_service_running_win32(&rule.name) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("[AVERTISSEMENT] Impossible d'interroger '{}' : {e}", rule.name);
+                    continue;
+                }
+            };
+            if !was_running {
+                if verbose {
+                    println!("[VERBOSE] Service '{}' déjà arrêté (ignoré).", rule.name);
+                }
+                continue;
+            }
+
+            // Enregistrer atomiquement avant l'arrêt pour permettre un rollback après crash
+            if !session
+                .stopped_services
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&rule.name))
+            {
+                session.stopped_services.push(rule.name.clone());
+                session.touch();
+                state::save_atomic(state_path, &session)?;
+            }
+
+            match stop_service_win32(&rule.name) {
+                Ok(true) => {
+                    summary.counts.services_stopped += 1;
+                    if verbose {
+                        println!("[VERBOSE] Service '{}' arrêté.", rule.name);
+                    }
+                }
+                Ok(false) => {
+                    session
+                        .stopped_services
+                        .retain(|s| !s.eq_ignore_ascii_case(&rule.name));
+                    session.touch();
+                    state::save_atomic(state_path, &session)?;
+                }
+                Err(e) => {
+                    eprintln!("[AVERTISSEMENT] Échec de l'arrêt de '{}' : {e}", rule.name);
+                    if let Ok(true) = is_service_running_win32(&rule.name) {
+                        session
+                            .stopped_services
+                            .retain(|s| !s.eq_ignore_ascii_case(&rule.name));
+                        session.touch();
+                        state::save_atomic(state_path, &session)?;
+                    }
+                }
+            }
+        }
+
+        // 3b. Plan d'alimentation Windows
+        if config.manage_power_plan {
+            let target_guid = config.game_power_plan_guid.trim().to_ascii_lowercase();
+            match (get_active_power_plan_guid(), list_power_plan_guids()) {
+                (Ok(current), Ok(available)) => {
+                    if current == target_guid {
+                        summary.power_plan_summary =
+                            Some(format!("déjà sur {target_guid} (aucun changement)"));
+                    } else if !available.iter().any(|g| g == &target_guid) {
+                        eprintln!(
+                            "[AVERTISSEMENT] Plan d'alimentation cible '{target_guid}' absent de `powercfg /list` : ignoré."
+                        );
+                        summary.power_plan_summary =
+                            Some(format!("GUID cible {target_guid} introuvable"));
+                    } else {
+                        // Sauvegarder le GUID d'origine AVANT d'appeler powercfg /setactive
+                        session.original_power_plan_guid = Some(current.clone());
+                        session.touch();
+                        state::save_atomic(state_path, &session)?;
+
+                        match set_power_plan_guid(&target_guid) {
+                            Ok(()) => {
+                                summary.power_plan_summary =
+                                    Some(format!("{current} -> {target_guid}"));
+                            }
+                            Err(e) => {
+                                eprintln!("[AVERTISSEMENT] {e}");
+                                session.original_power_plan_guid = None;
+                                session.touch();
+                                state::save_atomic(state_path, &session)?;
+                                summary.power_plan_summary = Some("échec du changement".to_string());
+                            }
+                        }
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    eprintln!("[AVERTISSEMENT] Plan d'alimentation ignoré : {e}");
+                    summary.power_plan_summary = Some("indisponible".to_string());
+                }
+            }
+        } else {
+            summary.power_plan_summary = Some("désactivé dans config.json".to_string());
+        }
+    }
+
+    // Si rien n'a besoin d'être restauré (aucun service arrêté, pas de plan changé, pas de relance),
+    // on supprime state.json pour ne pas laisser de fichier vide orphelin.
+    if session.is_empty() {
+        state::remove_if_exists(state_path)?;
+    }
+
+    Ok(summary)
+}
+
+/// Implémentation Windows de `SystemRestorer`.
+pub struct WindowsSystemRestorer;
+
+impl SystemRestorer for WindowsSystemRestorer {
+    fn start_service(&self, service_name: &str) -> Result<(), String> {
+        if !win_utils::is_elevated() {
+            return Err("privilèges administrateur requis pour relancer le service".to_string());
+        }
+        start_service_win32(service_name)
+    }
+
+    fn set_power_plan(&self, guid: &str) -> Result<(), String> {
+        if !win_utils::is_elevated() {
+            return Err(
+                "privilèges administrateur requis pour restaurer le plan d'alimentation"
+                    .to_string(),
+            );
+        }
+        set_power_plan_guid(guid)
+    }
+
+    fn relaunch_process(&self, entry: &RelaunchEntry) -> Result<(), String> {
+        if safety::is_process_denied(&entry.name) {
+            return Err("processus protégé par la denylist".to_string());
+        }
+        let target_norm = safety::normalize_process_name(&entry.name);
+        if let Ok(running) = detect::enumerate_processes() {
+            if running
+                .iter()
+                .any(|p| safety::normalize_process_name(&p.name) == target_norm)
+            {
+                return Ok(());
+            }
+        }
+        win_utils::spawn_detached(&entry.executable_path)
+    }
+}
