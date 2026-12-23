@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 pub struct RelaunchEntry {
     pub name: String,
     pub executable_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aumid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
 }
 
 /// État persistant d'une session d'optimisation active.
@@ -349,6 +353,8 @@ mod tests {
         state.relaunch_processes = vec![RelaunchEntry {
             name: "Spotify.exe".to_string(),
             executable_path: r"C:\Apps\Spotify.exe".to_string(),
+            aumid: None,
+            args: Vec::new(),
         }];
 
         save_atomic(&path, &state).unwrap();
@@ -372,6 +378,8 @@ mod tests {
         state.relaunch_processes = vec![RelaunchEntry {
             name: "Discord.exe".to_string(),
             executable_path: r"C:\Apps\Discord.exe".to_string(),
+            aumid: None,
+            args: Vec::new(),
         }];
         save_atomic(&path, &state).unwrap();
 
@@ -401,6 +409,8 @@ mod tests {
         state.relaunch_processes = vec![RelaunchEntry {
             name: "Spotify.exe".to_string(),
             executable_path: r"C:\Apps\Spotify.exe".to_string(),
+            aumid: None,
+            args: Vec::new(),
         }];
         save_atomic(&path, &state).unwrap();
 
@@ -436,5 +446,23 @@ mod tests {
         assert!(retry_report.failures.is_empty());
         assert!(retry_report.state_file_removed);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn deserializes_legacy_relaunch_entry_without_aumid_or_args() {
+        let legacy = r#"{
+            "created_at_unix": 1,
+            "updated_at_unix": 2,
+            "reason": "test",
+            "stopped_services": [],
+            "original_power_plan_guid": null,
+            "relaunch_processes": [
+                { "name": "Spotify.exe", "executable_path": "C:\\Apps\\Spotify.exe" }
+            ]
+        }"#;
+        let parsed: SessionState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.relaunch_processes.len(), 1);
+        assert_eq!(parsed.relaunch_processes[0].aumid, None);
+        assert!(parsed.relaunch_processes[0].args.is_empty());
     }
 }

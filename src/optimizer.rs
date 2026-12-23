@@ -2,12 +2,13 @@
 //! et implémentation du simulateur `--dry-run` ainsi que du restaurateur Windows.
 
 use crate::config::{Config, ProcessRule, ResourceCategory};
-use crate::detect;
+use crate::detect::{self, RunningProcess};
+use crate::memory_cleaner::{self, MemoryCleanReport};
 use crate::metrics::ActionCounts;
 use crate::safety;
 use crate::state::{self, RelaunchEntry, SessionState, SystemRestorer};
 use crate::win_utils;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Résumé d'une activation réelle.
@@ -15,6 +16,8 @@ use std::path::Path;
 pub struct ActivationSummary {
     pub counts: ActionCounts,
     pub power_plan_summary: Option<String>,
+    pub memory_clean_report: Option<MemoryCleanReport>,
+    pub notes: Vec<String>,
 }
 
 /// Cible processus retenue en simulation `--dry-run`.
@@ -36,6 +39,7 @@ pub struct DryRunReport {
     pub whitelisted_processes: Vec<String>,
     pub target_processes: Vec<DryRunProcess>,
     pub target_services: Vec<String>,
+    pub memory_clean_areas: Vec<String>,
     pub power_plan_note: String,
 }
 
@@ -98,7 +102,16 @@ impl DryRunReport {
             }
         }
 
-        out.push_str(&format!("\nPlan d'alimentation : {}", self.power_plan_note));
+        out.push_str(&format!("\nPlan d'alimentation : {}\n", self.power_plan_note));
+        if self.memory_clean_areas.is_empty() {
+            out.push_str("Nettoyeur RAM au démarrage du jeu : désactivé\n");
+        } else {
+            out.push_str(&format!(
+                "Nettoyeur RAM au démarrage du jeu : {} zone(s) ({})",
+                self.memory_clean_areas.len(),
+                self.memory_clean_areas.join(", ")
+            ));
+        }
         out
     }
 
@@ -123,6 +136,9 @@ fn match_allowed_rule<'a>(
     if safety::is_watched_process(proc_name, &config.watch_processes) {
         return None;
     }
+    if config.detect_known_games && detect::is_known_game_process(proc_name) {
+        return None;
+    }
     if safety::is_whitelisted_process(proc_name, &config.whitelist_processes) {
         return None;
     }
@@ -134,9 +150,29 @@ fn match_allowed_rule<'a>(
 }
 
 /// Indique si une application fermée doit être relancée automatiquement à la restauration.
+/// `config.relaunch_all_closed_apps` agit comme interrupteur maître global.
 pub fn should_relaunch_rule(rule: &ProcessRule, config: &Config) -> bool {
-    rule.relaunch_on_exit
-        || (config.relaunch_all_closed_apps && !safety::is_os_auto_respawn_helper(&rule.name))
+    config.relaunch_all_closed_apps && rule.relaunch_on_exit
+}
+
+/// Retourne les PIDs racines d'un groupe de processus appartenant à la même application
+/// (ceux dont le `parent_pid` n'est pas dans le groupe), en mettant les PIDs possédant une
+/// fenêtre visible en tête.
+pub fn find_group_root_pids(
+    group_procs: &[&RunningProcess],
+    visible_window_pids: &HashSet<u32>,
+) -> Vec<u32> {
+    let pid_set: HashSet<u32> = group_procs.iter().map(|p| p.pid).collect();
+    let mut roots: Vec<u32> = group_procs
+        .iter()
+        .filter(|p| !pid_set.contains(&p.parent_pid))
+        .map(|p| p.pid)
+        .collect();
+    if roots.is_empty() {
+        roots = group_procs.iter().map(|p| p.pid).collect();
+    }
+    roots.sort_by_key(|pid| (!visible_window_pids.contains(pid), *pid));
+    roots
 }
 
 /// Lit le GUID du plan d'alimentation actuellement actif via `powercfg /getactivescheme`.
@@ -213,43 +249,88 @@ fn query_process_image_path(pid: u32) -> Option<String> {
 }
 
 #[cfg(windows)]
-struct CloseWindowContext {
-    target_pid: u32,
+struct VisibleWindowCtx {
+    pids: HashSet<u32>,
+    target_filter: Option<HashSet<u32>>,
+    send_close: bool,
     sent_count: usize,
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn enum_windows_close_cb(
+unsafe extern "system" fn enum_top_level_visible_cb(
     hwnd: windows_sys::Win32::Foundation::HWND,
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::BOOL {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+        GetParent, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
+        WM_CLOSE,
     };
 
-    let ctx = &mut *(lparam as *mut CloseWindowContext);
+    let ctx = &mut *(lparam as *mut VisibleWindowCtx);
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    // Ignore les fenêtres enfants, popups secondaires et tool windows possédées
+    if !GetParent(hwnd).is_null() || !GetWindow(hwnd, GW_OWNER).is_null() {
+        return 1;
+    }
     let mut win_pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut win_pid);
-    if win_pid == ctx.target_pid {
-        PostMessageW(hwnd, WM_CLOSE, 0, 0);
-        ctx.sent_count += 1;
+    if win_pid == 0 {
+        return 1;
+    }
+    let matched = match &ctx.target_filter {
+        Some(filter) => filter.contains(&win_pid),
+        None => true,
+    };
+    if matched {
+        ctx.pids.insert(win_pid);
+        if ctx.send_close {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            ctx.sent_count += 1;
+        }
     }
     1
 }
 
 #[cfg(windows)]
-fn send_wm_close_to_pid(pid: u32) -> usize {
+fn collect_visible_main_window_pids(filter: Option<&HashSet<u32>>) -> HashSet<u32> {
     use windows_sys::Win32::Foundation::LPARAM;
     use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
 
-    let mut ctx = CloseWindowContext {
-        target_pid: pid,
+    let mut ctx = VisibleWindowCtx {
+        pids: HashSet::new(),
+        target_filter: filter.cloned(),
+        send_close: false,
         sent_count: 0,
     };
     unsafe {
         EnumWindows(
-            Some(enum_windows_close_cb),
-            (&mut ctx as *mut CloseWindowContext) as LPARAM,
+            Some(enum_top_level_visible_cb),
+            (&mut ctx as *mut VisibleWindowCtx) as LPARAM,
+        );
+    }
+    ctx.pids
+}
+
+#[cfg(windows)]
+fn send_wm_close_to_main_windows(target_pids: &HashSet<u32>) -> usize {
+    use windows_sys::Win32::Foundation::LPARAM;
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    if target_pids.is_empty() {
+        return 0;
+    }
+    let mut ctx = VisibleWindowCtx {
+        pids: HashSet::new(),
+        target_filter: Some(target_pids.clone()),
+        send_close: true,
+        sent_count: 0,
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_top_level_visible_cb),
+            (&mut ctx as *mut VisibleWindowCtx) as LPARAM,
         );
     }
     ctx.sent_count
@@ -278,76 +359,173 @@ fn terminate_pid(pid: u32) -> bool {
     }
 }
 
-/// Ferme un lot de processus cibles : envoie `WM_CLOSE` à tous d'abord, attend une seule fois
-/// jusqu'à `graceful_timeout_secs`, puis appelle `TerminateProcess` uniquement pour ceux
-/// encore actifs ayant `force_kill == true`. Retourne l'ensemble des PID effectivement fermés.
+struct TargetGroup<'a> {
+    norm_name: String,
+    display_name: String,
+    rule: &'a ProcessRule,
+    pids: Vec<u32>,
+}
+
+/// Ferme des groupes d'applications proprement sans laisser de processus enfants orphelins :
+/// 1. Envoie `WM_CLOSE` uniquement aux fenêtres principales top-level visibles.
+/// 2. Attend `graceful_timeout_secs` (plus une courte grâce si la fenêtre visible vient de disparaître).
+/// 3. Si un groupe a `force_kill == true` OU n'a plus aucune fenêtre visible (ex. Spotify réduit en tray,
+///    ou helper orphelin après fermeture de la fenêtre), termine **tous** les PIDs restants du groupe.
+/// 4. Ne marque un groupe comme fermé que si **zéro** PID de ce groupe ne tourne encore.
 #[cfg(windows)]
-fn close_target_processes_batch(
-    targets: &[(u32, String, &ProcessRule)],
+fn close_target_groups(
+    groups: &[TargetGroup<'_>],
     graceful_timeout_secs: u64,
     verbose: bool,
-) -> HashSet<u32> {
+) -> (HashSet<String>, HashSet<u32>, Vec<String>) {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    let mut safe_targets: Vec<(u32, &str, bool)> = Vec::new();
-    for (pid, name, rule) in targets {
-        // Double vérification de sécurité avant tout appel OpenProcess/WM_CLOSE
-        if *pid == std::process::id() || safety::is_process_denied(name) {
+    let self_pid = std::process::id();
+    let mut safe_groups: Vec<(&TargetGroup<'_>, Vec<u32>)> = Vec::new();
+    let mut all_target_pids = HashSet::new();
+
+    for group in groups {
+        if safety::is_process_denied(&group.display_name) {
             continue;
         }
-        let closed_windows = send_wm_close_to_pid(*pid);
-        if verbose {
-            println!(
-                "[VERBOSE] WM_CLOSE envoyé à {closed_windows} fenêtre(s) de {name} (PID {pid})."
-            );
+        let pids: Vec<u32> = group
+            .pids
+            .iter()
+            .copied()
+            .filter(|&pid| pid != self_pid && pid > 4)
+            .collect();
+        if pids.is_empty() {
+            continue;
         }
-        safe_targets.push((*pid, name.as_str(), rule.force_kill));
+        for &pid in &pids {
+            all_target_pids.insert(pid);
+        }
+        safe_groups.push((group, pids));
     }
 
-    if safe_targets.is_empty() {
-        return HashSet::new();
+    if safe_groups.is_empty() {
+        return (HashSet::new(), HashSet::new(), Vec::new());
+    }
+
+    // Phase 1 : WM_CLOSE uniquement sur les fenêtres principales visibles
+    let initial_visible = collect_visible_main_window_pids(Some(&all_target_pids));
+    let sent = send_wm_close_to_main_windows(&all_target_pids);
+    if verbose {
+        println!("[VERBOSE] WM_CLOSE envoyé à {sent} fenêtre(s) principale(s) visible(s).");
     }
 
     let deadline = Instant::now() + Duration::from_secs(graceful_timeout_secs);
     let mut alive = running_pid_set();
     while Instant::now() < deadline {
-        if safe_targets.iter().all(|(pid, _, _)| !alive.contains(pid)) {
+        if all_target_pids.iter().all(|pid| !alive.contains(pid)) {
             break;
         }
         thread::sleep(Duration::from_millis(200));
         alive = running_pid_set();
     }
 
-    let mut forced_any = false;
-    for &(pid, name, force_kill) in &safe_targets {
-        if !alive.contains(&pid) {
-            continue;
-        }
-        if force_kill {
-            if verbose {
-                println!("[VERBOSE] Délai expiré pour {name} (PID {pid}), appel TerminateProcess.");
-            }
-            if terminate_pid(pid) {
-                forced_any = true;
-            }
-        } else if verbose {
-            println!(
-                "[VERBOSE] {name} (PID {pid}) est toujours actif mais force_kill=false : ignoré."
-            );
-        }
-    }
-
-    if forced_any {
-        thread::sleep(Duration::from_millis(200));
+    // Courte grâce supplémentaire si une fenêtre visible vient juste de se fermer (ex. flush disque)
+    let remaining_pids: HashSet<u32> = all_target_pids
+        .iter()
+        .copied()
+        .filter(|pid| alive.contains(pid))
+        .collect();
+    let visible_after_wait = if !remaining_pids.is_empty() {
+        collect_visible_main_window_pids(Some(&remaining_pids))
+    } else {
+        HashSet::new()
+    };
+    let just_hid_window = safe_groups.iter().any(|(_, pids)| {
+        let had_vis = pids.iter().any(|p| initial_visible.contains(p));
+        let has_vis = pids.iter().any(|p| visible_after_wait.contains(p));
+        let still_alive = pids.iter().any(|p| alive.contains(p));
+        had_vis && !has_vis && still_alive
+    });
+    if just_hid_window {
+        thread::sleep(Duration::from_millis(500));
         alive = running_pid_set();
     }
 
-    safe_targets
-        .into_iter()
-        .filter(|(pid, _, _)| !alive.contains(pid))
-        .map(|(pid, _, _)| pid)
-        .collect()
+    // Phase 2 : terminaison propre des groupes complets (tray/background ou force_kill)
+    let remaining_pids_phase2: HashSet<u32> = all_target_pids
+        .iter()
+        .copied()
+        .filter(|pid| alive.contains(pid))
+        .collect();
+    let visible_phase2 = if !remaining_pids_phase2.is_empty() {
+        collect_visible_main_window_pids(Some(&remaining_pids_phase2))
+    } else {
+        HashSet::new()
+    };
+
+    let mut forced_any = false;
+    let mut notes = Vec::new();
+    for (group, pids) in &safe_groups {
+        let alive_in_group: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| alive.contains(pid))
+            .collect();
+        if alive_in_group.is_empty() {
+            continue;
+        }
+        let has_visible_now = alive_in_group.iter().any(|p| visible_phase2.contains(p));
+        let should_force = group.rule.force_kill || !has_visible_now;
+
+        if should_force {
+            if verbose {
+                println!(
+                    "[VERBOSE] Fermeture forcée du groupe '{}' ({} processus restant(s), fenêtre visible: {has_visible_now}).",
+                    group.display_name,
+                    alive_in_group.len()
+                );
+            }
+            for pid in alive_in_group {
+                if terminate_pid(pid) {
+                    forced_any = true;
+                }
+            }
+        } else {
+            let note = format!(
+                "{} est resté ouvert (fenêtre visible active en mode Doux) — activez Force si nécessaire",
+                group.display_name
+            );
+            if verbose {
+                println!("[VERBOSE] {note}");
+            }
+            notes.push(note);
+        }
+    }
+
+    // Phase 3 : vérification que zéro PID du groupe ne reste actif
+    if forced_any {
+        thread::sleep(Duration::from_millis(250));
+        alive = running_pid_set();
+    }
+
+    let mut closed_groups = HashSet::new();
+    let mut closed_pids = HashSet::new();
+    for (group, pids) in &safe_groups {
+        let mut all_gone = true;
+        for &pid in pids {
+            if alive.contains(&pid) {
+                all_gone = false;
+            } else {
+                closed_pids.insert(pid);
+            }
+        }
+        if all_gone {
+            closed_groups.insert(group.norm_name.clone());
+        } else if group.rule.force_kill {
+            notes.push(format!(
+                "{} n'a pas pu être fermé complètement (accès refusé ou processus protégé)",
+                group.display_name
+            ));
+        }
+    }
+
+    (closed_groups, closed_pids, notes)
 }
 
 #[cfg(windows)]
@@ -566,12 +744,17 @@ fn query_process_image_path(_pid: u32) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn close_target_processes_batch(
-    _targets: &[(u32, String, &ProcessRule)],
+fn collect_visible_main_window_pids(_filter: Option<&HashSet<u32>>) -> HashSet<u32> {
+    HashSet::new()
+}
+
+#[cfg(not(windows))]
+fn close_target_groups(
+    _groups: &[TargetGroup<'_>],
     _graceful_timeout_secs: u64,
     _verbose: bool,
-) -> HashSet<u32> {
-    HashSet::new()
+) -> (HashSet<String>, HashSet<u32>, Vec<String>) {
+    (HashSet::new(), HashSet::new(), Vec::new())
 }
 
 #[cfg(not(windows))]
@@ -668,6 +851,16 @@ pub fn simulate_dry_run(config: &Config, verbose: bool) -> DryRunReport {
         }
     }
 
+    if config.memory_cleaner.clean_on_game_start {
+        report.memory_clean_areas = config
+            .memory_cleaner
+            .areas
+            .enabled_in_pipeline_order()
+            .into_iter()
+            .map(|a| a.cli_key().to_string())
+            .collect();
+    }
+
     report.power_plan_note = if !config.manage_power_plan {
         "désactivé dans config.json".to_string()
     } else if !elevated {
@@ -706,52 +899,87 @@ pub fn apply_optimization(
     let mut session = SessionState::new(reason);
     let elevated = win_utils::is_elevated();
 
-    // 1. Sélection et capture des chemins de relance des processus cibles (hors denylist/whitelist)
+    // 1. Regroupement des processus cibles par application et capture propre des points de relance
     let running = detect::enumerate_processes().unwrap_or_default();
-    let mut seen_apps = HashSet::new();
-    let mut targets: Vec<(u32, String, &ProcessRule)> = Vec::new();
+    let mut grouped_procs: HashMap<String, Vec<&RunningProcess>> = HashMap::new();
+    let mut grouped_rules: HashMap<String, &ProcessRule> = HashMap::new();
 
-    for proc_info in running {
+    for proc_info in &running {
         if let Some(rule) = match_allowed_rule(&proc_info.name, proc_info.pid, config) {
-            if should_relaunch_rule(rule, config) {
-                let app_key = safety::normalize_process_name(&proc_info.name);
-                if !seen_apps.contains(&app_key) {
-                    if let Some(exe_path) = query_process_image_path(proc_info.pid) {
-                        seen_apps.insert(app_key);
-                        session.relaunch_processes.push(RelaunchEntry {
-                            name: proc_info.name.clone(),
-                            executable_path: exe_path,
-                        });
-                    }
+            let norm = safety::normalize_process_name(&proc_info.name);
+            grouped_rules.entry(norm.clone()).or_insert(rule);
+            grouped_procs.entry(norm).or_default().push(proc_info);
+        }
+    }
+
+    let all_group_pids: HashSet<u32> = grouped_procs
+        .values()
+        .flat_map(|v| v.iter().map(|p| p.pid))
+        .collect();
+    let visible_pids = collect_visible_main_window_pids(Some(&all_group_pids));
+
+    let mut groups: Vec<TargetGroup<'_>> = Vec::with_capacity(grouped_procs.len());
+    for (norm_name, procs) in grouped_procs {
+        let Some(&rule) = grouped_rules.get(&norm_name) else {
+            continue;
+        };
+        let root_pids = find_group_root_pids(&procs, &visible_pids);
+        let display_name = procs
+            .first()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| rule.name.clone());
+
+        if should_relaunch_rule(rule, config) {
+            // Capture chemin / AUMID / lanceur Squirrel depuis le PID racine principal
+            for &rpid in &root_pids {
+                if let Some(exe_path) = query_process_image_path(rpid) {
+                    let aumid = win_utils::query_process_aumid(rpid);
+                    let (final_exe, final_args) = if aumid.is_none() {
+                        win_utils::resolve_squirrel_launcher(&exe_path)
+                            .unwrap_or_else(|| (exe_path, Vec::new()))
+                    } else {
+                        (exe_path, Vec::new())
+                    };
+                    session.relaunch_processes.push(RelaunchEntry {
+                        name: display_name.clone(),
+                        executable_path: final_exe,
+                        aumid,
+                        args: final_args,
+                    });
+                    break;
                 }
             }
-            targets.push((proc_info.pid, proc_info.name, rule));
         }
+
+        groups.push(TargetGroup {
+            norm_name,
+            display_name,
+            rule,
+            pids: procs.into_iter().map(|p| p.pid).collect(),
+        });
     }
 
     // Sauvegarde atomique initiale AVANT toute action destructive/système
     state::save_atomic(state_path, &session)?;
 
-    // 2. Fermeture douce groupée (WM_CLOSE à tous puis attente unique ; TerminateProcess si force_kill)
-    let closed_pids =
-        close_target_processes_batch(&targets, config.graceful_timeout_secs, verbose);
-    let mut closed_app_keys: HashSet<String> = HashSet::new();
-    for (pid, name, rule) in &targets {
-        if closed_pids.contains(pid) {
-            closed_app_keys.insert(safety::normalize_process_name(name));
-            match rule.category {
-                ResourceCategory::Ram => summary.counts.processes_ram += 1,
-                ResourceCategory::Cpu => summary.counts.processes_cpu += 1,
-                ResourceCategory::Gpu => summary.counts.processes_gpu += 1,
-            }
+    // 2. Fermeture propre par groupe (fenêtres visibles d'abord, puis tray/orphelins/force)
+    let (closed_groups, closed_pids, close_notes) =
+        close_target_groups(&groups, config.graceful_timeout_secs, verbose);
+    summary.notes.extend(close_notes);
+    for group in &groups {
+        let closed_count = group.pids.iter().filter(|pid| closed_pids.contains(pid)).count();
+        match group.rule.category {
+            ResourceCategory::Ram => summary.counts.processes_ram += closed_count,
+            ResourceCategory::Cpu => summary.counts.processes_cpu += closed_count,
+            ResourceCategory::Gpu => summary.counts.processes_gpu += closed_count,
         }
     }
 
-    // Ne conserve dans state.json que les applis dont au moins un processus s'est réellement fermé
+    // Ne conserve dans state.json QUE les applications réellement et complètement fermées
     let before_relaunch_len = session.relaunch_processes.len();
     session
         .relaunch_processes
-        .retain(|entry| closed_app_keys.contains(&safety::normalize_process_name(&entry.name)));
+        .retain(|entry| closed_groups.contains(&safety::normalize_process_name(&entry.name)));
     if session.relaunch_processes.len() != before_relaunch_len {
         session.touch();
         state::save_atomic(state_path, &session)?;
@@ -873,6 +1101,26 @@ pub fn apply_optimization(
         }
     }
 
+    // 4. Nettoyage RAM natif (si activé au lancement du jeu)
+    if config.memory_cleaner.clean_on_game_start && config.memory_cleaner.areas.any_enabled() {
+        if elevated {
+            let report = memory_cleaner::clean_memory(
+                &config.memory_cleaner.areas,
+                config,
+                true,
+                reason,
+            );
+            if verbose {
+                print!("{}", report.format_cli_report());
+            }
+            summary.memory_clean_report = Some(report);
+        } else {
+            summary
+                .notes
+                .push("Nettoyage RAM ignoré (droits administrateur requis).".to_string());
+        }
+    }
+
     // Si rien n'a besoin d'être restauré (aucun service arrêté, pas de plan changé, pas de relance),
     // on supprime state.json pour ne pas laisser de fichier vide orphelin.
     if session.is_empty() {
@@ -916,7 +1164,11 @@ impl SystemRestorer for WindowsSystemRestorer {
                 return Ok(());
             }
         }
-        win_utils::spawn_detached(&entry.executable_path)
+        win_utils::spawn_user_app(
+            &entry.executable_path,
+            &entry.args,
+            entry.aumid.as_deref(),
+        )
     }
 }
 
@@ -938,32 +1190,46 @@ mod tests {
     #[test]
     fn should_relaunch_rule_respects_global_and_per_rule_flags() {
         let mut cfg = Config::default();
-        let discord = ProcessRule {
+        let discord_no_relaunch = ProcessRule {
             name: "Discord.exe".to_string(),
             category: ResourceCategory::Gpu,
             enabled: true,
-            force_kill: false,
+            force_kill: true,
             relaunch_on_exit: false,
             note: String::new(),
         };
-        let widgets = ProcessRule {
-            name: "Widgets.exe".to_string(),
-            category: ResourceCategory::Gpu,
-            enabled: true,
-            force_kill: false,
-            relaunch_on_exit: false,
-            note: String::new(),
-        };
+        let mut discord_relaunch = discord_no_relaunch.clone();
+        discord_relaunch.relaunch_on_exit = true;
 
-        // Avec relaunch_all_closed_apps = true (défaut) : Discord relancé, Widgets non (helper OS)
-        assert!(should_relaunch_rule(&discord, &cfg));
-        assert!(!should_relaunch_rule(&widgets, &cfg));
+        // Avec relaunch_all_closed_apps = true (défaut) : seul relaunch_on_exit = true est relancé
+        assert!(!should_relaunch_rule(&discord_no_relaunch, &cfg));
+        assert!(should_relaunch_rule(&discord_relaunch, &cfg));
 
-        // Si relaunch_all_closed_apps = false : seul relaunch_on_exit = true est relancé
+        // Interrupteur maître global OFF : aucune app n'est relancée même si relaunch_on_exit = true
         cfg.relaunch_all_closed_apps = false;
-        assert!(!should_relaunch_rule(&discord, &cfg));
-        let mut discord_explicit = discord.clone();
-        discord_explicit.relaunch_on_exit = true;
-        assert!(should_relaunch_rule(&discord_explicit, &cfg));
+        assert!(!should_relaunch_rule(&discord_no_relaunch, &cfg));
+        assert!(!should_relaunch_rule(&discord_relaunch, &cfg));
+    }
+
+    #[test]
+    fn finds_group_root_pids_preferring_visible_window() {
+        let p_root_hidden = RunningProcess {
+            pid: 100,
+            parent_pid: 10,
+            name: "Spotify.exe".to_string(),
+        };
+        let p_root_vis = RunningProcess {
+            pid: 200,
+            parent_pid: 10,
+            name: "Spotify.exe".to_string(),
+        };
+        let p_child = RunningProcess {
+            pid: 300,
+            parent_pid: 100,
+            name: "Spotify.exe".to_string(),
+        };
+        let group = vec![&p_root_hidden, &p_root_vis, &p_child];
+        let visible = HashSet::from([200]);
+        assert_eq!(find_group_root_pids(&group, &visible), vec![200, 100]);
     }
 }

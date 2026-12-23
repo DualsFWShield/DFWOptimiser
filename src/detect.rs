@@ -3,12 +3,123 @@
 //! Aucun `OpenProcess` n'est jamais appelé sur un jeu ou un anti-cheat lors de la détection.
 
 use crate::safety;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+
+/// Principaux jeux PC (hors Steam et Steam) détectés automatiquement en mode passif.
+/// Noms normalisés en minuscules, sans `.exe`.
+pub const KNOWN_GAME_PROCESSES: &[&str] = &[
+    // Riot / FPS compétitifs
+    "valorant-win64-shipping",
+    "league of legends",
+    "fortniteclient-win64-shipping",
+    "r5apex",
+    "r5apex_dx12",
+    "cs2",
+    "tslgame",
+    "overwatch",
+    "cod",
+    "modernwarfare",
+    "rainbowsix",
+    "rainbowsix_vulkan",
+    "bf2042",
+    "escapefromtarkov",
+    "marvelrivals-win64-shipping",
+    "helldivers2",
+    "destiny2",
+    // MOBA / RPG / MMO / Sandbox
+    "dota2",
+    "diablo iv",
+    "wow",
+    "wowclassic",
+    "hearthstone",
+    "robloxplayerbeta",
+    "minecraft.windows",
+    "genshinimpact",
+    "starrail",
+    "zenlesszonezero",
+    "pathofexile",
+    "pathofexilesteam",
+    "pathofexile2",
+    "warframe.x64",
+    "dofus",
+    "baldursgate3",
+    "bg3",
+    "bg3_dx11",
+    "eldenring",
+    "cyberpunk2077",
+    "witcher3",
+    "starfield",
+    "mhworld",
+    "monsterhunterwilds",
+    // Action / Monde ouvert / Sport / Survie / Rythme
+    "gta5",
+    "gta5_enhanced",
+    "fivem_gtaprocess",
+    "rdr2",
+    "rocketleague",
+    "fc24",
+    "fc25",
+    "forzahorizon5",
+    "trackmania",
+    "deadbydaylight-win64-shipping",
+    "palworld-win64-shipping",
+    "rustclient",
+    "dayz_x64",
+    "valheim",
+    "satisfactory-win64-shipping",
+    "factorio",
+    "sims4_x64",
+    "ts4_x64",
+    "osu!",
+];
+
+/// Launchers dont les processus enfants sont protégés contre `OpenProcess` pendant le jeu.
+const LAUNCHER_PARENT_PROCESSES: &[&str] = &[
+    "steam",
+    "riotclientservices",
+    "epicgameslauncher",
+    "battlenet",
+    "eadesktop",
+    "ubisoftconnect",
+    "upc",
+    "galaxyclient",
+    "xboxpcapp",
+    "xboxapp",
+    "playnite.desktopapp",
+    "playnite.fullscreenapp",
+];
+
+/// Applications non-jeux susceptibles d'être en plein écran Direct3D (vidéo, navigateur, éditeur…).
+const NON_GAME_FULLSCREEN_PROCESSES: &[&str] = &[
+    "chrome",
+    "msedge",
+    "firefox",
+    "brave",
+    "opera",
+    "operagx",
+    "vivaldi",
+    "arc",
+    "zen",
+    "vlc",
+    "mpv",
+    "mpc-hc64",
+    "potplayermini64",
+    "wmplayer",
+    "photos",
+    "obs64",
+    "obs32",
+    "discord",
+    "spotify",
+    "code",
+    "cursor",
+];
 
 /// Représentation minimale d'un processus issu de `CreateToolhelp32Snapshot`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningProcess {
     pub pid: u32,
+    pub parent_pid: u32,
     pub name: String,
 }
 
@@ -17,21 +128,54 @@ pub struct RunningProcess {
 pub struct DetectionSnapshot {
     pub steam_app_id: Option<u32>,
     pub matched_process: Option<String>,
+    pub fullscreen_game: Option<String>,
 }
 
 impl DetectionSnapshot {
     pub fn is_detected(&self) -> bool {
-        self.steam_app_id.is_some() || self.matched_process.is_some()
+        self.steam_app_id.is_some()
+            || self.matched_process.is_some()
+            || self.fullscreen_game.is_some()
+    }
+
+    /// Clé stable identifiant la session de jeu courante (utile pour détecter un changement de jeu).
+    pub fn session_key(&self) -> String {
+        if let Some(app_id) = self.steam_app_id {
+            return format!("steam:{app_id}");
+        }
+        if let Some(ref proc_name) = self.matched_process {
+            return format!("proc:{}", safety::normalize_process_name(proc_name));
+        }
+        if let Some(ref fs_name) = self.fullscreen_game {
+            return format!("d3d:{}", safety::normalize_process_name(fs_name));
+        }
+        String::new()
     }
 
     pub fn describe(&self) -> String {
-        match (&self.steam_app_id, &self.matched_process) {
-            (Some(app_id), Some(proc_name)) => {
-                format!("Steam RunningAppID={app_id} + processus {proc_name}")
+        let mut parts = Vec::new();
+        if let Some(app_id) = self.steam_app_id {
+            parts.push(format!("Steam RunningAppID={app_id}"));
+        }
+        if let Some(ref proc_name) = self.matched_process {
+            parts.push(format!("processus {proc_name}"));
+        }
+        if let Some(ref fs_name) = self.fullscreen_game {
+            if self
+                .matched_process
+                .as_ref()
+                .map(|p| {
+                    safety::normalize_process_name(p) != safety::normalize_process_name(fs_name)
+                })
+                .unwrap_or(true)
+            {
+                parts.push(format!("plein écran D3D {fs_name}"));
             }
-            (Some(app_id), None) => format!("Steam RunningAppID={app_id}"),
-            (None, Some(proc_name)) => format!("processus {proc_name}"),
-            (None, None) => "aucun jeu détecté".to_string(),
+        }
+        if parts.is_empty() {
+            "aucun jeu détecté".to_string()
+        } else {
+            parts.join(" + ")
         }
     }
 }
@@ -60,6 +204,7 @@ pub fn enumerate_processes() -> Result<Vec<RunningProcess>, String> {
             loop {
                 processes.push(RunningProcess {
                     pid: entry.th32ProcessID,
+                    parent_pid: entry.th32ParentProcessID,
                     name: from_wide_null(&entry.szExeFile),
                 });
                 if Process32NextW(snapshot, &mut entry) == 0 {
@@ -133,16 +278,145 @@ pub fn find_watched_process(
     })
 }
 
-/// Effectue un cycle complet de détection passive (Steam + `watch_processes`).
-pub fn detect_game(watch_processes: &[String]) -> DetectionSnapshot {
+/// Indique si le processus correspond à un jeu PC connu intégré.
+pub fn is_known_game_process(name: &str) -> bool {
+    let norm = safety::normalize_process_name(name);
+    !norm.is_empty() && KNOWN_GAME_PROCESSES.contains(&norm.as_str())
+}
+
+/// Recherche le premier jeu PC connu actif dans un snapshot.
+pub fn find_known_game_process(processes: &[RunningProcess]) -> Option<String> {
+    processes.iter().find_map(|p| {
+        if is_known_game_process(&p.name) {
+            Some(p.name.clone())
+        } else {
+            None
+        }
+    })
+}
+
+/// Collecte passivement (via `parent_pid`, sans `OpenProcess`) tous les PIDs descendants
+/// d'un launcher de jeux connu afin de ne jamais les toucher avec `EmptyWorkingSet`.
+pub fn collect_launcher_descendant_pids(processes: &[RunningProcess]) -> HashSet<u32> {
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut queue = Vec::new();
+    let mut visited = HashSet::new();
+
+    for p in processes {
+        if p.parent_pid != 0 {
+            children_by_parent.entry(p.parent_pid).or_default().push(p.pid);
+        }
+        let norm = safety::normalize_process_name(&p.name);
+        if LAUNCHER_PARENT_PROCESSES.contains(&norm.as_str()) {
+            queue.push(p.pid);
+        }
+    }
+
+    while let Some(parent_pid) = queue.pop() {
+        if let Some(children) = children_by_parent.get(&parent_pid) {
+            for &child_pid in children {
+                if visited.insert(child_pid) {
+                    queue.push(child_pid);
+                }
+            }
+        }
+    }
+
+    visited
+}
+
+/// Retourne le PID de la fenêtre actuellement au premier plan (0 `OpenProcess`).
+#[cfg(windows)]
+pub fn get_foreground_window_pid() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn get_foreground_window_pid() -> Option<u32> {
+    None
+}
+
+/// Détecte un jeu en mode plein écran exclusif Direct3D via `SHQueryUserNotificationState` (0 `OpenProcess`).
+#[cfg(windows)]
+pub fn detect_fullscreen_d3d_game(processes: &[RunningProcess]) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::{
+        SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
+
+    let mut state: i32 = 0;
+    let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+    if hr != 0 || state != QUNS_RUNNING_D3D_FULL_SCREEN {
+        return None;
+    }
+
+    let fg_pid = get_foreground_window_pid()?;
+    if fg_pid == std::process::id() {
+        return None;
+    }
+    let proc_info = processes.iter().find(|p| p.pid == fg_pid)?;
+    let norm = safety::normalize_process_name(&proc_info.name);
+    if norm.is_empty()
+        || safety::is_windows_internal_process(&proc_info.name)
+        || safety::is_process_denied(&proc_info.name)
+        || NON_GAME_FULLSCREEN_PROCESSES.contains(&norm.as_str())
+    {
+        return None;
+    }
+    Some(proc_info.name.clone())
+}
+
+#[cfg(not(windows))]
+pub fn detect_fullscreen_d3d_game(_processes: &[RunningProcess]) -> Option<String> {
+    None
+}
+
+/// Effectue un cycle complet de détection passive configurable (Steam, `watch_processes`,
+/// jeux PC connus et plein écran Direct3D).
+pub fn detect_game_with_options(
+    watch_processes: &[String],
+    detect_known_games: bool,
+    detect_fullscreen_d3d: bool,
+) -> DetectionSnapshot {
     let steam_app_id = read_steam_running_app_id();
-    let matched_process = enumerate_processes()
-        .ok()
-        .and_then(|list| find_watched_process(&list, watch_processes));
+    let processes = enumerate_processes().unwrap_or_default();
+    let matched_process = find_watched_process(&processes, watch_processes).or_else(|| {
+        if detect_known_games {
+            find_known_game_process(&processes)
+        } else {
+            None
+        }
+    });
+    let fullscreen_game = if detect_fullscreen_d3d {
+        detect_fullscreen_d3d_game(&processes)
+    } else {
+        None
+    };
     DetectionSnapshot {
         steam_app_id,
         matched_process,
+        fullscreen_game,
     }
+}
+
+/// Effectue un cycle complet de détection passive (toutes les méthodes activées).
+pub fn detect_game(watch_processes: &[String]) -> DetectionSnapshot {
+    detect_game_with_options(watch_processes, true, true)
 }
 
 /// Transition émise par la machine à états anti-rebond.
@@ -282,6 +556,7 @@ mod tests {
         DetectionSnapshot {
             steam_app_id: Some(id),
             matched_process: None,
+            fullscreen_game: None,
         }
     }
 
@@ -353,6 +628,7 @@ mod tests {
         let sig = DetectionSnapshot {
             steam_app_id: None,
             matched_process: Some("VALORANT-Win64-Shipping.exe".to_string()),
+            fullscreen_game: None,
         };
 
         assert_eq!(
@@ -370,10 +646,12 @@ mod tests {
         let procs = vec![
             RunningProcess {
                 pid: 100,
+                parent_pid: 0,
                 name: "explorer.exe".to_string(),
             },
             RunningProcess {
                 pid: 200,
+                parent_pid: 0,
                 name: "VALORANT-Win64-Shipping.exe".to_string(),
             },
         ];
@@ -382,5 +660,65 @@ mod tests {
             find_watched_process(&procs, &watch),
             Some("VALORANT-Win64-Shipping.exe".to_string())
         );
+    }
+
+    #[test]
+    fn recognizes_known_game_processes_case_insensitively() {
+        assert!(is_known_game_process("cs2.exe"));
+        assert!(is_known_game_process("FortniteClient-Win64-Shipping.exe"));
+        assert!(is_known_game_process("League of Legends.exe"));
+        assert!(!is_known_game_process("chrome.exe"));
+        assert!(!is_known_game_process("Discord.exe"));
+    }
+
+    #[test]
+    fn collects_launcher_descendant_pids_recursively() {
+        let procs = vec![
+            RunningProcess {
+                pid: 10,
+                parent_pid: 1,
+                name: "steam.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 20,
+                parent_pid: 10,
+                name: "game_launcher.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 30,
+                parent_pid: 20,
+                name: "CustomIndieGame.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 40,
+                parent_pid: 1,
+                name: "chrome.exe".to_string(),
+            },
+        ];
+        let descendants = collect_launcher_descendant_pids(&procs);
+        assert!(descendants.contains(&20));
+        assert!(descendants.contains(&30));
+        assert!(!descendants.contains(&10));
+        assert!(!descendants.contains(&40));
+    }
+
+    #[test]
+    fn detection_snapshot_describes_and_deduplicates_fullscreen() {
+        let snap = DetectionSnapshot {
+            steam_app_id: Some(730),
+            matched_process: Some("cs2.exe".to_string()),
+            fullscreen_game: Some("cs2.exe".to_string()),
+        };
+        assert_eq!(snap.describe(), "Steam RunningAppID=730 + processus cs2.exe");
+        assert_eq!(snap.session_key(), "steam:730");
+
+        let fs_only = DetectionSnapshot {
+            steam_app_id: None,
+            matched_process: None,
+            fullscreen_game: Some("IndieGame.exe".to_string()),
+        };
+        assert!(fs_only.is_detected());
+        assert_eq!(fs_only.describe(), "plein écran D3D IndieGame.exe");
+        assert_eq!(fs_only.session_key(), "d3d:indiegame");
     }
 }

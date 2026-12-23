@@ -2,12 +2,28 @@
 
 use crate::win_utils;
 
+/// Instantané rapide de la mémoire physique et virtuelle (sans délai CPU).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemorySnapshot {
+    pub ram_total_mb: u64,
+    pub ram_used_mb: u64,
+    pub ram_free_mb: u64,
+    pub ram_load_percent: u32,
+    pub virtual_total_mb: u64,
+    pub virtual_used_mb: u64,
+    pub virtual_free_mb: u64,
+}
+
 /// Instantané local des ressources système.
 #[derive(Debug, Clone, Default)]
 pub struct SystemMetrics {
     pub ram_total_mb: u64,
     pub ram_used_mb: u64,
     pub ram_free_mb: u64,
+    pub ram_load_percent: u32,
+    pub virtual_total_mb: u64,
+    pub virtual_used_mb: u64,
+    pub virtual_free_mb: u64,
     pub cpu_percent: f64,
     pub vram_used_mb: Option<u64>,
     pub vram_source: &'static str,
@@ -77,20 +93,36 @@ pub fn parse_nvidia_smi_vram_mb(output: &str) -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn read_ram_mb() -> (u64, u64, u64) {
+pub fn read_memory_snapshot() -> MemorySnapshot {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
     unsafe {
         let mut status: MEMORYSTATUSEX = std::mem::zeroed();
         status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         if GlobalMemoryStatusEx(&mut status) == 0 {
-            return (0, 0, 0);
+            return MemorySnapshot::default();
         }
-        let total_mb = status.ullTotalPhys / (1024 * 1024);
-        let free_mb = status.ullAvailPhys / (1024 * 1024);
-        let used_mb = total_mb.saturating_sub(free_mb);
-        (total_mb, used_mb, free_mb)
+        let ram_total_mb = status.ullTotalPhys / (1024 * 1024);
+        let ram_free_mb = status.ullAvailPhys / (1024 * 1024);
+        let ram_used_mb = ram_total_mb.saturating_sub(ram_free_mb);
+        let virtual_total_mb = status.ullTotalPageFile / (1024 * 1024);
+        let virtual_free_mb = status.ullAvailPageFile / (1024 * 1024);
+        let virtual_used_mb = virtual_total_mb.saturating_sub(virtual_free_mb);
+        MemorySnapshot {
+            ram_total_mb,
+            ram_used_mb,
+            ram_free_mb,
+            ram_load_percent: status.dwMemoryLoad,
+            virtual_total_mb,
+            virtual_used_mb,
+            virtual_free_mb,
+        }
     }
+}
+
+#[cfg(not(windows))]
+pub fn read_memory_snapshot() -> MemorySnapshot {
+    MemorySnapshot::default()
 }
 
 #[cfg(windows)]
@@ -236,7 +268,7 @@ fn read_vram_nvidia_smi_mb() -> Option<u64> {
 /// Capture un snapshot complet des métriques système (RAM, CPU, VRAM).
 #[cfg(windows)]
 pub fn capture_metrics() -> SystemMetrics {
-    let (ram_total_mb, ram_used_mb, ram_free_mb) = read_ram_mb();
+    let mem = read_memory_snapshot();
     let cpu_percent = read_cpu_percent();
     let (vram_used_mb, vram_source) = if let Some(mb) = read_vram_pdh_mb() {
         (Some(mb), "PDH")
@@ -246,9 +278,13 @@ pub fn capture_metrics() -> SystemMetrics {
         (None, "N/A")
     };
     SystemMetrics {
-        ram_total_mb,
-        ram_used_mb,
-        ram_free_mb,
+        ram_total_mb: mem.ram_total_mb,
+        ram_used_mb: mem.ram_used_mb,
+        ram_free_mb: mem.ram_free_mb,
+        ram_load_percent: mem.ram_load_percent,
+        virtual_total_mb: mem.virtual_total_mb,
+        virtual_used_mb: mem.virtual_used_mb,
+        virtual_free_mb: mem.virtual_free_mb,
         cpu_percent,
         vram_used_mb,
         vram_source,
@@ -258,12 +294,8 @@ pub fn capture_metrics() -> SystemMetrics {
 #[cfg(not(windows))]
 pub fn capture_metrics() -> SystemMetrics {
     SystemMetrics {
-        ram_total_mb: 0,
-        ram_used_mb: 0,
-        ram_free_mb: 0,
-        cpu_percent: 0.0,
-        vram_used_mb: None,
         vram_source: "N/A (hors Windows)",
+        ..SystemMetrics::default()
     }
 }
 
@@ -284,8 +316,12 @@ pub fn print_single_snapshot(metrics: &SystemMetrics) {
         metrics.ram_used_mb, metrics.ram_total_mb
     );
     println!(
-        "│ RAM libre             │ {:>6} Mo                │",
-        metrics.ram_free_mb
+        "│ RAM libre             │ {:>6} Mo ({:>2} % charge)   │",
+        metrics.ram_free_mb, metrics.ram_load_percent
+    );
+    println!(
+        "│ Virtuelle (pagefile)  │ {:>6} / {:<6} Mo       │",
+        metrics.virtual_used_mb, metrics.virtual_total_mb
     );
     println!(
         "│ CPU global            │ {:>5.1} %                  │",

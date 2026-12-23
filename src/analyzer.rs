@@ -935,34 +935,42 @@ mod tests {
         let processes = vec![
             RunningProcess {
                 pid: 10,
+                parent_pid: 0,
                 name: "chrome.exe".to_string(),
             },
             RunningProcess {
                 pid: 11,
+                parent_pid: 10,
                 name: "chrome.exe".to_string(),
             },
             RunningProcess {
                 pid: 20,
+                parent_pid: 0,
                 name: "Discord.exe".to_string(),
             },
             RunningProcess {
                 pid: 30,
+                parent_pid: 0,
                 name: "Spotify.exe".to_string(),
             },
             RunningProcess {
                 pid: 40,
+                parent_pid: 0,
                 name: "MsMpEng.exe".to_string(),
             },
             RunningProcess {
                 pid: 50,
+                parent_pid: 0,
                 name: "CustomTrayApp.exe".to_string(),
             },
             RunningProcess {
                 pid: 60,
+                parent_pid: 0,
                 name: "SearchHost.exe".to_string(),
             },
             RunningProcess {
                 pid: 70,
+                parent_pid: 0,
                 name: "tinybg.exe".to_string(),
             },
         ];
@@ -1069,6 +1077,7 @@ mod tests {
         let make_app = |name: &str, ram_mb: u64, cpu: f64| {
             let processes = vec![RunningProcess {
                 pid: 100,
+                parent_pid: 0,
                 name: name.to_string(),
             }];
             let mut metrics = HashMap::new();

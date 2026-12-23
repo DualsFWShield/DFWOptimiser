@@ -76,34 +76,304 @@ pub fn hide_console_window() {
 #[cfg(not(windows))]
 pub fn hide_console_window() {}
 
-/// Lance un exécutable en processus détaché sans fenêtre console héritée.
+/// Interroge l'identifiant d'application Microsoft Store / MSIX (`AUMID`) d'un PID.
 #[cfg(windows)]
-pub fn spawn_detached(executable: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    use std::path::Path;
-    use std::process::Stdio;
+pub fn query_process_aumid(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
+    use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-
-    let mut cmd = Command::new(executable);
-    if let Some(parent) = Path::new(executable).parent() {
-        if !parent.as_os_str().is_empty() && parent.exists() {
-            cmd.current_dir(parent);
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut len: u32 = 0;
+        let _ = GetApplicationUserModelId(handle, &mut len, std::ptr::null_mut());
+        if len == 0 || len > 512 {
+            CloseHandle(handle);
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        let rc = GetApplicationUserModelId(handle, &mut len, buf.as_mut_ptr());
+        CloseHandle(handle);
+        if rc == ERROR_SUCCESS {
+            let aumid = from_wide_null(&buf);
+            if aumid.trim().is_empty() {
+                None
+            } else {
+                Some(aumid)
+            }
+        } else {
+            None
         }
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Échec du lancement détaché de '{executable}' : {e}"))
 }
 
 #[cfg(not(windows))]
-pub fn spawn_detached(_executable: &str) -> Result<(), String> {
-    Err("Relance détachée disponible uniquement sous Windows".to_string())
+pub fn query_process_aumid(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Détecte un exécutable géré par Squirrel (Discord, Slack, Medal, etc.) situé dans
+/// `...\app-X.Y.Z\App.exe` et retourne `(Update.exe, ["--processStart", "App.exe"])`.
+pub fn resolve_squirrel_launcher(exe_path: &str) -> Option<(String, Vec<String>)> {
+    use std::path::Path;
+
+    let path = Path::new(exe_path);
+    let file_name = path.file_name()?.to_string_lossy().into_owned();
+    if file_name.is_empty() || file_name.eq_ignore_ascii_case("Update.exe") {
+        return None;
+    }
+    let parent = path.parent()?;
+    let parent_name = parent.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if !parent_name.starts_with("app-") {
+        return None;
+    }
+    let grandparent = parent.parent()?;
+    let candidate = grandparent.join("Update.exe");
+    if candidate.exists() {
+        Some((
+            candidate.to_string_lossy().into_owned(),
+            vec!["--processStart".to_string(), file_name],
+        ))
+    } else {
+        None
+    }
+}
+
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat('\\').take(backslashes));
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    out.extend(std::iter::repeat('\\').take(backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Construit une ligne de commande Windows correctement échappée pour `CreateProcessWithTokenW`.
+pub fn build_windows_cmdline(program: &str, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(quote_windows_arg(program));
+    for arg in args {
+        parts.push(quote_windows_arg(arg));
+    }
+    parts.join(" ")
+}
+
+#[cfg(windows)]
+fn spawn_deelevated_via_shell(
+    program: &str,
+    args: &[String],
+    working_dir: Option<&str>,
+) -> Result<(), String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessWithTokenW, OpenProcess, OpenProcessToken, LOGON_WITH_PROFILE,
+        PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        STARTF_USESHOWWINDOW, STARTUPINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+    };
+
+    // Best-effort privilege utile pour certaines configurations Windows
+    let _ = crate::memory_cleaner::enable_privilege("SeIncreaseQuotaPrivilege");
+
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.is_null() {
+            return Err("Fenêtre shell Explorer introuvable".to_string());
+        }
+        let mut shell_pid: u32 = 0;
+        GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+        if shell_pid == 0 {
+            return Err("PID d'Explorer introuvable".to_string());
+        }
+
+        let mut shell_proc: HANDLE = OpenProcess(PROCESS_QUERY_INFORMATION, 0, shell_pid);
+        if shell_proc.is_null() {
+            shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid);
+        }
+        if shell_proc.is_null() {
+            return Err(format!("Impossible d'ouvrir Explorer (code {})", GetLastError()));
+        }
+
+        let mut shell_token: HANDLE = null_mut();
+        let ok_tok = OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &mut shell_token);
+        CloseHandle(shell_proc);
+        if ok_tok == 0 || shell_token.is_null() {
+            return Err(format!(
+                "OpenProcessToken sur Explorer a échoué (code {})",
+                GetLastError()
+            ));
+        }
+
+        let mut primary_token: HANDLE = null_mut();
+        let desired = TOKEN_QUERY
+            | TOKEN_ASSIGN_PRIMARY
+            | TOKEN_DUPLICATE
+            | TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID;
+        let ok_dup = DuplicateTokenEx(
+            shell_token,
+            desired,
+            null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_token,
+        );
+        CloseHandle(shell_token);
+        if ok_dup == 0 || primary_token.is_null() {
+            return Err(format!(
+                "DuplicateTokenEx a échoué (code {})",
+                GetLastError()
+            ));
+        }
+
+        let cmdline = build_windows_cmdline(program, args);
+        let mut cmdline_wide = to_wide_null(&cmdline);
+        let work_dir_wide = working_dir.map(to_wide_null);
+        let work_dir_ptr = work_dir_wide
+            .as_ref()
+            .map(|w| w.as_ptr())
+            .unwrap_or(null());
+
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_SHOWNORMAL as u16;
+
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok_proc = CreateProcessWithTokenW(
+            primary_token,
+            LOGON_WITH_PROFILE,
+            null(),
+            cmdline_wide.as_mut_ptr(),
+            0,
+            null(),
+            work_dir_ptr,
+            &si,
+            &mut pi,
+        );
+        let last_err = GetLastError();
+        CloseHandle(primary_token);
+
+        if ok_proc == 0 {
+            return Err(format!(
+                "CreateProcessWithTokenW a échoué pour '{program}' (code {last_err})"
+            ));
+        }
+
+        if !pi.hProcess.is_null() {
+            CloseHandle(pi.hProcess);
+        }
+        if !pi.hThread.is_null() {
+            CloseHandle(pi.hThread);
+        }
+        Ok(())
+    }
+}
+
+/// Lance une application utilisateur proprement (non-élevée si possible, compatible MSIX/Store et Squirrel).
+#[cfg(windows)]
+pub fn spawn_user_app(
+    executable: &str,
+    args: &[String],
+    aumid: Option<&str>,
+) -> Result<(), String> {
+    use std::path::Path;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let (program, effective_args, working_dir) = if let Some(id) = aumid.filter(|s| !s.trim().is_empty()) {
+        (
+            r"C:\Windows\explorer.exe".to_string(),
+            vec![format!(r"shell:AppsFolder\{}", id.trim())],
+            None,
+        )
+    } else {
+        let dir = Path::new(executable)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.exists())
+            .map(|p| p.to_string_lossy().into_owned());
+        (executable.to_string(), args.to_vec(), dir)
+    };
+
+    if is_elevated() && spawn_deelevated_via_shell(&program, &effective_args, working_dir.as_deref()).is_ok() {
+        return Ok(());
+    }
+
+    // Repli propre via ShellExecuteW (sans DETACHED_PROCESS ni Stdio::null qui cassent Electron/Spotify)
+    let op_wide = to_wide_null("open");
+    let prog_wide = to_wide_null(&program);
+    let params_str = effective_args
+        .iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params_wide = if params_str.is_empty() {
+        None
+    } else {
+        Some(to_wide_null(&params_str))
+    };
+    let dir_wide = working_dir.as_deref().map(to_wide_null);
+
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op_wide.as_ptr(),
+            prog_wide.as_ptr(),
+            params_wide.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null()),
+            dir_wide.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) > 32 {
+        return Ok(());
+    }
+
+    // Dernier repli standard
+    let mut cmd = Command::new(&program);
+    cmd.args(&effective_args);
+    if let Some(dir) = working_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Échec de la relance de '{program}' : {e}"))
+}
+
+#[cfg(not(windows))]
+pub fn spawn_user_app(
+    _executable: &str,
+    _args: &[String],
+    _aumid: Option<&str>,
+) -> Result<(), String> {
+    Err("Relance d'application disponible uniquement sous Windows".to_string())
 }
 
 /// Exécute une commande utilitaire (ex. `powercfg`, `nvidia-smi`) sans fenêtre flash sous Windows.
@@ -206,5 +476,45 @@ Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)
                 "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
             ]
         );
+    }
+
+    #[test]
+    fn builds_quoted_windows_cmdline() {
+        let cmd = build_windows_cmdline(
+            r"C:\Program Files\My App\app.exe",
+            &[
+                "--processStart".to_string(),
+                "My App.exe".to_string(),
+                r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".to_string(),
+            ],
+        );
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\My App\app.exe" --processStart "My App.exe" shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"#
+        );
+    }
+
+    #[test]
+    fn resolves_squirrel_launcher_when_update_exe_exists() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gamemode_rs_sq_{}_{nanos}",
+            std::process::id()
+        ));
+        let app_dir = root.join("app-1.0.99");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let update_exe = root.join("Update.exe");
+        let app_exe = app_dir.join("Discord.exe");
+        std::fs::write(&update_exe, b"").unwrap();
+        std::fs::write(&app_exe, b"").unwrap();
+
+        let resolved = resolve_squirrel_launcher(&app_exe.to_string_lossy()).unwrap();
+        assert_eq!(resolved.0, update_exe.to_string_lossy());
+        assert_eq!(resolved.1, vec!["--processStart", "Discord.exe"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,5 +1,7 @@
 //! Chargement, génération par défaut et validation de `config.json`.
 
+use crate::disk_cleaner::DiskCleanerConfig;
+use crate::memory_cleaner::MemoryCleanerConfig;
 use crate::safety;
 use crate::win_utils;
 use serde::{Deserialize, Serialize};
@@ -65,6 +67,10 @@ pub struct Config {
     #[serde(default = "default_watch_processes")]
     pub watch_processes: Vec<String>,
     #[serde(default = "default_true")]
+    pub detect_known_games: bool,
+    #[serde(default = "default_true")]
+    pub detect_fullscreen_d3d: bool,
+    #[serde(default = "default_true")]
     pub manage_power_plan: bool,
     #[serde(default = "default_power_plan_guid")]
     pub game_power_plan_guid: String,
@@ -76,6 +82,10 @@ pub struct Config {
     pub whitelist_processes: Vec<String>,
     #[serde(default)]
     pub stop_services: Vec<ServiceRule>,
+    #[serde(default)]
+    pub memory_cleaner: MemoryCleanerConfig,
+    #[serde(default)]
+    pub disk_cleaner: DiskCleanerConfig,
 }
 
 fn default_poll_interval_secs() -> u64 {
@@ -108,6 +118,8 @@ impl Default for Config {
             stop_grace_secs: default_stop_grace_secs(),
             graceful_timeout_secs: default_graceful_timeout_secs(),
             watch_processes: default_watch_processes(),
+            detect_known_games: true,
+            detect_fullscreen_d3d: true,
             manage_power_plan: true,
             game_power_plan_guid: default_power_plan_guid(),
             relaunch_all_closed_apps: true,
@@ -117,7 +129,7 @@ impl Default for Config {
                     name: "Widgets.exe".to_string(),
                     category: ResourceCategory::Gpu,
                     enabled: true,
-                    force_kill: false,
+                    force_kill: true,
                     relaunch_on_exit: false,
                     note: "Widgets Windows 11 (utilise WebView2, RAM et GPU).".to_string(),
                 },
@@ -125,7 +137,7 @@ impl Default for Config {
                     name: "WidgetService.exe".to_string(),
                     category: ResourceCategory::Ram,
                     enabled: true,
-                    force_kill: false,
+                    force_kill: true,
                     relaunch_on_exit: false,
                     note: "Service compagnon des Widgets Windows 11.".to_string(),
                 },
@@ -166,7 +178,7 @@ impl Default for Config {
                     name: "Discord.exe".to_string(),
                     category: ResourceCategory::Gpu,
                     enabled: false,
-                    force_kill: false,
+                    force_kill: true,
                     relaunch_on_exit: true,
                     note: "Discord (Electron) : consomme RAM/GPU. Laissez désactivé si vous utilisez le vocal en jeu.".to_string(),
                 },
@@ -174,15 +186,15 @@ impl Default for Config {
                     name: "Spotify.exe".to_string(),
                     category: ResourceCategory::Ram,
                     enabled: false,
-                    force_kill: false,
+                    force_kill: true,
                     relaunch_on_exit: true,
-                    note: "Spotify : consomme RAM et accélération matérielle. Désactivé par défaut.".to_string(),
+                    note: "Spotify : consomme RAM et accélération matérielle (se réduit dans le tray au lieu de quitter en mode doux).".to_string(),
                 },
                 ProcessRule {
                     name: "msedgewebview2.exe".to_string(),
                     category: ResourceCategory::Gpu,
                     enabled: false,
-                    force_kill: false,
+                    force_kill: true,
                     relaunch_on_exit: false,
                     note: "Processus WebView2 partagé par plusieurs applis (Teams, Widgets, etc.). Activez avec prudence.".to_string(),
                 },
@@ -190,7 +202,7 @@ impl Default for Config {
                     name: "PhoneExperienceHost.exe".to_string(),
                     category: ResourceCategory::Ram,
                     enabled: false,
-                    force_kill: false,
+                    force_kill: true,
                     relaunch_on_exit: true,
                     note: "Application Mobile connecté (Phone Link). Désactivé par défaut.".to_string(),
                 },
@@ -198,7 +210,7 @@ impl Default for Config {
                     name: "CrossDeviceService.exe".to_string(),
                     category: ResourceCategory::Ram,
                     enabled: false,
-                    force_kill: false,
+                    force_kill: true,
                     relaunch_on_exit: false,
                     note: "Service d'appareils associés Windows 11. Désactivé par défaut.".to_string(),
                 },
@@ -206,7 +218,7 @@ impl Default for Config {
                     name: "wallpaper64.exe".to_string(),
                     category: ResourceCategory::Gpu,
                     enabled: false,
-                    force_kill: false,
+                    force_kill: true,
                     relaunch_on_exit: true,
                     note: "Wallpaper Engine (64-bit) : libère de la VRAM et de la charge GPU 3D. Désactivé par défaut.".to_string(),
                 },
@@ -214,7 +226,7 @@ impl Default for Config {
                     name: "wallpaper32.exe".to_string(),
                     category: ResourceCategory::Gpu,
                     enabled: false,
-                    force_kill: false,
+                    force_kill: true,
                     relaunch_on_exit: true,
                     note: "Wallpaper Engine (32-bit) : libère de la VRAM et de la charge GPU 3D. Désactivé par défaut.".to_string(),
                 },
@@ -247,6 +259,8 @@ impl Default for Config {
                     note: "Spouleur d'impression : désactivé par défaut (activez seulement si vous n'imprimez pas).".to_string(),
                 },
             ],
+            memory_cleaner: MemoryCleanerConfig::default(),
+            disk_cleaner: DiskCleanerConfig::default(),
         }
     }
 }
@@ -344,6 +358,19 @@ impl Config {
             }
         }
 
+        if self.memory_cleaner.auto_clean_below_free_percent > 95 {
+            errors.push(
+                "memory_cleaner.auto_clean_below_free_percent doit être <= 95 %.".to_string(),
+            );
+        }
+        for excl in &self.memory_cleaner.excluded_processes {
+            if excl.trim().is_empty() {
+                errors.push(
+                    "memory_cleaner.excluded_processes contient une entrée vide.".to_string(),
+                );
+            }
+        }
+
         if errors.is_empty() {
             Ok(report)
         } else {
@@ -359,8 +386,9 @@ impl Config {
                 path.display()
             )
         })?;
-        let config: Config = serde_json::from_str(&content)
+        let mut config: Config = serde_json::from_str(&content)
             .map_err(|e| format!("JSON invalide dans '{}' : {e}", path.display()))?;
+        config.memory_cleaner.areas.normalize();
         let report = config.validate().map_err(|errs| {
             format!(
                 "Configuration invalide dans '{}' :\n  - {}",
@@ -474,6 +502,8 @@ mod tests {
         assert_eq!(parsed.stop_grace_secs, 10);
         assert_eq!(parsed.graceful_timeout_secs, 3);
         assert_eq!(parsed.watch_processes, vec!["VALORANT-Win64-Shipping.exe"]);
+        assert!(parsed.detect_known_games);
+        assert!(parsed.detect_fullscreen_d3d);
         assert_eq!(parsed.game_power_plan_guid, DEFAULT_HIGH_PERF_PLAN_GUID);
 
         let enabled_procs: Vec<&str> = parsed
@@ -483,7 +513,18 @@ mod tests {
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(enabled_procs, vec!["Widgets.exe", "WidgetService.exe"]);
-        assert!(parsed.kill_processes.iter().all(|p| !p.force_kill));
+        let spotify = parsed
+            .kill_processes
+            .iter()
+            .find(|p| p.name == "Spotify.exe")
+            .unwrap();
+        assert!(spotify.force_kill);
+        let chrome = parsed
+            .kill_processes
+            .iter()
+            .find(|p| p.name == "chrome.exe")
+            .unwrap();
+        assert!(!chrome.force_kill);
 
         let enabled_svcs: Vec<&str> = parsed
             .stop_services
@@ -607,11 +648,29 @@ mod tests {
         }"#;
         let parsed: Config = serde_json::from_str(legacy_json).unwrap();
         assert!(parsed.whitelist_processes.is_empty());
+        assert!(parsed.detect_known_games);
+        assert!(parsed.detect_fullscreen_d3d);
+        assert!(parsed.memory_cleaner.clean_on_game_start);
+        assert!(parsed.memory_cleaner.clean_while_gaming);
         assert!(parsed.validate().is_ok());
 
         let mut invalid = Config::default();
         invalid.whitelist_processes.push("   ".to_string());
         let errs = invalid.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("whitelist_processes")));
+    }
+
+    #[test]
+    fn memory_cleaner_config_defaults_and_validates() {
+        let mut cfg = Config::default();
+        assert!(cfg.memory_cleaner.clean_on_game_start);
+        assert!(cfg.memory_cleaner.areas.standby_list);
+        assert!(!cfg.memory_cleaner.areas.standby_list_low_priority);
+        assert!(cfg.validate().is_ok());
+
+        cfg.memory_cleaner.auto_clean_below_free_percent = 99;
+        cfg.memory_cleaner.excluded_processes.push("  ".to_string());
+        let errs = cfg.validate().unwrap_err();
+        assert_eq!(errs.len(), 2);
     }
 }

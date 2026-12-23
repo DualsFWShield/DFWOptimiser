@@ -7,14 +7,17 @@
 use crate::analyzer::{AnalyzedApp, ProcessAnalyzer};
 use crate::config::{self, Config, ProcessRule, ResourceCategory, ValidationReport};
 use crate::detect::{self, DebounceAction, DebounceMachine};
+use crate::disk_cleaner::{self, CleanerEntry, ScanResult};
 use crate::gui::GuiOptions;
+use crate::memory_cleaner::{self, MemoryArea, MemoryCleanReport};
 use crate::metrics::{self, ActionCounts, SystemMetrics};
 use crate::optimizer::{self, WindowsSystemRestorer};
 use crate::safety;
 use crate::state;
 use crate::win_utils;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -46,8 +49,49 @@ pub enum WorkerCommand {
     },
     ToggleService(usize),
     TogglePowerPlan,
+    CleanMemoryNow(String),
+    ToggleMemoryArea(MemoryArea),
+    ToggleCleanOnGameStart,
+    ToggleCleanWhileGaming,
+    CycleAutoCleanInterval,
+    CycleAutoCleanBelowPercent,
+    ToggleMemoryHotkey,
+    ToggleMemoryNotifications,
+    ToggleProtectGamesInCleaner,
+    AddMemoryExclusion(String),
+    RemoveMemoryExclusion(String),
+    LoadDiskEntries,
+    ScanDiskNow,
+    CleanDiskNow,
+    CancelDiskOp,
+    ToggleDiskEntry(String),
+    SelectSafeDiskDefaults,
+    DeselectAllDiskEntries,
     ReloadConfig,
     Shutdown,
+}
+
+/// Vue légère d'une entrée du nettoyeur disque affichée dans la GUI.
+#[derive(Debug, Clone)]
+pub struct DiskEntryView {
+    pub name: String,
+    pub category: String,
+    pub category_order: u16,
+    pub warning: Option<String>,
+    pub source_label: String,
+    pub is_volume_cache: bool,
+    pub default_checked: bool,
+    pub selected: bool,
+    pub scanned: bool,
+    pub file_count: usize,
+    pub reg_count: usize,
+    pub bytes: u64,
+}
+
+#[derive(Default)]
+struct DiskRuntimeCache {
+    entries: Vec<CleanerEntry>,
+    scans: HashMap<String, ScanResult>,
 }
 
 /// État instantané consommé en lecture par le rendu GDI.
@@ -65,6 +109,17 @@ pub struct UiSnapshot {
     pub config: Config,
     pub blocked_warnings: Vec<String>,
     pub analyzed_apps: Vec<AnalyzedApp>,
+    pub last_memory_clean: Option<MemoryCleanReport>,
+    pub memory_clean_in_progress: bool,
+    pub disk_entries: Vec<DiskEntryView>,
+    pub disk_loaded: bool,
+    pub disk_busy: bool,
+    pub disk_status: String,
+    pub disk_source_summary: String,
+    pub disk_reclaimable_bytes: u64,
+    pub disk_last_freed_bytes: Option<u64>,
+    pub notification_seq: u64,
+    pub last_notification: Option<(String, String)>,
     pub logs: VecDeque<String>,
 }
 
@@ -83,6 +138,17 @@ impl UiSnapshot {
             config,
             blocked_warnings: Vec::new(),
             analyzed_apps: Vec::new(),
+            last_memory_clean: None,
+            memory_clean_in_progress: false,
+            disk_entries: Vec::new(),
+            disk_loaded: false,
+            disk_busy: false,
+            disk_status: "Ouvrez cet onglet pour charger les règles Winapp2 / Winsys.".to_string(),
+            disk_source_summary: String::new(),
+            disk_reclaimable_bytes: 0,
+            disk_last_freed_bytes: None,
+            notification_seq: 0,
+            last_notification: None,
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
         }
     }
@@ -124,7 +190,7 @@ pub struct GuiController {
 }
 
 impl GuiController {
-    pub fn spawn(opts: GuiOptions, notify: Box<dyn Fn() + Send + 'static>) -> Self {
+    pub fn spawn(opts: GuiOptions, notify: Box<dyn Fn() + Send + Sync + 'static>) -> Self {
         let (tx, rx) = mpsc::channel();
         let elevated = win_utils::is_elevated();
         let initial_config = ensure_and_load_config(&opts.config_path)
@@ -132,11 +198,12 @@ impl GuiController {
             .unwrap_or_default();
         let shared = Arc::new(Mutex::new(UiSnapshot::new(initial_config, elevated)));
         let worker_shared = Arc::clone(&shared);
+        let notify_arc: Arc<dyn Fn() + Send + Sync + 'static> = Arc::from(notify);
 
         let handle = thread::Builder::new()
             .name("gamemode-gui-worker".to_string())
             .spawn(move || {
-                worker_loop(opts, rx, worker_shared, notify);
+                worker_loop(opts, rx, worker_shared, notify_arc);
             })
             .expect("Impossible de démarrer le thread de fond gamemode-gui");
 
@@ -258,11 +325,11 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
         WorkerCommand::ToggleAutoRelaunchAll => {
             cfg.relaunch_all_closed_apps = !cfg.relaunch_all_closed_apps;
             Ok(Some(format!(
-                "Relance automatique de toutes les apps fermées : {}",
+                "Relance automatique globale : {}",
                 if cfg.relaunch_all_closed_apps {
-                    "activée"
+                    "activée (seules les apps marquées Relance ✓)"
                 } else {
-                    "désactivée (selon chaque règle)"
+                    "désactivée (aucune app ne sera relancée)"
                 }
             )))
         }
@@ -302,16 +369,36 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                 )))
             } else {
                 let relaunch = !safety::is_os_auto_respawn_helper(name);
+                let norm_new = safety::normalize_process_name(name);
+                let default_force = matches!(
+                    norm_new.as_str(),
+                    "spotify"
+                        | "discord"
+                        | "discordptb"
+                        | "discordcanary"
+                        | "widgets"
+                        | "widgetservice"
+                        | "phoneexperiencehost"
+                        | "crossdeviceservice"
+                        | "wallpaper64"
+                        | "wallpaper32"
+                        | "lively"
+                        | "rainmeter"
+                        | "translucenttb"
+                        | "onedrive"
+                        | "msedgewebview2"
+                );
                 cfg.kill_processes.push(ProcessRule {
                     name: name.clone(),
                     category: *category,
                     enabled: true,
-                    force_kill: false,
+                    force_kill: default_force,
                     relaunch_on_exit: relaunch,
                     note: "Ajouté depuis l'analyseur temps réel GUI.".to_string(),
                 });
                 Ok(Some(format!(
-                    "Processus '{name}' ajouté à kill_processes ({category}, Kill ON, relance: {}).",
+                    "Processus '{name}' ajouté à kill_processes ({category}, Kill ON, {}, relance: {}).",
+                    if default_force { "Force" } else { "Doux" },
                     if relaunch { "oui" } else { "non" }
                 )))
             }
@@ -384,8 +471,205 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                 }
             )))
         }
+        WorkerCommand::ToggleMemoryArea(area) => {
+            cfg.memory_cleaner.areas.toggle(*area);
+            let state = if cfg.memory_cleaner.areas.is_enabled(*area) {
+                "activée"
+            } else {
+                "désactivée"
+            };
+            Ok(Some(format!("Zone mémoire '{}' : {state}.", area.label_fr())))
+        }
+        WorkerCommand::ToggleCleanOnGameStart => {
+            cfg.memory_cleaner.clean_on_game_start = !cfg.memory_cleaner.clean_on_game_start;
+            Ok(Some(format!(
+                "Nettoyage RAM au lancement d'un jeu : {}",
+                if cfg.memory_cleaner.clean_on_game_start {
+                    "activé"
+                } else {
+                    "désactivé"
+                }
+            )))
+        }
+        WorkerCommand::ToggleCleanWhileGaming => {
+            cfg.memory_cleaner.clean_while_gaming = !cfg.memory_cleaner.clean_while_gaming;
+            Ok(Some(format!(
+                "Anti-stutter RAM en jeu (Standby < 20%) : {}",
+                if cfg.memory_cleaner.clean_while_gaming {
+                    "activé"
+                } else {
+                    "désactivé"
+                }
+            )))
+        }
+        WorkerCommand::CycleAutoCleanInterval => {
+            let next = match cfg.memory_cleaner.auto_clean_interval_mins {
+                0 => 15,
+                15 => 30,
+                30 => 60,
+                60 => 120,
+                120 => 240,
+                _ => 0,
+            };
+            cfg.memory_cleaner.auto_clean_interval_mins = next;
+            Ok(Some(if next == 0 {
+                "Nettoyage RAM périodique : désactivé.".to_string()
+            } else {
+                format!("Nettoyage RAM périodique : toutes les {next} min.")
+            }))
+        }
+        WorkerCommand::CycleAutoCleanBelowPercent => {
+            let next = match cfg.memory_cleaner.auto_clean_below_free_percent {
+                0 => 10,
+                10 => 15,
+                15 => 20,
+                20 => 25,
+                25 => 30,
+                _ => 0,
+            };
+            cfg.memory_cleaner.auto_clean_below_free_percent = next;
+            Ok(Some(if next == 0 {
+                "Nettoyage RAM sur seuil libre : désactivé.".to_string()
+            } else {
+                format!("Nettoyage RAM auto si RAM libre < {next}%.")
+            }))
+        }
+        WorkerCommand::ToggleMemoryHotkey => {
+            cfg.memory_cleaner.enable_hotkey = !cfg.memory_cleaner.enable_hotkey;
+            Ok(Some(format!(
+                "Raccourci global Ctrl+Shift+M : {}",
+                if cfg.memory_cleaner.enable_hotkey {
+                    "activé"
+                } else {
+                    "désactivé"
+                }
+            )))
+        }
+        WorkerCommand::ToggleMemoryNotifications => {
+            cfg.memory_cleaner.show_notifications = !cfg.memory_cleaner.show_notifications;
+            Ok(Some(format!(
+                "Notifications de nettoyage RAM : {}",
+                if cfg.memory_cleaner.show_notifications {
+                    "activées"
+                } else {
+                    "désactivées"
+                }
+            )))
+        }
+        WorkerCommand::ToggleProtectGamesInCleaner => {
+            cfg.memory_cleaner.protect_games_and_whitelist =
+                !cfg.memory_cleaner.protect_games_and_whitelist;
+            Ok(Some(format!(
+                "Protection jeux & whitelist dans Working Set : {}",
+                if cfg.memory_cleaner.protect_games_and_whitelist {
+                    "activée"
+                } else {
+                    "désactivée"
+                }
+            )))
+        }
+        WorkerCommand::AddMemoryExclusion(name) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err("Nom de processus vide.".to_string());
+            }
+            let norm = safety::normalize_process_name(trimmed);
+            if !cfg
+                .memory_cleaner
+                .excluded_processes
+                .iter()
+                .any(|p| safety::normalize_process_name(p) == norm)
+            {
+                cfg.memory_cleaner.excluded_processes.push(trimmed.to_string());
+                Ok(Some(format!(
+                    "'{trimmed}' exclu du nettoyage Working Set."
+                )))
+            } else {
+                Ok(None)
+            }
+        }
+        WorkerCommand::RemoveMemoryExclusion(name) => {
+            let norm = safety::normalize_process_name(name);
+            let before = cfg.memory_cleaner.excluded_processes.len();
+            cfg.memory_cleaner
+                .excluded_processes
+                .retain(|p| safety::normalize_process_name(p) != norm);
+            if cfg.memory_cleaner.excluded_processes.len() < before {
+                Ok(Some(format!(
+                    "'{name}' retiré des exclusions Working Set."
+                )))
+            } else {
+                Ok(None)
+            }
+        }
         _ => Ok(None),
     }
+}
+
+fn run_memory_clean(
+    cfg: &Config,
+    game_active: bool,
+    reason: &str,
+    shared: &Arc<Mutex<UiSnapshot>>,
+    notify: &(dyn Fn() + Send + 'static),
+) {
+    update_and_notify(shared, notify, |s| {
+        s.memory_clean_in_progress = true;
+        s.push_log(format!("Nettoyage mémoire en cours ({reason})..."));
+    });
+
+    let report = memory_cleaner::clean_memory(&cfg.memory_cleaner.areas, cfg, game_active, reason);
+    let summary_line = report.format_compact_summary();
+    let after_metrics = metrics::capture_metrics();
+    let notif_body = if report.failed_count() == report.outcomes.len() && !report.outcomes.is_empty() {
+        format!("Échec : {}", report.outcomes[0].error.as_deref().unwrap_or("erreur inconnue"))
+    } else {
+        summary_line.clone()
+    };
+    let send_notif = cfg.memory_cleaner.show_notifications;
+
+    update_and_notify(shared, notify, |s| {
+        s.memory_clean_in_progress = false;
+        s.metrics = after_metrics;
+        s.push_log(format!("[RAM] {summary_line}"));
+        for outcome in &report.outcomes {
+            if let Some(ref err) = outcome.error {
+                s.push_log(format!("[RAM ERR] {} : {err}", outcome.area.label_fr()));
+            }
+        }
+        s.last_memory_clean = Some(report);
+        if send_notif {
+            s.notification_seq = s.notification_seq.saturating_add(1);
+            s.last_notification = Some(("gamemode-rs — RAM nettoyée".to_string(), notif_body));
+        }
+    });
+}
+
+fn run_in_game_standby_clean(
+    cfg: &Config,
+    reason: &str,
+    shared: &Arc<Mutex<UiSnapshot>>,
+    notify: &(dyn Fn() + Send + 'static),
+) {
+    let report = memory_cleaner::clean_memory_in_game_standby(cfg, reason);
+    let summary_line = report.format_compact_summary();
+    let after_metrics = metrics::capture_metrics();
+    let send_notif = cfg.memory_cleaner.show_notifications;
+
+    update_and_notify(shared, notify, |s| {
+        s.metrics = after_metrics;
+        s.push_log(format!("[RAM] {summary_line}"));
+        for outcome in &report.outcomes {
+            if let Some(ref err) = outcome.error {
+                s.push_log(format!("[RAM ERR] {} : {err}", outcome.area.label_fr()));
+            }
+        }
+        s.last_memory_clean = Some(report);
+        if send_notif {
+            s.notification_seq = s.notification_seq.saturating_add(1);
+            s.last_notification = Some(("gamemode-rs — Anti-stutter RAM".to_string(), summary_line));
+        }
+    });
 }
 
 fn run_activation(
@@ -411,12 +695,33 @@ fn run_activation(
                 &summary.counts,
                 summary.power_plan_summary.as_deref(),
             );
+            let mc_report = summary.memory_clean_report;
+            let notes = summary.notes;
+            let send_notif = cfg.memory_cleaner.show_notifications && mc_report.is_some();
             update_and_notify(shared, notify, |s| {
                 s.active = true;
                 s.metrics = after;
                 s.last_counts = summary.counts;
                 s.last_power_plan = summary.power_plan_summary;
                 s.push_log(format!("Mode jeu ACTIF : {line}"));
+                for note in notes {
+                    s.push_log(format!("[INFO] {note}"));
+                }
+                if let Some(mc) = mc_report {
+                    let mc_line = mc.format_compact_summary();
+                    s.push_log(format!("[RAM] {mc_line}"));
+                    for outcome in &mc.outcomes {
+                        if let Some(ref err) = outcome.error {
+                            s.push_log(format!("[RAM ERR] {} : {err}", outcome.area.label_fr()));
+                        }
+                    }
+                    s.last_memory_clean = Some(mc);
+                    if send_notif {
+                        s.notification_seq = s.notification_seq.saturating_add(1);
+                        s.last_notification =
+                            Some(("gamemode-rs — Mode Jeu & RAM".to_string(), mc_line));
+                    }
+                }
             });
         }
         Err(err) => {
@@ -464,12 +769,297 @@ fn run_restore(
     }
 }
 
+fn build_disk_views(cache: &DiskRuntimeCache, cfg: &Config) -> (Vec<DiskEntryView>, u64) {
+    let mut views = Vec::with_capacity(cache.entries.len());
+    let mut total = 0u64;
+    for entry in &cache.entries {
+        let (category, category_order) = disk_cleaner::resolve_category(entry);
+        let selected = cfg.disk_cleaner.is_selected(entry);
+        let scan = cache.scans.get(&entry.name.to_ascii_lowercase());
+        let (scanned, file_count, reg_count, bytes) = match scan {
+            Some(sr) => (
+                true,
+                sr.files_to_delete.len(),
+                sr.registry_to_delete.len(),
+                sr.total_bytes,
+            ),
+            None => (false, 0, 0, 0),
+        };
+        if selected {
+            total = total.saturating_add(bytes);
+        }
+        views.push(DiskEntryView {
+            name: entry.name.clone(),
+            category,
+            category_order,
+            warning: entry.warning.clone(),
+            source_label: entry.source_label.clone(),
+            is_volume_cache: entry.volume_cache.is_some(),
+            default_checked: entry.default_checked,
+            selected,
+            scanned,
+            file_count,
+            reg_count,
+            bytes,
+        });
+    }
+    (views, total)
+}
+
+fn spawn_disk_load(
+    cfg: Config,
+    shared: Arc<Mutex<UiSnapshot>>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
+    cache: Arc<Mutex<DiskRuntimeCache>>,
+) {
+    {
+        let mut s = shared.lock().unwrap();
+        if s.disk_busy {
+            return;
+        }
+        s.disk_busy = true;
+        s.disk_status = "Chargement des règles Winapp2 / Winsys...".to_string();
+    }
+    notify();
+
+    let _ = thread::Builder::new()
+        .name("gamemode-disk-load".to_string())
+        .spawn(move || {
+            let db = disk_cleaner::load_installed_entries(&cfg.disk_cleaner, win_utils::is_elevated());
+            let (views, total) = {
+                let mut c = cache.lock().unwrap();
+                c.entries = db.entries;
+                c.scans.clear();
+                build_disk_views(&c, &cfg)
+            };
+            let count = views.len();
+            {
+                let mut s = shared.lock().unwrap();
+                s.disk_entries = views;
+                s.disk_loaded = true;
+                s.disk_busy = false;
+                s.disk_reclaimable_bytes = total;
+                s.disk_source_summary = db.source_summary.clone();
+                s.disk_status = format!(
+                    "{count} règle(s) détectée(s) sur ce PC ({} parsées).",
+                    db.total_rules_parsed
+                );
+                s.push_log(format!(
+                    "[DISQUE] Base chargée : {} ({count} règle(s) applicables).",
+                    db.source_summary
+                ));
+            }
+            notify();
+        });
+}
+
+fn spawn_disk_scan(
+    cfg: Config,
+    shared: Arc<Mutex<UiSnapshot>>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
+    cache: Arc<Mutex<DiskRuntimeCache>>,
+    cancel: Arc<AtomicBool>,
+) {
+    cancel.store(false, Ordering::SeqCst);
+    {
+        let mut s = shared.lock().unwrap();
+        if s.disk_busy {
+            return;
+        }
+        s.disk_busy = true;
+        s.disk_status = "Préparation de l'analyse disque...".to_string();
+    }
+    notify();
+
+    let _ = thread::Builder::new()
+        .name("gamemode-disk-scan".to_string())
+        .spawn(move || {
+            let entries = {
+                let mut c = cache.lock().unwrap();
+                if c.entries.is_empty() {
+                    let db = disk_cleaner::load_installed_entries(
+                        &cfg.disk_cleaner,
+                        win_utils::is_elevated(),
+                    );
+                    c.entries = db.entries;
+                    let mut s = shared.lock().unwrap();
+                    s.disk_loaded = true;
+                    s.disk_source_summary = db.source_summary;
+                }
+                c.scans.clear();
+                c.entries
+                    .iter()
+                    .filter(|e| cfg.disk_cleaner.is_selected(e))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+
+            let total_entries = entries.len();
+            let mut processed = 0usize;
+            for entry in entries {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                processed += 1;
+                {
+                    let mut s = shared.lock().unwrap();
+                    s.disk_status = format!(
+                        "Analyse ({processed}/{total_entries}) : {}",
+                        entry.name
+                    );
+                }
+                notify();
+
+                let result = disk_cleaner::analyze_entry(
+                    &entry,
+                    &cfg.disk_cleaner.global_exclusions,
+                    &cancel,
+                );
+                let mut c = cache.lock().unwrap();
+                c.scans.insert(entry.name.to_ascii_lowercase(), result);
+            }
+
+            let cancelled = cancel.load(Ordering::Relaxed);
+            let (views, total_bytes) = {
+                let c = cache.lock().unwrap();
+                build_disk_views(&c, &cfg)
+            };
+            {
+                let mut s = shared.lock().unwrap();
+                s.disk_entries = views;
+                s.disk_busy = false;
+                s.disk_reclaimable_bytes = total_bytes;
+                let status_line = if cancelled {
+                    format!(
+                        "Analyse annulée ({processed}/{total_entries}). Récupérable : {}.",
+                        disk_cleaner::format_bytes(total_bytes)
+                    )
+                } else {
+                    format!(
+                        "Analyse terminée ({total_entries} règle(s)). Récupérable : {}.",
+                        disk_cleaner::format_bytes(total_bytes)
+                    )
+                };
+                s.disk_status = status_line.clone();
+                s.push_log(format!("[DISQUE] {status_line}"));
+            }
+            notify();
+        });
+}
+
+fn spawn_disk_clean(
+    cfg: Config,
+    shared: Arc<Mutex<UiSnapshot>>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
+    cache: Arc<Mutex<DiskRuntimeCache>>,
+    cancel: Arc<AtomicBool>,
+) {
+    cancel.store(false, Ordering::SeqCst);
+    {
+        let mut s = shared.lock().unwrap();
+        if s.disk_busy {
+            return;
+        }
+        s.disk_busy = true;
+        s.disk_status = "Préparation du nettoyage disque...".to_string();
+    }
+    notify();
+
+    let _ = thread::Builder::new()
+        .name("gamemode-disk-clean".to_string())
+        .spawn(move || {
+            let targets = {
+                let c = cache.lock().unwrap();
+                c.entries
+                    .iter()
+                    .filter(|e| cfg.disk_cleaner.is_selected(e))
+                    .map(|e| (e.clone(), c.scans.get(&e.name.to_ascii_lowercase()).cloned()))
+                    .collect::<Vec<_>>()
+            };
+
+            let total_targets = targets.len();
+            let mut freed_total = 0u64;
+            let mut files_total = 0usize;
+            let mut regs_total = 0usize;
+            let mut done = 0usize;
+
+            for (entry, existing_scan) in targets {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                done += 1;
+                {
+                    let mut s = shared.lock().unwrap();
+                    s.disk_status = format!("Nettoyage ({done}/{total_targets}) : {}", entry.name);
+                }
+                notify();
+
+                let scan = match existing_scan {
+                    Some(sr) => sr,
+                    None => disk_cleaner::analyze_entry(
+                        &entry,
+                        &cfg.disk_cleaner.global_exclusions,
+                        &cancel,
+                    ),
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if scan.total_bytes == 0 && scan.item_count() == 0 {
+                    continue;
+                }
+                let outcome = disk_cleaner::clean_entry(
+                    &scan,
+                    &entry,
+                    &cfg.disk_cleaner.global_exclusions,
+                    &cfg.disk_cleaner.cookie_domains_to_keep,
+                    &cancel,
+                );
+                freed_total = freed_total.saturating_add(outcome.bytes_freed);
+                files_total += outcome.files_deleted;
+                regs_total += outcome.registry_deleted;
+
+                let mut c = cache.lock().unwrap();
+                c.scans.remove(&entry.name.to_ascii_lowercase());
+            }
+
+            let cancelled = cancel.load(Ordering::Relaxed);
+            let (views, remaining_bytes) = {
+                let c = cache.lock().unwrap();
+                build_disk_views(&c, &cfg)
+            };
+            let freed_label = disk_cleaner::format_bytes(freed_total);
+            let status_msg = if cancelled {
+                format!("Nettoyage annulé — {freed_label} libérés ({files_total} élément(s)).")
+            } else {
+                format!("Nettoyage terminé — {freed_label} libérés ({files_total} fich., {regs_total} rég.).")
+            };
+            {
+                let mut s = shared.lock().unwrap();
+                s.disk_entries = views;
+                s.disk_busy = false;
+                s.disk_reclaimable_bytes = remaining_bytes;
+                s.disk_last_freed_bytes = Some(freed_total);
+                s.disk_status = status_msg.clone();
+                s.push_log(format!("[DISQUE] {status_msg}"));
+                if cfg.memory_cleaner.show_notifications && !cancelled && freed_total > 0 {
+                    s.notification_seq = s.notification_seq.saturating_add(1);
+                    s.last_notification =
+                        Some(("gamemode-rs — Disque nettoyé".to_string(), status_msg));
+                }
+            }
+            notify();
+        });
+}
+
 fn worker_loop(
     opts: GuiOptions,
     rx: Receiver<WorkerCommand>,
     shared: Arc<Mutex<UiSnapshot>>,
-    notify: Box<dyn Fn() + Send + 'static>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
 ) {
+    let disk_cache = Arc::new(Mutex::new(DiskRuntimeCache::default()));
+    let disk_cancel = Arc::new(AtomicBool::new(false));
     let mut analyzer = ProcessAnalyzer::new();
     let mut active_config = match ensure_and_load_config(&opts.config_path) {
         Ok((cfg, report)) => {
@@ -499,7 +1089,7 @@ fn worker_loop(
     if !win_utils::is_elevated() {
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.push_log(
-                "[AVERTISSEMENT] Mode non-administrateur : services et plan d'alimentation ignorés.",
+                "[AVERTISSEMENT] Mode non-administrateur : nettoyeur RAM, services et plan d'alimentation ignorés.",
             );
         });
     }
@@ -526,16 +1116,114 @@ fn worker_loop(
         active_config.start_delay_secs,
         active_config.stop_grace_secs,
     );
+    let mut last_auto_clean_interval = Instant::now();
+    let mut last_auto_clean_low_ram: Option<Instant> = None;
+    let mut last_in_game_standby_clean: Option<Instant> = None;
+    let mut last_cleaned_game_key: Option<String> = None;
 
     loop {
         let wait = Duration::from_secs(active_config.poll_interval_secs.max(1));
         match rx.recv_timeout(wait) {
             Ok(cmd) => match cmd {
                 WorkerCommand::Shutdown => {
+                    disk_cancel.store(true, Ordering::SeqCst);
                     if manual_active || debounce.is_active() || opts.state_path.exists() {
                         run_restore(&opts.state_path, &shared, notify.as_ref(), "Fermeture");
                     }
                     break;
+                }
+                WorkerCommand::LoadDiskEntries => {
+                    spawn_disk_load(
+                        active_config.clone(),
+                        Arc::clone(&shared),
+                        Arc::clone(&notify),
+                        Arc::clone(&disk_cache),
+                    );
+                }
+                WorkerCommand::ScanDiskNow => {
+                    spawn_disk_scan(
+                        active_config.clone(),
+                        Arc::clone(&shared),
+                        Arc::clone(&notify),
+                        Arc::clone(&disk_cache),
+                        Arc::clone(&disk_cancel),
+                    );
+                }
+                WorkerCommand::CleanDiskNow => {
+                    spawn_disk_clean(
+                        active_config.clone(),
+                        Arc::clone(&shared),
+                        Arc::clone(&notify),
+                        Arc::clone(&disk_cache),
+                        Arc::clone(&disk_cancel),
+                    );
+                }
+                WorkerCommand::CancelDiskOp => {
+                    disk_cancel.store(true, Ordering::SeqCst);
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.disk_status = "Annulation en cours...".to_string();
+                    });
+                }
+                WorkerCommand::ToggleDiskEntry(name) => {
+                    let target_opt = {
+                        let c = disk_cache.lock().unwrap();
+                        c.entries
+                            .iter()
+                            .find(|e| e.name.eq_ignore_ascii_case(&name))
+                            .cloned()
+                    };
+                    if let Some(entry) = target_opt {
+                        let next_sel = active_config.disk_cleaner.toggle_entry(&entry);
+                        let _ = active_config.save_to_path(&opts.config_path);
+                        let (views, total) = {
+                            let c = disk_cache.lock().unwrap();
+                            build_disk_views(&c, &active_config)
+                        };
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            s.config = active_config.clone();
+                            s.disk_entries = views;
+                            s.disk_reclaimable_bytes = total;
+                            s.push_log(format!(
+                                "[DISQUE] '{}' : {}",
+                                entry.name,
+                                if next_sel { "sélectionné" } else { "désélectionné" }
+                            ));
+                        });
+                    }
+                }
+                WorkerCommand::SelectSafeDiskDefaults => {
+                    active_config.disk_cleaner.reset_to_defaults();
+                    let _ = active_config.save_to_path(&opts.config_path);
+                    let (views, total) = {
+                        let c = disk_cache.lock().unwrap();
+                        build_disk_views(&c, &active_config)
+                    };
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.config = active_config.clone();
+                        s.disk_entries = views;
+                        s.disk_reclaimable_bytes = total;
+                        s.push_log("[DISQUE] Sélection réinitialisée aux défauts sûrs.");
+                    });
+                }
+                WorkerCommand::DeselectAllDiskEntries => {
+                    let entries = {
+                        let c = disk_cache.lock().unwrap();
+                        c.entries.clone()
+                    };
+                    for e in &entries {
+                        active_config.disk_cleaner.set_entry_selected(e, false);
+                    }
+                    let _ = active_config.save_to_path(&opts.config_path);
+                    let (views, total) = {
+                        let c = disk_cache.lock().unwrap();
+                        build_disk_views(&c, &active_config)
+                    };
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.config = active_config.clone();
+                        s.disk_entries = views;
+                        s.disk_reclaimable_bytes = total;
+                        s.push_log("[DISQUE] Toutes les règles disque décochées.");
+                    });
                 }
                 WorkerCommand::SetWatching(enabled) => {
                     watching = enabled;
@@ -599,6 +1287,15 @@ fn worker_loop(
                         }
                     });
                 }
+                WorkerCommand::CleanMemoryNow(reason) => {
+                    run_memory_clean(
+                        &active_config,
+                        manual_active || debounce.is_active(),
+                        &reason,
+                        &shared,
+                        notify.as_ref(),
+                    );
+                }
                 WorkerCommand::ToggleProcess(_)
                 | WorkerCommand::ToggleForceKill(_)
                 | WorkerCommand::ToggleRelaunch(_)
@@ -608,7 +1305,17 @@ fn worker_loop(
                 | WorkerCommand::AddToWhitelist { .. }
                 | WorkerCommand::RemoveFromWhitelist { .. }
                 | WorkerCommand::ToggleService(_)
-                | WorkerCommand::TogglePowerPlan => {
+                | WorkerCommand::TogglePowerPlan
+                | WorkerCommand::ToggleMemoryArea(_)
+                | WorkerCommand::ToggleCleanOnGameStart
+                | WorkerCommand::ToggleCleanWhileGaming
+                | WorkerCommand::CycleAutoCleanInterval
+                | WorkerCommand::CycleAutoCleanBelowPercent
+                | WorkerCommand::ToggleMemoryHotkey
+                | WorkerCommand::ToggleMemoryNotifications
+                | WorkerCommand::ToggleProtectGamesInCleaner
+                | WorkerCommand::AddMemoryExclusion(_)
+                | WorkerCommand::RemoveMemoryExclusion(_) => {
                     match apply_config_command(&mut active_config, &cmd) {
                         Ok(Some(note)) => match active_config.save_to_path(&opts.config_path) {
                             Ok(()) => {
@@ -665,7 +1372,16 @@ fn worker_loop(
                 },
             },
             Err(RecvTimeoutError::Timeout) => {
-                let detection = detect::detect_game(&active_config.watch_processes);
+                let detection = detect::detect_game_with_options(
+                    &active_config.watch_processes,
+                    active_config.detect_known_games,
+                    active_config.detect_fullscreen_d3d,
+                );
+                let current_session_key = if detection.is_detected() {
+                    Some(detection.session_key())
+                } else {
+                    None
+                };
                 let detected_label = if detection.is_detected() {
                     detection.describe()
                 } else {
@@ -679,9 +1395,30 @@ fn worker_loop(
 
                 if watching && !manual_active {
                     match debounce.update(signal, Instant::now()) {
-                        DebounceAction::None => {}
+                        DebounceAction::None => {
+                            if debounce.is_active() {
+                                if let Some(ref key) = current_session_key {
+                                    if last_cleaned_game_key.as_deref() != Some(key.as_str()) {
+                                        last_cleaned_game_key = Some(key.clone());
+                                        if win_utils::is_elevated()
+                                            && active_config.memory_cleaner.clean_on_game_start
+                                            && active_config.memory_cleaner.areas.any_enabled()
+                                        {
+                                            run_memory_clean(
+                                                &active_config,
+                                                true,
+                                                &format!("lancement jeu : {detected_label}"),
+                                                &shared,
+                                                notify.as_ref(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         DebounceAction::Activate(sig) => {
                             let reason = sig.describe();
+                            last_cleaned_game_key = Some(sig.session_key());
                             run_activation(
                                 &active_config,
                                 &opts.state_path,
@@ -691,6 +1428,7 @@ fn worker_loop(
                             );
                         }
                         DebounceAction::Deactivate(sig) => {
+                            last_cleaned_game_key = None;
                             update_and_notify(&shared, notify.as_ref(), |s| {
                                 s.push_log(format!(
                                     "Jeu fermé ({}) : restauration automatique...",
@@ -703,6 +1441,70 @@ fn worker_loop(
                                 notify.as_ref(),
                                 "Fin de session",
                             );
+                        }
+                    }
+                }
+
+                if win_utils::is_elevated() && active_config.memory_cleaner.areas.any_enabled() {
+                    let now = Instant::now();
+                    let in_game = manual_active || debounce.is_active();
+                    let mem = metrics::read_memory_snapshot();
+                    let free_pct = if mem.ram_total_mb > 0 {
+                        (mem.ram_free_mb as f64 / mem.ram_total_mb as f64) * 100.0
+                    } else {
+                        100.0
+                    };
+
+                    let in_game_cooldown_ok = last_in_game_standby_clean
+                        .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(180))
+                        .unwrap_or(true);
+                    if in_game
+                        && active_config.memory_cleaner.clean_while_gaming
+                        && free_pct < 20.0
+                        && in_game_cooldown_ok
+                    {
+                        run_in_game_standby_clean(
+                            &active_config,
+                            &format!("anti-stutter en jeu (RAM libre {free_pct:.0}%)"),
+                            &shared,
+                            notify.as_ref(),
+                        );
+                        last_in_game_standby_clean = Some(now);
+                    } else {
+                        let interval_mins = active_config.memory_cleaner.auto_clean_interval_mins;
+                        if interval_mins > 0
+                            && now.saturating_duration_since(last_auto_clean_interval)
+                                >= Duration::from_secs(interval_mins as u64 * 60)
+                        {
+                            run_memory_clean(
+                                &active_config,
+                                in_game,
+                                "auto (intervalle)",
+                                &shared,
+                                notify.as_ref(),
+                            );
+                            last_auto_clean_interval = now;
+                        } else {
+                            let threshold =
+                                active_config.memory_cleaner.auto_clean_below_free_percent;
+                            let cooldown = Duration::from_secs(
+                                active_config.memory_cleaner.low_memory_cooldown_mins.max(1)
+                                    as u64
+                                    * 60,
+                            );
+                            let cooldown_ok = last_auto_clean_low_ram
+                                .map(|t| now.saturating_duration_since(t) >= cooldown)
+                                .unwrap_or(true);
+                            if threshold > 0 && cooldown_ok && free_pct < threshold as f64 {
+                                run_memory_clean(
+                                    &active_config,
+                                    in_game,
+                                    &format!("auto (RAM libre {free_pct:.0}% < {threshold}%)"),
+                                    &shared,
+                                    notify.as_ref(),
+                                );
+                                last_auto_clean_low_ram = Some(now);
+                            }
                         }
                     }
                 }
@@ -842,6 +1644,68 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!cfg.manage_power_plan);
+
+        // Commandes Nettoyeur RAM
+        assert!(cfg.memory_cleaner.areas.standby_list);
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::ToggleMemoryArea(MemoryArea::StandbyListLowPriority),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cfg.memory_cleaner.areas.standby_list_low_priority);
+        assert!(!cfg.memory_cleaner.areas.standby_list);
+
+        apply_config_command(&mut cfg, &WorkerCommand::CycleAutoCleanInterval)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.memory_cleaner.auto_clean_interval_mins, 15);
+
+        apply_config_command(&mut cfg, &WorkerCommand::CycleAutoCleanBelowPercent)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.memory_cleaner.auto_clean_below_free_percent, 10);
+
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleCleanOnGameStart)
+            .unwrap()
+            .unwrap();
+        assert!(!cfg.memory_cleaner.clean_on_game_start);
+
+        assert!(cfg.memory_cleaner.clean_while_gaming);
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleCleanWhileGaming)
+            .unwrap()
+            .unwrap();
+        assert!(!cfg.memory_cleaner.clean_while_gaming);
+
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleMemoryHotkey)
+            .unwrap()
+            .unwrap();
+        assert!(!cfg.memory_cleaner.enable_hotkey);
+
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleMemoryNotifications)
+            .unwrap()
+            .unwrap();
+        assert!(!cfg.memory_cleaner.show_notifications);
+
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleProtectGamesInCleaner)
+            .unwrap()
+            .unwrap();
+        assert!(!cfg.memory_cleaner.protect_games_and_whitelist);
+
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::AddMemoryExclusion("obs64.exe".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.memory_cleaner.excluded_processes.len(), 1);
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::RemoveMemoryExclusion("obs64".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cfg.memory_cleaner.excluded_processes.is_empty());
     }
 
     #[test]

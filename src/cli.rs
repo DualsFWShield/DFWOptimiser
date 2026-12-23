@@ -11,7 +11,18 @@ use std::path::PathBuf;
     about = "Libère RAM, CPU et VRAM pendant qu'un jeu Steam ou Valorant tourne, puis restaure l'état précédent.",
     group(
         ArgGroup::new("mode")
-            .args(["watch", "on", "off", "restore", "status", "analyze", "init_config"])
+            .args([
+                "watch",
+                "on",
+                "off",
+                "restore",
+                "status",
+                "analyze",
+                "clean_memory",
+                "scan_disk",
+                "clean_disk",
+                "init_config",
+            ])
             .multiple(false)
     )
 )]
@@ -44,6 +55,26 @@ pub struct Cli {
     #[arg(long)]
     pub analyze: bool,
 
+    /// Nettoie immédiatement la RAM via les API Windows natives (portage Rust de WinMemoryCleaner).
+    #[arg(long)]
+    pub clean_memory: bool,
+
+    /// Zones mémoire à nettoyer avec --clean-memory (ex: all ou standby,working_set,file_cache).
+    #[arg(long, value_name = "ZONES")]
+    pub areas: Option<String>,
+
+    /// Analyse les fichiers temporaires et caches (portage Rust de FluentCleaner / Winapp2.ini).
+    #[arg(long)]
+    pub scan_disk: bool,
+
+    /// Analyse puis nettoie les fichiers temporaires et caches sélectionnés (Winapp2.ini / Winsys).
+    #[arg(long)]
+    pub clean_disk: bool,
+
+    /// Filtre par catégorie pour --scan-disk / --clean-disk (ex: Windows, "Google Chrome").
+    #[arg(long, value_name = "NOM")]
+    pub category: Option<String>,
+
     /// Génère le fichier config.json par défaut s'il n'existe pas déjà.
     #[arg(long)]
     pub init_config: bool,
@@ -73,6 +104,9 @@ pub enum Mode {
     Restore,
     Status,
     Analyze,
+    CleanMemory,
+    ScanDisk,
+    CleanDisk,
     InitConfig,
 }
 
@@ -87,6 +121,12 @@ impl Cli {
             Mode::Status
         } else if self.analyze {
             Mode::Analyze
+        } else if self.clean_memory {
+            Mode::CleanMemory
+        } else if self.scan_disk {
+            Mode::ScanDisk
+        } else if self.clean_disk {
+            Mode::CleanDisk
         } else if self.off || self.restore {
             Mode::Restore
         } else if self.on {
@@ -158,6 +198,24 @@ mod tests {
 
         let cli_off = Cli::try_parse_from(["gamemode-rs", "--off"]).unwrap();
         assert_eq!(cli_off.resolved_mode(), Mode::Restore);
+
+        let cli_clean = Cli::try_parse_from([
+            "gamemode-rs",
+            "--clean-memory",
+            "--areas",
+            "standby,working_set",
+        ])
+        .unwrap();
+        assert_eq!(cli_clean.resolved_mode(), Mode::CleanMemory);
+        assert_eq!(cli_clean.areas.as_deref(), Some("standby,working_set"));
+
+        let cli_scan_disk =
+            Cli::try_parse_from(["gamemode-rs", "--scan-disk", "--category", "Windows"]).unwrap();
+        assert_eq!(cli_scan_disk.resolved_mode(), Mode::ScanDisk);
+        assert_eq!(cli_scan_disk.category.as_deref(), Some("Windows"));
+
+        let cli_clean_disk = Cli::try_parse_from(["gamemode-rs", "--clean-disk"]).unwrap();
+        assert_eq!(cli_clean_disk.resolved_mode(), Mode::CleanDisk);
     }
 
     #[test]
