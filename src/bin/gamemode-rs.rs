@@ -1,4 +1,5 @@
 use clap::Parser;
+use gamemode_rs::analyzer::{self, ProcessAnalyzer};
 use gamemode_rs::cli::{Cli, Mode};
 use gamemode_rs::config::{self, Config};
 use gamemode_rs::detect::{self, DebounceAction, DebounceMachine};
@@ -43,10 +44,22 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Mode::Status => run_status(&config_path, &state_path),
+        Mode::Analyze => run_analyze(&config_path),
         Mode::Restore => run_restore(&state_path, cli.verbose),
         Mode::On => run_on(&config_path, &state_path, cli.dry_run, cli.verbose),
         Mode::Watch => run_watch(&config_path, &state_path, cli.dry_run, cli.verbose, &shutdown),
     }
+}
+
+fn run_analyze(config_path: &Path) -> Result<(), String> {
+    let config = Config::load_from_path(config_path)
+        .map(|(cfg, _)| cfg)
+        .unwrap_or_default();
+    let mut analyzer = ProcessAnalyzer::new();
+    thread::sleep(Duration::from_millis(600));
+    let apps = analyzer.sample(&config);
+    print!("{}", analyzer::format_analysis_table(&apps, 25));
+    Ok(())
 }
 
 fn run_status(config_path: &Path, state_path: &Path) -> Result<(), String> {

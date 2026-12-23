@@ -41,9 +41,12 @@ powershell -ExecutionPolicy Bypass -File .\register-startup.ps1 -Action Uninstal
 ## Interface graphique (`gamemode-gui.exe`)
 
 - **Tableau de bord en temps réel** : RAM utilisée/libre/libérée, CPU global, VRAM dédiée (PDH / fallback `nvidia-smi`), badge d'élévation (`Admin` / `Non-Admin` avec bouton *Relancer en Admin*), jeu détecté.
-- **Contrôles directs** : activer/mettre en pause la surveillance auto, *Activer*, *Restaurer*, *Dry-Run*, ouvrir/recharger `config.json`.
-- **Interrupteurs instantanés** : activer/désactiver chaque application (`kill_processes`), chaque service (`stop_services`) et le plan *Performances élevées* avec sauvegarde atomique immédiate dans `config.json` (les entrées en denylist restent verrouillées).
-- **Zone de notification (System Tray)** : fermer la fenêtre masque l'app dans la barre des tâches ; icône bouclier bleue (veille) / verte (mode jeu actif) ; clic droit pour piloter ou quitter en restaurant proprement.
+- **4 onglets interactifs** :
+  - **Analyse temps réel** : scan passif Windows PDH (sans `OpenProcess`) des applications consommant RAM, CPU, GPU et VRAM, détection automatique des candidates arrêtables, filtres (*Arrêtables* / *Toutes*), tri (*Impact* / *RAM* / *CPU* / *GPU*), boutons **+ Kill / Kill ON** et **+ WL** en 1 clic.
+  - **Apps à fermer** : activer/désactiver chaque règle, basculer **Doux / Force** (`force_kill`), ajouter à la whitelist ou supprimer.
+  - **Whitelist** : applications explicitement protégées (`whitelist_processes` dans `config.json`) en plus de la denylist codée en dur (Windows, Defender, pilotes GPU, Steam/Riot/Vanguard/EAC/BattlEye).
+  - **Services & Alimentation** : interrupteurs pour `stop_services` et le plan *Performances élevées*.
+- **Zone de notification (System Tray)** : fermer la fenêtre masque l'app dans la barre des tâches ; icône bouclier bleue (veille) / verte (mode jeu actif) visible dans la taskbar, le tray et l'exécutable ; clic droit pour piloter ou quitter en restaurant proprement.
 - Option de ligne de commande : `--minimized` (ou `--tray`) pour démarrer directement dans la zone de notification.
 
 ## Compilation
@@ -61,6 +64,9 @@ Binaires générés :
 ```powershell
 # Initialiser config.json (ajoutez --force pour écraser)
 .\gamemode-rs.exe --init-config
+
+# Analyser en temps réel les apps consommant RAM/CPU/GPU/VRAM
+.\gamemode-rs.exe --analyze
 
 # Simulation sans risque
 .\gamemode-rs.exe --dry-run --verbose

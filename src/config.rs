@@ -71,6 +71,8 @@ pub struct Config {
     #[serde(default)]
     pub kill_processes: Vec<ProcessRule>,
     #[serde(default)]
+    pub whitelist_processes: Vec<String>,
+    #[serde(default)]
     pub stop_services: Vec<ServiceRule>,
 }
 
@@ -214,6 +216,7 @@ impl Default for Config {
                     note: "Wallpaper Engine (32-bit) : libère de la VRAM et de la charge GPU 3D. Désactivé par défaut.".to_string(),
                 },
             ],
+            whitelist_processes: Vec::new(),
             stop_services: vec![
                 ServiceRule {
                     name: "DiagTrack".to_string(),
@@ -298,6 +301,12 @@ impl Config {
         for watched in &self.watch_processes {
             if watched.trim().is_empty() {
                 errors.push("watch_processes contient une entrée vide.".to_string());
+            }
+        }
+
+        for whitelisted in &self.whitelist_processes {
+            if whitelisted.trim().is_empty() {
+                errors.push("whitelist_processes contient une entrée vide.".to_string());
             }
         }
 
@@ -578,5 +587,28 @@ mod tests {
         ));
         assert!(!tmp.exists(), "temp file should be renamed away");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn whitelist_defaults_empty_and_rejects_blank_entries() {
+        let legacy_json = r#"{
+            "poll_interval_secs": 2,
+            "start_delay_secs": 3,
+            "stop_grace_secs": 10,
+            "graceful_timeout_secs": 3,
+            "watch_processes": ["VALORANT-Win64-Shipping.exe"],
+            "manage_power_plan": true,
+            "game_power_plan_guid": "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+            "kill_processes": [],
+            "stop_services": []
+        }"#;
+        let parsed: Config = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.whitelist_processes.is_empty());
+        assert!(parsed.validate().is_ok());
+
+        let mut invalid = Config::default();
+        invalid.whitelist_processes.push("   ".to_string());
+        let errs = invalid.validate().unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("whitelist_processes")));
     }
 }

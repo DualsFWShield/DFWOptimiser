@@ -1,8 +1,11 @@
-//! Interface native Win32 (GDI double-buffered + DWM dark mode + System Tray).
+//! Interface native Win32 (GDI double-buffered + DWM dark mode + System Tray + 4 onglets).
 //!
 //! Zéro WebView2, zéro Electron, zéro surcoût VRAM.
 
+use crate::analyzer::{self, AppStopStatus, FilterMode, SortMode};
+use crate::config::ResourceCategory;
 use crate::gui::controller::{GuiController, UiSnapshot, WorkerCommand};
+use crate::gui::icon;
 use crate::gui::GuiOptions;
 use crate::safety;
 use crate::win_utils::to_wide_null;
@@ -15,35 +18,38 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    InvalidateRect, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC,
-    HFONT, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+    RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, PAINTSTRUCT, PS_SOLID,
+    SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
-    CW_USEDEFAULT, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HICON, ICONINFO,
-    IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
-    WS_CHILD, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, LoadImageW, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CHILD,
+    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WINDOW_CLASS: &str = "GamemodeRsGuiClass";
@@ -84,6 +90,8 @@ const COL_BLUE: COLORREF = rgb(59, 130, 246); // #3B82F6
 const COL_BLUE_BG: COLORREF = rgb(23, 46, 82);
 const COL_AMBER: COLORREF = rgb(245, 158, 11); // #F59E0B
 const COL_AMBER_BG: COLORREF = rgb(66, 45, 12);
+const COL_RED: COLORREF = rgb(239, 68, 68); // #EF4444
+const COL_RED_BG: COLORREF = rgb(68, 24, 24);
 const COL_SLATE: COLORREF = rgb(75, 85, 99);
 const COL_BTN: COLORREF = rgb(39, 45, 55);
 const COL_BTN_HOVER: COLORREF = rgb(55, 64, 78);
@@ -119,96 +127,15 @@ fn make_font(dpi: u32, pt_height: i32, weight: u32, family: &str) -> HFONT {
     }
 }
 
-/// Crée une icône ARGB 32x32 en mémoire (bouclier minimaliste bleu ou vert).
-fn create_shield_icon(accent_rgb: (u8, u8, u8)) -> HICON {
-    const SIZE: i32 = 32;
-    let mut bits_ptr: *mut c_void = null_mut();
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SIZE,
-            biHeight: -SIZE, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        },
-        bmiColors: [unsafe { std::mem::zeroed() }],
-    };
-
-    unsafe {
-        let color_bmp = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0);
-        if color_bmp.is_null() || bits_ptr.is_null() {
-            return null_mut();
-        }
-        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (SIZE * SIZE) as usize);
-        let (ar, ag, ab) = accent_rgb;
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let nx = (x as f32 - 15.5).abs() / 12.0;
-                let in_shield = if y >= 3 && y <= 15 {
-                    nx <= 1.0
-                } else if y > 15 && y <= 28 {
-                    let t = (y - 15) as f32 / 13.0;
-                    nx <= (1.0 - t * 0.92)
-                } else {
-                    false
-                };
-                let idx = (y * SIZE + x) as usize;
-                if in_shield {
-                    let border = if y <= 5 || (y <= 15 && nx > 0.84) {
-                        true
-                    } else if y > 15 {
-                        let t = (y - 15) as f32 / 13.0;
-                        nx > (1.0 - t * 0.92) - 0.16 || y >= 27
-                    } else {
-                        false
-                    };
-                    let (r, g, b) = if border {
-                        (
-                            ar.saturating_add(30),
-                            ag.saturating_add(30),
-                            ab.saturating_add(30),
-                        )
-                    } else {
-                        // Petite éclair/barre claire au centre
-                        let bar = (y >= 10 && y <= 20 && (x >= 14 && x <= 17))
-                            || (y >= 13 && y <= 16 && (x >= 10 && x <= 21));
-                        if bar {
-                            (245, 248, 250)
-                        } else {
-                            (ar, ag, ab)
-                        }
-                    };
-                    pixels[idx] = 0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-                } else {
-                    pixels[idx] = 0;
-                }
-            }
-        }
-
-        let mask_bmp = CreateCompatibleBitmap(null_mut(), SIZE, SIZE);
-        let icon_info = ICONINFO {
-            fIcon: 1,
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: mask_bmp,
-            hbmColor: color_bmp,
-        };
-        let icon = CreateIconIndirect(&icon_info);
-        DeleteObject(color_bmp);
-        if !mask_bmp.is_null() {
-            DeleteObject(mask_bmp);
-        }
-        icon
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Analyzer,
+    KillList,
+    Whitelist,
+    Services,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum HitTarget {
     ToggleWatch,
     Activate,
@@ -217,7 +144,18 @@ enum HitTarget {
     OpenConfig,
     ReloadConfig,
     RelaunchAdmin,
+    SelectTab(Tab),
+    SetFilter(FilterMode),
+    SetSort(SortMode),
+    ToggleKillByName {
+        name: String,
+        category: ResourceCategory,
+    },
+    AddWhitelist(String),
+    RemoveWhitelist(String),
     ProcessToggle(usize),
+    ForceKillToggle(usize),
+    RemoveKillProcess(usize),
     ServiceToggle(usize),
     PowerPlanToggle,
 }
@@ -233,27 +171,41 @@ struct AppState {
     controller: GuiController,
     config_path: PathBuf,
     dpi: u32,
+    msg_taskbar_created: u32,
     font_title: HFONT,
     font_ui: HFONT,
     font_ui_bold: HFONT,
     font_small: HFONT,
+    font_small_bold: HFONT,
     font_metric: HFONT,
     font_log: HFONT,
     brush_log: HBRUSH,
-    icon_idle: HICON,
-    icon_active: HICON,
+    icon_idle_big: HICON,
+    icon_idle_small: HICON,
+    icon_active_big: HICON,
+    icon_active_small: HICON,
     tray_active_state: bool,
+    active_tab: Tab,
+    filter_mode: FilterMode,
+    sort_mode: SortMode,
     hit_regions: Vec<HitRegion>,
     hover_target: Option<HitTarget>,
-    left_list_rect: RECT,
-    right_list_rect: RECT,
-    left_scroll: i32,
-    right_scroll: i32,
+    list_rect: RECT,
+    tab_scroll: [i32; 4],
     last_log_text: String,
     exiting: bool,
 }
 
 impl AppState {
+    fn tab_index(tab: Tab) -> usize {
+        match tab {
+            Tab::Analyzer => 0,
+            Tab::KillList => 1,
+            Tab::Whitelist => 2,
+            Tab::Services => 3,
+        }
+    }
+
     fn recreate_fonts(&mut self, dpi: u32) {
         self.dpi = dpi;
         for f in [
@@ -261,6 +213,7 @@ impl AppState {
             self.font_ui,
             self.font_ui_bold,
             self.font_small,
+            self.font_small_bold,
             self.font_metric,
             self.font_log,
         ] {
@@ -269,11 +222,12 @@ impl AppState {
             }
         }
         self.font_title = make_font(dpi, 20, FW_BOLD, "Segoe UI");
-        self.font_ui = make_font(dpi, 13, FW_NORMAL, "Segoe UI");
-        self.font_ui_bold = make_font(dpi, 13, FW_SEMIBOLD, "Segoe UI");
+        self.font_ui = make_font(dpi, 12, FW_NORMAL, "Segoe UI");
+        self.font_ui_bold = make_font(dpi, 12, FW_SEMIBOLD, "Segoe UI");
         self.font_small = make_font(dpi, 11, FW_NORMAL, "Segoe UI");
-        self.font_metric = make_font(dpi, 21, FW_BOLD, "Segoe UI");
-        self.font_log = make_font(dpi, 12, FW_NORMAL, "Consolas");
+        self.font_small_bold = make_font(dpi, 11, FW_SEMIBOLD, "Segoe UI");
+        self.font_metric = make_font(dpi, 17, FW_BOLD, "Segoe UI");
+        self.font_log = make_font(dpi, 11, FW_NORMAL, "Consolas");
         if !self.log_edit.is_null() {
             unsafe {
                 SendMessageW(self.log_edit, WM_SETFONT, self.font_log as WPARAM, 1);
@@ -281,11 +235,32 @@ impl AppState {
         }
     }
 
+    fn apply_window_icons(&self, active: bool) {
+        let big = if active {
+            self.icon_active_big
+        } else {
+            self.icon_idle_big
+        };
+        let small = if active {
+            self.icon_active_small
+        } else {
+            self.icon_idle_small
+        };
+        unsafe {
+            if !big.is_null() {
+                SendMessageW(self.hwnd, WM_SETICON, ICON_BIG as WPARAM, big as LPARAM);
+            }
+            if !small.is_null() {
+                SendMessageW(self.hwnd, WM_SETICON, ICON_SMALL as WPARAM, small as LPARAM);
+            }
+        }
+    }
+
     fn update_tray(&mut self, active: bool, watching: bool, detected_game: &str) {
         let icon = if active {
-            self.icon_active
+            self.icon_active_small
         } else {
-            self.icon_idle
+            self.icon_idle_small
         };
         let status = if active {
             "Mode Jeu ACTIF"
@@ -305,12 +280,25 @@ impl AppState {
         let max_len = (nid.szTip.len() - 1).min(tip_wide.len());
         nid.szTip[..max_len].copy_from_slice(&tip_wide[..max_len]);
         unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
+            if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+                // Si l'icône avait disparu (ex. redémarrage Explorer), la recréer
+                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.uCallbackMessage = WM_APP_TRAY;
+                Shell_NotifyIconW(NIM_ADD, &nid);
+            }
         }
-        self.tray_active_state = active;
+        if self.tray_active_state != active {
+            self.tray_active_state = active;
+            self.apply_window_icons(active);
+        }
     }
 
     fn add_tray_icon(&self) {
+        let icon = if self.tray_active_state {
+            self.icon_active_small
+        } else {
+            self.icon_idle_small
+        };
         let tip_wide = to_wide_null("gamemode-rs — Surveillance passive");
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -318,7 +306,7 @@ impl AppState {
         nid.uID = TRAY_ICON_ID;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
-        nid.hIcon = self.icon_idle;
+        nid.hIcon = icon;
         let max_len = (nid.szTip.len() - 1).min(tip_wide.len());
         nid.szTip[..max_len].copy_from_slice(&tip_wide[..max_len]);
         unsafe {
@@ -354,10 +342,10 @@ impl AppState {
         if self.log_edit.is_null() {
             return;
         }
-        let m = scale(18, self.dpi);
-        let log_h = scale(140, self.dpi).max(90);
+        let m = scale(16, self.dpi);
+        let log_h = scale(116, self.dpi).max(80);
         let pad = scale(10, self.dpi);
-        let header_h = scale(26, self.dpi);
+        let header_h = scale(24, self.dpi);
         let card_top = client_h - m - log_h;
         unsafe {
             MoveWindow(
@@ -396,15 +384,15 @@ impl AppState {
                 wide.as_ptr(),
                 (wide.len().saturating_sub(1)) as i32,
                 &mut r,
-                flags | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                flags | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
             SelectObject(hdc, old_font);
         }
     }
 
     fn draw_toggle_switch(hdc: HDC, x: i32, y: i32, dpi: u32, enabled: bool) -> RECT {
-        let w = scale(38, dpi);
-        let h = scale(20, dpi);
+        let w = scale(36, dpi);
+        let h = scale(18, dpi);
         let r = RECT {
             left: x,
             top: y,
@@ -430,13 +418,62 @@ impl AppState {
         r
     }
 
+    fn draw_pill_button(
+        &mut self,
+        hdc: HDC,
+        r: RECT,
+        label: &str,
+        target: HitTarget,
+        bg: COLORREF,
+        border: COLORREF,
+        text_color: COLORREF,
+        font: HFONT,
+    ) {
+        let fill = if self.hover_target.as_ref() == Some(&target) {
+            COL_BTN_HOVER
+        } else {
+            bg
+        };
+        Self::draw_rounded_box(hdc, r, fill, border, scale(6, self.dpi));
+        Self::draw_text_in(hdc, label, r, text_color, font, DT_CENTER);
+        self.hit_regions.push(HitRegion { rect: r, target });
+    }
+
+    fn draw_scrollbar(&self, hdc: HDC, area: RECT, total_items: usize, visible_rows: i32, scroll: i32) {
+        if total_items as i32 <= visible_rows || visible_rows <= 0 {
+            return;
+        }
+        let dpi = self.dpi;
+        let track_w = scale(5, dpi);
+        let track = RECT {
+            left: area.right - track_w - scale(2, dpi),
+            top: area.top + scale(2, dpi),
+            right: area.right - scale(2, dpi),
+            bottom: area.bottom - scale(2, dpi),
+        };
+        Self::draw_rounded_box(hdc, track, COL_CARD_INNER, COL_CARD_INNER, track_w);
+        let track_h = (track.bottom - track.top).max(1);
+        let max_scroll = (total_items as i32 - visible_rows).max(1);
+        let thumb_h = ((track_h as f32 * visible_rows as f32) / total_items as f32)
+            .max(scale(22, dpi) as f32) as i32;
+        let usable = (track_h - thumb_h).max(0);
+        let thumb_top = track.top + ((usable as f32 * scroll as f32) / max_scroll as f32) as i32;
+        let thumb = RECT {
+            left: track.left,
+            top: thumb_top,
+            right: track.right,
+            bottom: (thumb_top + thumb_h).min(track.bottom),
+        };
+        Self::draw_rounded_box(hdc, thumb, COL_SLATE, COL_SLATE, track_w);
+    }
+
     fn paint(&mut self, hdc: HDC, client_w: i32, client_h: i32) {
         let snap = self.controller.snapshot();
         self.sync_logs(&snap);
         self.hit_regions.clear();
         let dpi = self.dpi;
-        let m = scale(18, dpi);
-        let gap = scale(12, dpi);
+        let m = scale(16, dpi);
+        let gap = scale(10, dpi);
         let radius = scale(10, dpi);
 
         // Fond global
@@ -453,8 +490,8 @@ impl AppState {
         }
 
         // 1. Header
-        let header_top = m;
-        let header_h = scale(52, dpi);
+        let header_top = scale(12, dpi);
+        let header_h = scale(48, dpi);
         Self::draw_text_in(
             hdc,
             "gamemode-rs",
@@ -462,7 +499,7 @@ impl AppState {
                 left: m,
                 top: header_top,
                 right: m + scale(180, dpi),
-                bottom: header_top + scale(28, dpi),
+                bottom: header_top + scale(26, dpi),
             },
             COL_TEXT,
             self.font_title,
@@ -473,7 +510,7 @@ impl AppState {
             &format!("Détection : {}", snap.detected_game),
             RECT {
                 left: m,
-                top: header_top + scale(28, dpi),
+                top: header_top + scale(26, dpi),
                 right: client_w - m - scale(320, dpi),
                 bottom: header_top + header_h,
             },
@@ -482,24 +519,22 @@ impl AppState {
             DT_LEFT,
         );
 
-        // Badge élévation
-        let elev_w = scale(124, dpi);
-        let elev_h = scale(26, dpi);
+        let elev_w = scale(120, dpi);
+        let badge_h = scale(26, dpi);
         let elev_r = RECT {
             left: client_w - m - elev_w,
-            top: header_top + scale(10, dpi),
+            top: header_top + scale(9, dpi),
             right: client_w - m,
-            bottom: header_top + scale(10, dpi) + elev_h,
+            bottom: header_top + scale(9, dpi) + badge_h,
         };
         let (elev_text, elev_fg, elev_bg) = if snap.elevated {
             ("Admin ✓", COL_GREEN, COL_GREEN_BG)
         } else {
             ("Non-Admin ⚠", COL_AMBER, COL_AMBER_BG)
         };
-        Self::draw_rounded_box(hdc, elev_r, elev_bg, elev_fg, elev_h);
-        Self::draw_text_in(hdc, elev_text, elev_r, elev_fg, self.font_small, DT_CENTER);
+        Self::draw_rounded_box(hdc, elev_r, elev_bg, elev_fg, badge_h);
+        Self::draw_text_in(hdc, elev_text, elev_r, elev_fg, self.font_small_bold, DT_CENTER);
 
-        // Pill statut
         let pill_w = scale(172, dpi);
         let pill_r = RECT {
             left: elev_r.left - scale(10, dpi) - pill_w,
@@ -514,12 +549,12 @@ impl AppState {
         } else {
             ("○  En pause", COL_TEXT_MUTED, COL_BTN)
         };
-        Self::draw_rounded_box(hdc, pill_r, pill_bg, pill_fg, elev_h);
-        Self::draw_text_in(hdc, pill_text, pill_r, pill_fg, self.font_small, DT_CENTER);
+        Self::draw_rounded_box(hdc, pill_r, pill_bg, pill_fg, badge_h);
+        Self::draw_text_in(hdc, pill_text, pill_r, pill_fg, self.font_small_bold, DT_CENTER);
 
         // 2. Cartes de télémétrie (RAM, CPU, VRAM)
-        let cards_top = header_top + header_h + scale(10, dpi);
-        let cards_h = scale(92, dpi);
+        let cards_top = header_top + header_h + scale(8, dpi);
+        let cards_h = scale(82, dpi);
         let card_w = (client_w - 2 * m - 2 * gap) / 3;
 
         let ram_ratio = if snap.metrics.ram_total_mb > 0 {
@@ -530,7 +565,7 @@ impl AppState {
         let ram_sub = match snap.ram_freed_mb() {
             Some(freed) if freed > 0 => {
                 format!(
-                    "{} Mo libres  •  {freed} Mo libérés",
+                    "{} Mo libres  •  +{freed} Mo libérés",
                     snap.metrics.ram_free_mb
                 )
             }
@@ -599,337 +634,117 @@ impl AppState {
             "VRAM DÉDIÉE",
             &vram_val,
             &vram_sub,
-            if snap.metrics.vram_used_mb.is_some() {
-                0.0
-            } else {
-                0.0
-            },
+            0.0,
             COL_BLUE,
             radius,
         );
 
-        // 3. Barre de boutons d'action
-        let btn_top = cards_top + cards_h + scale(12, dpi);
-        let btn_h = scale(34, dpi);
+        // 3. Barre de boutons d'action (adaptative)
+        let btn_top = cards_top + cards_h + scale(10, dpi);
+        let btn_h = scale(32, dpi);
         let btn_gap = scale(8, dpi);
         let mut bx = m;
-        let buttons: Vec<(&str, HitTarget, COLORREF, COLORREF)> = {
-            let mut list = vec![
-                (
-                    if snap.watching {
-                        "Surveillance : ON"
-                    } else {
-                        "Surveillance : OFF"
-                    },
-                    HitTarget::ToggleWatch,
-                    if snap.watching { COL_BLUE_BG } else { COL_BTN },
-                    if snap.watching { COL_BLUE } else { COL_BORDER },
-                ),
-                ("Activer", HitTarget::Activate, COL_GREEN_BG, COL_GREEN),
-                ("Restaurer", HitTarget::Restore, COL_BTN, COL_BORDER),
-                ("Dry-Run", HitTarget::DryRun, COL_BTN, COL_BORDER),
-                ("config.json", HitTarget::OpenConfig, COL_BTN, COL_BORDER),
-                ("Recharger", HitTarget::ReloadConfig, COL_BTN, COL_BORDER),
-            ];
-            if !snap.elevated {
-                list.push((
-                    "Relancer en Admin",
-                    HitTarget::RelaunchAdmin,
-                    COL_AMBER_BG,
-                    COL_AMBER,
-                ));
-            }
-            list
-        };
-        for (label, target, bg, border) in buttons {
-            let bw = scale(
-                match target {
-                    HitTarget::ToggleWatch => 138,
-                    HitTarget::RelaunchAdmin => 138,
-                    HitTarget::OpenConfig => 104,
-                    HitTarget::ReloadConfig => 96,
-                    _ => 88,
+        let mut buttons: Vec<(&str, HitTarget, COLORREF, COLORREF, i32)> = vec![
+            (
+                if snap.watching {
+                    "Surveillance : ON"
+                } else {
+                    "Surveillance : OFF"
                 },
-                dpi,
-            );
+                HitTarget::ToggleWatch,
+                if snap.watching { COL_BLUE_BG } else { COL_BTN },
+                if snap.watching { COL_BLUE } else { COL_BORDER },
+                132,
+            ),
+            ("Activer", HitTarget::Activate, COL_GREEN_BG, COL_GREEN, 80),
+            ("Restaurer", HitTarget::Restore, COL_BTN, COL_BORDER, 86),
+            ("Dry-Run", HitTarget::DryRun, COL_BTN, COL_BORDER, 78),
+            ("config.json", HitTarget::OpenConfig, COL_BTN, COL_BORDER, 96),
+            ("Recharger", HitTarget::ReloadConfig, COL_BTN, COL_BORDER, 88),
+        ];
+        if !snap.elevated {
+            buttons.push((
+                "Relancer en Admin",
+                HitTarget::RelaunchAdmin,
+                COL_AMBER_BG,
+                COL_AMBER,
+                132,
+            ));
+        }
+        for (label, target, bg, border, width_px) in buttons {
+            let bw = scale(width_px, dpi);
             let r = RECT {
                 left: bx,
                 top: btn_top,
-                right: bx + bw,
+                right: (bx + bw).min(client_w - m),
                 bottom: btn_top + btn_h,
             };
-            let fill = if self.hover_target == Some(target) {
-                COL_BTN_HOVER
-            } else {
-                bg
-            };
-            Self::draw_rounded_box(hdc, r, fill, border, scale(7, dpi));
-            Self::draw_text_in(hdc, label, r, COL_TEXT, self.font_ui_bold, DT_CENTER);
-            self.hit_regions.push(HitRegion { rect: r, target });
+            if r.right > r.left + scale(20, dpi) {
+                self.draw_pill_button(hdc, r, label, target, bg, border, COL_TEXT, self.font_ui_bold);
+            }
             bx += bw + btn_gap;
         }
 
-        // 4. Deux panneaux côte à côte : Applications et Services/Alimentation
-        let log_h = scale(140, dpi).max(90);
-        let panels_top = btn_top + btn_h + scale(12, dpi);
-        let panels_bottom = client_h - m - log_h - scale(12, dpi);
-        let panel_w = (client_w - 2 * m - gap) / 2;
-
-        let left_panel = RECT {
+        // 4. Carte centrale à 4 onglets
+        let log_h = scale(116, dpi).max(80);
+        let tab_bar_top = btn_top + btn_h + scale(10, dpi);
+        let tab_h = scale(30, dpi);
+        let panel_top = tab_bar_top + tab_h + scale(6, dpi);
+        let panel_bottom = client_h - m - log_h - scale(10, dpi);
+        let panel_r = RECT {
             left: m,
-            top: panels_top,
-            right: m + panel_w,
-            bottom: panels_bottom,
-        };
-        let right_panel = RECT {
-            left: m + panel_w + gap,
-            top: panels_top,
+            top: panel_top,
             right: client_w - m,
-            bottom: panels_bottom,
+            bottom: panel_bottom,
         };
 
-        let header_row_h = scale(32, dpi);
-        let row_h = scale(32, dpi);
-
-        // Panneau gauche : Applications
-        Self::draw_rounded_box(hdc, left_panel, COL_CARD, COL_BORDER, radius);
-        Self::draw_text_in(
-            hdc,
-            "Applications à fermer (config.json)",
-            RECT {
-                left: left_panel.left + scale(12, dpi),
-                top: left_panel.top,
-                right: left_panel.right - scale(12, dpi),
-                bottom: left_panel.top + header_row_h,
-            },
-            COL_TEXT,
-            self.font_ui_bold,
-            DT_LEFT,
-        );
-        self.left_list_rect = RECT {
-            left: left_panel.left + scale(8, dpi),
-            top: left_panel.top + header_row_h,
-            right: left_panel.right - scale(8, dpi),
-            bottom: left_panel.bottom - scale(8, dpi),
-        };
-        let visible_rows = ((self.left_list_rect.bottom - self.left_list_rect.top) / row_h).max(1);
-        let max_left_scroll = (snap.config.kill_processes.len() as i32 - visible_rows).max(0);
-        self.left_scroll = self.left_scroll.clamp(0, max_left_scroll);
-
-        for (offset, idx) in (self.left_scroll as usize..snap.config.kill_processes.len()).enumerate()
-        {
-            let ry = self.left_list_rect.top + offset as i32 * row_h;
-            if ry + row_h > self.left_list_rect.bottom + scale(2, dpi) {
-                break;
-            }
-            let rule = &snap.config.kill_processes[idx];
-            let denied = safety::is_process_denied(&rule.name);
-            let row_r = RECT {
-                left: self.left_list_rect.left,
-                top: ry + scale(2, dpi),
-                right: self.left_list_rect.right,
-                bottom: ry + row_h - scale(2, dpi),
+        let tabs = [
+            (Tab::Analyzer, "Analyse temps réel".to_string(), 148),
+            (
+                Tab::KillList,
+                format!("Apps à fermer ({})", snap.config.kill_processes.len()),
+                148,
+            ),
+            (
+                Tab::Whitelist,
+                format!("Whitelist ({})", snap.config.whitelist_processes.len()),
+                120,
+            ),
+            (Tab::Services, "Services & Alimentation".to_string(), 168),
+        ];
+        let mut tx = m;
+        for (tab, label, w_px) in tabs {
+            let tw = scale(w_px, dpi);
+            let r = RECT {
+                left: tx,
+                top: tab_bar_top,
+                right: tx + tw,
+                bottom: tab_bar_top + tab_h,
             };
-            let target = HitTarget::ProcessToggle(idx);
-            let row_fill = if self.hover_target == Some(target) {
-                COL_BTN
-            } else {
-                COL_CARD_INNER
-            };
-            let row_border = if denied {
-                COL_BORDER_BLOCKED
-            } else {
-                COL_BORDER
-            };
-            Self::draw_rounded_box(hdc, row_r, row_fill, row_border, scale(6, dpi));
-
-            let sw_rect = Self::draw_toggle_switch(
+            let is_active = self.active_tab == tab;
+            self.draw_pill_button(
                 hdc,
-                row_r.left + scale(8, dpi),
-                row_r.top + (row_r.bottom - row_r.top - scale(20, dpi)) / 2,
-                dpi,
-                rule.enabled && !denied,
+                r,
+                &label,
+                HitTarget::SelectTab(tab),
+                if is_active { COL_BLUE_BG } else { COL_CARD },
+                if is_active { COL_BLUE } else { COL_BORDER },
+                if is_active { COL_TEXT } else { COL_TEXT_MUTED },
+                self.font_ui_bold,
             );
-            let tag = if denied {
-                "BLOQUÉ".to_string()
-            } else {
-                format!("[{}]", rule.category.to_string().to_ascii_uppercase())
-            };
-            let tag_color = if denied { COL_AMBER } else { COL_TEXT_MUTED };
-            Self::draw_text_in(
-                hdc,
-                &rule.name,
-                RECT {
-                    left: sw_rect.right + scale(10, dpi),
-                    top: row_r.top,
-                    right: row_r.right - scale(68, dpi),
-                    bottom: row_r.bottom,
-                },
-                COL_TEXT,
-                self.font_ui,
-                DT_LEFT,
-            );
-            Self::draw_text_in(
-                hdc,
-                &tag,
-                RECT {
-                    left: row_r.right - scale(68, dpi),
-                    top: row_r.top,
-                    right: row_r.right - scale(8, dpi),
-                    bottom: row_r.bottom,
-                },
-                tag_color,
-                self.font_small,
-                DT_RIGHT,
-            );
-            if !denied {
-                self.hit_regions.push(HitRegion {
-                    rect: row_r,
-                    target,
-                });
-            }
+            tx += tw + scale(6, dpi);
         }
 
-        // Panneau droit : Services + Plan d'alimentation
-        Self::draw_rounded_box(hdc, right_panel, COL_CARD, COL_BORDER, radius);
-        Self::draw_text_in(
-            hdc,
-            "Services Windows & Alimentation",
-            RECT {
-                left: right_panel.left + scale(12, dpi),
-                top: right_panel.top,
-                right: right_panel.right - scale(12, dpi),
-                bottom: right_panel.top + header_row_h,
-            },
-            COL_TEXT,
-            self.font_ui_bold,
-            DT_LEFT,
-        );
-        self.right_list_rect = RECT {
-            left: right_panel.left + scale(8, dpi),
-            top: right_panel.top + header_row_h,
-            right: right_panel.right - scale(8, dpi),
-            bottom: right_panel.bottom - scale(8, dpi),
-        };
-        let total_right_items = snap.config.stop_services.len() + 1;
-        let max_right_scroll = (total_right_items as i32 - visible_rows).max(0);
-        self.right_scroll = self.right_scroll.clamp(0, max_right_scroll);
+        Self::draw_rounded_box(hdc, panel_r, COL_CARD, COL_BORDER, radius);
 
-        for (offset, item_idx) in (self.right_scroll as usize..total_right_items).enumerate() {
-            let ry = self.right_list_rect.top + offset as i32 * row_h;
-            if ry + row_h > self.right_list_rect.bottom + scale(2, dpi) {
-                break;
-            }
-            let row_r = RECT {
-                left: self.right_list_rect.left,
-                top: ry + scale(2, dpi),
-                right: self.right_list_rect.right,
-                bottom: ry + row_h - scale(2, dpi),
-            };
-            if item_idx == 0 {
-                let target = HitTarget::PowerPlanToggle;
-                let row_fill = if self.hover_target == Some(target) {
-                    COL_BTN
-                } else {
-                    COL_CARD_INNER
-                };
-                Self::draw_rounded_box(hdc, row_r, row_fill, COL_BLUE, scale(6, dpi));
-                let sw_rect = Self::draw_toggle_switch(
-                    hdc,
-                    row_r.left + scale(8, dpi),
-                    row_r.top + (row_r.bottom - row_r.top - scale(20, dpi)) / 2,
-                    dpi,
-                    snap.config.manage_power_plan,
-                );
-                Self::draw_text_in(
-                    hdc,
-                    "Plan Performances élevées",
-                    RECT {
-                        left: sw_rect.right + scale(10, dpi),
-                        top: row_r.top,
-                        right: row_r.right - scale(68, dpi),
-                        bottom: row_r.bottom,
-                    },
-                    COL_TEXT,
-                    self.font_ui_bold,
-                    DT_LEFT,
-                );
-                Self::draw_text_in(
-                    hdc,
-                    "POWER",
-                    RECT {
-                        left: row_r.right - scale(68, dpi),
-                        top: row_r.top,
-                        right: row_r.right - scale(8, dpi),
-                        bottom: row_r.bottom,
-                    },
-                    COL_BLUE,
-                    self.font_small,
-                    DT_RIGHT,
-                );
-                self.hit_regions.push(HitRegion {
-                    rect: row_r,
-                    target,
-                });
-            } else {
-                let svc_idx = item_idx - 1;
-                let rule = &snap.config.stop_services[svc_idx];
-                let denied = safety::is_service_denied(&rule.name);
-                let target = HitTarget::ServiceToggle(svc_idx);
-                let row_fill = if self.hover_target == Some(target) {
-                    COL_BTN
-                } else {
-                    COL_CARD_INNER
-                };
-                let row_border = if denied {
-                    COL_BORDER_BLOCKED
-                } else {
-                    COL_BORDER
-                };
-                Self::draw_rounded_box(hdc, row_r, row_fill, row_border, scale(6, dpi));
-                let sw_rect = Self::draw_toggle_switch(
-                    hdc,
-                    row_r.left + scale(8, dpi),
-                    row_r.top + (row_r.bottom - row_r.top - scale(20, dpi)) / 2,
-                    dpi,
-                    rule.enabled && !denied,
-                );
-                Self::draw_text_in(
-                    hdc,
-                    &rule.name,
-                    RECT {
-                        left: sw_rect.right + scale(10, dpi),
-                        top: row_r.top,
-                        right: row_r.right - scale(68, dpi),
-                        bottom: row_r.bottom,
-                    },
-                    COL_TEXT,
-                    self.font_ui,
-                    DT_LEFT,
-                );
-                Self::draw_text_in(
-                    hdc,
-                    if denied { "BLOQUÉ" } else { "SVC" },
-                    RECT {
-                        left: row_r.right - scale(68, dpi),
-                        top: row_r.top,
-                        right: row_r.right - scale(8, dpi),
-                        bottom: row_r.bottom,
-                    },
-                    if denied { COL_AMBER } else { COL_TEXT_MUTED },
-                    self.font_small,
-                    DT_RIGHT,
-                );
-                if !denied {
-                    self.hit_regions.push(HitRegion {
-                        rect: row_r,
-                        target,
-                    });
-                }
-            }
+        match self.active_tab {
+            Tab::Analyzer => self.paint_analyzer_tab(hdc, &snap, panel_r),
+            Tab::KillList => self.paint_kill_list_tab(hdc, &snap, panel_r),
+            Tab::Whitelist => self.paint_whitelist_tab(hdc, &snap, panel_r),
+            Tab::Services => self.paint_services_tab(hdc, &snap, panel_r),
         }
 
-        // 5. Cadre du journal d'activité (le texte est affiché par le contrôle EDIT enfant)
+        // 5. Cadre du journal d'activité (EDIT enfant)
         let log_card = RECT {
             left: m,
             top: client_h - m - log_h,
@@ -944,12 +759,820 @@ impl AppState {
                 left: log_card.left + scale(12, dpi),
                 top: log_card.top + scale(2, dpi),
                 right: log_card.right - scale(12, dpi),
-                bottom: log_card.top + scale(26, dpi),
+                bottom: log_card.top + scale(24, dpi),
+            },
+            COL_TEXT_MUTED,
+            self.font_small_bold,
+            DT_LEFT,
+        );
+    }
+
+    fn paint_analyzer_tab(&mut self, hdc: HDC, snap: &UiSnapshot, panel: RECT) {
+        let dpi = self.dpi;
+        let pad = scale(12, dpi);
+        let toolbar_y = panel.top + scale(8, dpi);
+        let ctrl_h = scale(24, dpi);
+
+        // Filtres
+        let mut x = panel.left + pad;
+        for (mode, label, w_px) in [
+            (FilterMode::Stoppable, "Arrêtables", 82),
+            (FilterMode::All, "Toutes", 64),
+        ] {
+            let active = self.filter_mode == mode;
+            let r = RECT {
+                left: x,
+                top: toolbar_y,
+                right: x + scale(w_px, dpi),
+                bottom: toolbar_y + ctrl_h,
+            };
+            self.draw_pill_button(
+                hdc,
+                r,
+                label,
+                HitTarget::SetFilter(mode),
+                if active { COL_BLUE_BG } else { COL_CARD_INNER },
+                if active { COL_BLUE } else { COL_BORDER },
+                if active { COL_TEXT } else { COL_TEXT_MUTED },
+                self.font_small_bold,
+            );
+            x += scale(w_px + 6, dpi);
+        }
+
+        // Tri
+        x += scale(12, dpi);
+        Self::draw_text_in(
+            hdc,
+            "Tri :",
+            RECT {
+                left: x,
+                top: toolbar_y,
+                right: x + scale(30, dpi),
+                bottom: toolbar_y + ctrl_h,
             },
             COL_TEXT_MUTED,
             self.font_small,
             DT_LEFT,
         );
+        x += scale(30, dpi);
+        for (mode, label, w_px) in [
+            (SortMode::Impact, "Impact", 58),
+            (SortMode::Ram, "RAM", 46),
+            (SortMode::Cpu, "CPU", 44),
+            (SortMode::Gpu, "GPU", 44),
+        ] {
+            let active = self.sort_mode == mode;
+            let r = RECT {
+                left: x,
+                top: toolbar_y,
+                right: x + scale(w_px, dpi),
+                bottom: toolbar_y + ctrl_h,
+            };
+            self.draw_pill_button(
+                hdc,
+                r,
+                label,
+                HitTarget::SetSort(mode),
+                if active { COL_GREEN_BG } else { COL_CARD_INNER },
+                if active { COL_GREEN } else { COL_BORDER },
+                if active { COL_TEXT } else { COL_TEXT_MUTED },
+                self.font_small_bold,
+            );
+            x += scale(w_px + 5, dpi);
+        }
+
+        let stoppable_count = snap.analyzed_apps.iter().filter(|a| a.stoppable).count();
+        Self::draw_text_in(
+            hdc,
+            &format!("{stoppable_count} arrêtables détectées"),
+            RECT {
+                left: x + scale(8, dpi),
+                top: toolbar_y,
+                right: panel.right - pad,
+                bottom: toolbar_y + ctrl_h,
+            },
+            COL_TEXT_MUTED,
+            self.font_small,
+            DT_RIGHT,
+        );
+
+        // En-tête de tableau
+        let col_hdr_top = toolbar_y + ctrl_h + scale(8, dpi);
+        let col_hdr_h = scale(22, dpi);
+        let inner_left = panel.left + pad;
+        let inner_right = panel.right - pad - scale(8, dpi);
+        let actions_w = scale(164, dpi);
+        let status_w = scale(92, dpi);
+        let gpu_w = scale(114, dpi);
+        let cpu_w = scale(62, dpi);
+        let ram_w = scale(76, dpi);
+        let col_actions = inner_right - actions_w;
+        let col_status = col_actions - status_w;
+        let col_gpu = col_status - gpu_w;
+        let col_cpu = col_gpu - cpu_w;
+        let col_ram = col_cpu - ram_w;
+
+        for (label, l, r, align) in [
+            ("Application", inner_left + scale(6, dpi), col_ram, DT_LEFT),
+            ("RAM", col_ram, col_cpu, DT_RIGHT),
+            ("CPU", col_cpu, col_gpu, DT_RIGHT),
+            ("GPU / VRAM", col_gpu, col_status, DT_RIGHT),
+            ("Statut", col_status, col_actions, DT_CENTER),
+            ("Actions", col_actions, inner_right, DT_CENTER),
+        ] {
+            Self::draw_text_in(
+                hdc,
+                label,
+                RECT {
+                    left: l,
+                    top: col_hdr_top,
+                    right: r - scale(4, dpi),
+                    bottom: col_hdr_top + col_hdr_h,
+                },
+                COL_TEXT_MUTED,
+                self.font_small_bold,
+                align,
+            );
+        }
+
+        // Prépare la liste filtrée et triée
+        let mut sorted = snap.analyzed_apps.clone();
+        analyzer::sort_apps(&mut sorted, self.sort_mode);
+        let items: Vec<_> = analyzer::filter_apps(&sorted, self.filter_mode)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        self.list_rect = RECT {
+            left: inner_left,
+            top: col_hdr_top + col_hdr_h + scale(2, dpi),
+            right: panel.right - pad,
+            bottom: panel.bottom - scale(8, dpi),
+        };
+        let row_h = scale(30, dpi);
+        let visible_rows = ((self.list_rect.bottom - self.list_rect.top) / row_h).max(1);
+        let max_scroll = (items.len() as i32 - visible_rows).max(0);
+        let scroll = self.tab_scroll[0].clamp(0, max_scroll);
+        self.tab_scroll[0] = scroll;
+
+        if items.is_empty() {
+            Self::draw_text_in(
+                hdc,
+                "Collecte des compteurs RAM / CPU / GPU en cours...",
+                self.list_rect,
+                COL_TEXT_MUTED,
+                self.font_ui,
+                DT_CENTER,
+            );
+            return;
+        }
+
+        for (offset, idx) in (scroll as usize..items.len()).enumerate() {
+            let ry = self.list_rect.top + offset as i32 * row_h;
+            if ry + row_h > self.list_rect.bottom + scale(2, dpi) {
+                break;
+            }
+            let app = &items[idx];
+            let row_r = RECT {
+                left: inner_left,
+                top: ry + scale(2, dpi),
+                right: inner_right,
+                bottom: ry + row_h - scale(2, dpi),
+            };
+            let is_protected = matches!(app.status, AppStopStatus::Protected(_));
+            Self::draw_rounded_box(
+                hdc,
+                row_r,
+                COL_CARD_INNER,
+                if is_protected { COL_BORDER_BLOCKED } else { COL_BORDER },
+                scale(5, dpi),
+            );
+
+            let name_display = if app.instance_count > 1 {
+                format!("{} ({})", app.name, app.instance_count)
+            } else {
+                app.name.clone()
+            };
+            Self::draw_text_in(
+                hdc,
+                &name_display,
+                RECT {
+                    left: inner_left + scale(8, dpi),
+                    top: row_r.top,
+                    right: col_ram - scale(4, dpi),
+                    bottom: row_r.bottom,
+                },
+                COL_TEXT,
+                self.font_ui,
+                DT_LEFT,
+            );
+            Self::draw_text_in(
+                hdc,
+                &format!("{} Mo", app.ram_mb),
+                RECT {
+                    left: col_ram,
+                    top: row_r.top,
+                    right: col_cpu - scale(6, dpi),
+                    bottom: row_r.bottom,
+                },
+                COL_TEXT,
+                self.font_small,
+                DT_RIGHT,
+            );
+            Self::draw_text_in(
+                hdc,
+                &format!("{:.1}%", app.cpu_percent),
+                RECT {
+                    left: col_cpu,
+                    top: row_r.top,
+                    right: col_gpu - scale(6, dpi),
+                    bottom: row_r.bottom,
+                },
+                if app.cpu_percent >= 5.0 { COL_AMBER } else { COL_TEXT_MUTED },
+                self.font_small,
+                DT_RIGHT,
+            );
+            let gpu_str = if app.vram_mb > 0 || app.gpu_percent >= 0.1 {
+                format!("{:.0}% / {} Mo", app.gpu_percent, app.vram_mb)
+            } else {
+                "-".to_string()
+            };
+            Self::draw_text_in(
+                hdc,
+                &gpu_str,
+                RECT {
+                    left: col_gpu,
+                    top: row_r.top,
+                    right: col_status - scale(6, dpi),
+                    bottom: row_r.bottom,
+                },
+                if app.vram_mb >= 50 || app.gpu_percent >= 2.0 {
+                    COL_BLUE
+                } else {
+                    COL_TEXT_MUTED
+                },
+                self.font_small,
+                DT_RIGHT,
+            );
+
+            let (st_fg, st_bg) = match app.status {
+                AppStopStatus::KillEnabled => (COL_GREEN, COL_GREEN_BG),
+                AppStopStatus::KillDisabled => (COL_TEXT_MUTED, COL_BTN),
+                AppStopStatus::Whitelisted => (COL_BLUE, COL_BLUE_BG),
+                AppStopStatus::StoppableCandidate => (COL_AMBER, COL_AMBER_BG),
+                AppStopStatus::Protected(_) => (COL_RED, COL_RED_BG),
+                AppStopStatus::BackgroundOther => (COL_TEXT_MUTED, COL_CARD),
+            };
+            let st_r = RECT {
+                left: col_status + scale(6, dpi),
+                top: row_r.top + scale(3, dpi),
+                right: col_actions - scale(6, dpi),
+                bottom: row_r.bottom - scale(3, dpi),
+            };
+            Self::draw_rounded_box(hdc, st_r, st_bg, st_fg, scale(5, dpi));
+            Self::draw_text_in(
+                hdc,
+                app.status.short_label(),
+                st_r,
+                st_fg,
+                self.font_small_bold,
+                DT_CENTER,
+            );
+
+            // Boutons d'action par ligne
+            if !is_protected {
+                let btn_y1 = row_r.top + scale(3, dpi);
+                let btn_y2 = row_r.bottom - scale(3, dpi);
+                let wl_is_on = matches!(app.status, AppStopStatus::Whitelisted);
+                if wl_is_on {
+                    let r_rm = RECT {
+                        left: col_actions + scale(6, dpi),
+                        top: btn_y1,
+                        right: inner_right - scale(6, dpi),
+                        bottom: btn_y2,
+                    };
+                    self.draw_pill_button(
+                        hdc,
+                        r_rm,
+                        "Retirer WL",
+                        HitTarget::RemoveWhitelist(app.name.clone()),
+                        COL_BLUE_BG,
+                        COL_BLUE,
+                        COL_TEXT,
+                        self.font_small_bold,
+                    );
+                } else {
+                    let kill_is_on = matches!(app.status, AppStopStatus::KillEnabled);
+                    let r_kill = RECT {
+                        left: col_actions + scale(6, dpi),
+                        top: btn_y1,
+                        right: col_actions + scale(80, dpi),
+                        bottom: btn_y2,
+                    };
+                    self.draw_pill_button(
+                        hdc,
+                        r_kill,
+                        if kill_is_on { "Kill ON" } else { "+ Kill" },
+                        HitTarget::ToggleKillByName {
+                            name: app.name.clone(),
+                            category: app.suggested_category,
+                        },
+                        if kill_is_on { COL_GREEN_BG } else { COL_BTN },
+                        if kill_is_on { COL_GREEN } else { COL_BORDER },
+                        COL_TEXT,
+                        self.font_small_bold,
+                    );
+                    let r_wl = RECT {
+                        left: col_actions + scale(86, dpi),
+                        top: btn_y1,
+                        right: inner_right - scale(6, dpi),
+                        bottom: btn_y2,
+                    };
+                    self.draw_pill_button(
+                        hdc,
+                        r_wl,
+                        "+ WL",
+                        HitTarget::AddWhitelist(app.name.clone()),
+                        COL_BTN,
+                        COL_BLUE,
+                        COL_BLUE,
+                        self.font_small_bold,
+                    );
+                }
+            }
+        }
+
+        self.draw_scrollbar(hdc, self.list_rect, items.len(), visible_rows, scroll);
+    }
+
+    fn paint_kill_list_tab(&mut self, hdc: HDC, snap: &UiSnapshot, panel: RECT) {
+        let dpi = self.dpi;
+        let pad = scale(12, dpi);
+        let hdr_h = scale(26, dpi);
+        Self::draw_text_in(
+            hdc,
+            "Applications configurées dans config.json (ON/OFF, Doux/Force, Whitelist ou suppression)",
+            RECT {
+                left: panel.left + pad,
+                top: panel.top + scale(6, dpi),
+                right: panel.right - pad,
+                bottom: panel.top + scale(6, dpi) + hdr_h,
+            },
+            COL_TEXT_MUTED,
+            self.font_small,
+            DT_LEFT,
+        );
+
+        let inner_left = panel.left + pad;
+        let inner_right = panel.right - pad - scale(8, dpi);
+        self.list_rect = RECT {
+            left: inner_left,
+            top: panel.top + scale(8, dpi) + hdr_h,
+            right: panel.right - pad,
+            bottom: panel.bottom - scale(8, dpi),
+        };
+        let row_h = scale(34, dpi);
+        let visible_rows = ((self.list_rect.bottom - self.list_rect.top) / row_h).max(1);
+        let total = snap.config.kill_processes.len();
+        let max_scroll = (total as i32 - visible_rows).max(0);
+        let scroll = self.tab_scroll[1].clamp(0, max_scroll);
+        self.tab_scroll[1] = scroll;
+
+        for (offset, idx) in (scroll as usize..total).enumerate() {
+            let ry = self.list_rect.top + offset as i32 * row_h;
+            if ry + row_h > self.list_rect.bottom + scale(2, dpi) {
+                break;
+            }
+            let rule = &snap.config.kill_processes[idx];
+            let denied = safety::is_process_denied(&rule.name);
+            let whitelisted = safety::is_whitelisted_process(&rule.name, &snap.config.whitelist_processes);
+            let row_r = RECT {
+                left: inner_left,
+                top: ry + scale(2, dpi),
+                right: inner_right,
+                bottom: ry + row_h - scale(2, dpi),
+            };
+            Self::draw_rounded_box(
+                hdc,
+                row_r,
+                COL_CARD_INNER,
+                if denied {
+                    COL_BORDER_BLOCKED
+                } else if whitelisted {
+                    COL_BLUE
+                } else {
+                    COL_BORDER
+                },
+                scale(6, dpi),
+            );
+
+            let sw = Self::draw_toggle_switch(
+                hdc,
+                row_r.left + scale(8, dpi),
+                row_r.top + (row_r.bottom - row_r.top - scale(18, dpi)) / 2,
+                dpi,
+                rule.enabled && !denied && !whitelisted,
+            );
+            if !denied && !whitelisted {
+                self.hit_regions.push(HitRegion {
+                    rect: RECT {
+                        left: row_r.left,
+                        top: row_r.top,
+                        right: sw.right + scale(12, dpi),
+                        bottom: row_r.bottom,
+                    },
+                    target: HitTarget::ProcessToggle(idx),
+                });
+            }
+
+            // Info live si actif
+            let norm = safety::normalize_process_name(&rule.name);
+            let live_badge = snap
+                .analyzed_apps
+                .iter()
+                .find(|a| a.normalized_name == norm)
+                .map(|a| {
+                    if a.vram_mb > 0 {
+                        format!("{} Mo RAM • {} Mo VRAM", a.ram_mb, a.vram_mb)
+                    } else {
+                        format!("{} Mo RAM", a.ram_mb)
+                    }
+                })
+                .unwrap_or_else(|| "inactif".to_string());
+
+            let right_controls_x = row_r.right - scale(226, dpi);
+            Self::draw_text_in(
+                hdc,
+                &rule.name,
+                RECT {
+                    left: sw.right + scale(10, dpi),
+                    top: row_r.top,
+                    right: right_controls_x - scale(150, dpi),
+                    bottom: row_r.bottom,
+                },
+                COL_TEXT,
+                self.font_ui_bold,
+                DT_LEFT,
+            );
+            Self::draw_text_in(
+                hdc,
+                &live_badge,
+                RECT {
+                    left: right_controls_x - scale(150, dpi),
+                    top: row_r.top,
+                    right: right_controls_x - scale(8, dpi),
+                    bottom: row_r.bottom,
+                },
+                if denied {
+                    COL_AMBER
+                } else if whitelisted {
+                    COL_BLUE
+                } else {
+                    COL_TEXT_MUTED
+                },
+                self.font_small,
+                DT_RIGHT,
+            );
+
+            // Badges / boutons à droite
+            let y1 = row_r.top + scale(4, dpi);
+            let y2 = row_r.bottom - scale(4, dpi);
+            let cat_r = RECT {
+                left: right_controls_x,
+                top: y1,
+                right: right_controls_x + scale(46, dpi),
+                bottom: y2,
+            };
+            Self::draw_rounded_box(hdc, cat_r, COL_CARD, COL_BORDER, scale(5, dpi));
+            Self::draw_text_in(
+                hdc,
+                &rule.category.to_string().to_ascii_uppercase(),
+                cat_r,
+                COL_TEXT_MUTED,
+                self.font_small_bold,
+                DT_CENTER,
+            );
+
+            let fk_r = RECT {
+                left: cat_r.right + scale(6, dpi),
+                top: y1,
+                right: cat_r.right + scale(66, dpi),
+                bottom: y2,
+            };
+            self.draw_pill_button(
+                hdc,
+                fk_r,
+                if rule.force_kill { "Force" } else { "Doux" },
+                HitTarget::ForceKillToggle(idx),
+                if rule.force_kill { COL_AMBER_BG } else { COL_BTN },
+                if rule.force_kill { COL_AMBER } else { COL_BORDER },
+                COL_TEXT,
+                self.font_small_bold,
+            );
+
+            let wl_r = RECT {
+                left: fk_r.right + scale(6, dpi),
+                top: y1,
+                right: fk_r.right + scale(60, dpi),
+                bottom: y2,
+            };
+            if whitelisted {
+                self.draw_pill_button(
+                    hdc,
+                    wl_r,
+                    "WL ✓",
+                    HitTarget::RemoveWhitelist(rule.name.clone()),
+                    COL_BLUE_BG,
+                    COL_BLUE,
+                    COL_TEXT,
+                    self.font_small_bold,
+                );
+            } else {
+                self.draw_pill_button(
+                    hdc,
+                    wl_r,
+                    "+ WL",
+                    HitTarget::AddWhitelist(rule.name.clone()),
+                    COL_BTN,
+                    COL_BLUE,
+                    COL_BLUE,
+                    self.font_small_bold,
+                );
+            }
+
+            let del_r = RECT {
+                left: wl_r.right + scale(6, dpi),
+                top: y1,
+                right: row_r.right - scale(6, dpi),
+                bottom: y2,
+            };
+            self.draw_pill_button(
+                hdc,
+                del_r,
+                "✕",
+                HitTarget::RemoveKillProcess(idx),
+                COL_RED_BG,
+                COL_RED,
+                COL_TEXT,
+                self.font_small_bold,
+            );
+        }
+
+        self.draw_scrollbar(hdc, self.list_rect, total, visible_rows, scroll);
+    }
+
+    fn paint_whitelist_tab(&mut self, hdc: HDC, snap: &UiSnapshot, panel: RECT) {
+        let dpi = self.dpi;
+        let pad = scale(12, dpi);
+        let banner_h = scale(42, dpi);
+        let banner = RECT {
+            left: panel.left + pad,
+            top: panel.top + scale(10, dpi),
+            right: panel.right - pad,
+            bottom: panel.top + scale(10, dpi) + banner_h,
+        };
+        Self::draw_rounded_box(hdc, banner, COL_BLUE_BG, COL_BLUE, scale(6, dpi));
+        Self::draw_text_in(
+            hdc,
+            "Protégés automatiquement : Windows, Defender, pilotes GPU, Steam/Riot/Vanguard/EAC/BattlEye. Ajoutez vos applis via « + WL » dans l'onglet Analyse.",
+            RECT {
+                left: banner.left + scale(12, dpi),
+                top: banner.top,
+                right: banner.right - scale(12, dpi),
+                bottom: banner.bottom,
+            },
+            COL_TEXT,
+            self.font_small,
+            DT_LEFT,
+        );
+
+        let inner_left = panel.left + pad;
+        let inner_right = panel.right - pad - scale(8, dpi);
+        self.list_rect = RECT {
+            left: inner_left,
+            top: banner.bottom + scale(10, dpi),
+            right: panel.right - pad,
+            bottom: panel.bottom - scale(8, dpi),
+        };
+        let total = snap.config.whitelist_processes.len();
+        if total == 0 {
+            Self::draw_text_in(
+                hdc,
+                "Aucune application dans votre whitelist personnelle pour le moment.",
+                self.list_rect,
+                COL_TEXT_MUTED,
+                self.font_ui,
+                DT_CENTER,
+            );
+            return;
+        }
+
+        let row_h = scale(34, dpi);
+        let visible_rows = ((self.list_rect.bottom - self.list_rect.top) / row_h).max(1);
+        let max_scroll = (total as i32 - visible_rows).max(0);
+        let scroll = self.tab_scroll[2].clamp(0, max_scroll);
+        self.tab_scroll[2] = scroll;
+
+        for (offset, idx) in (scroll as usize..total).enumerate() {
+            let ry = self.list_rect.top + offset as i32 * row_h;
+            if ry + row_h > self.list_rect.bottom + scale(2, dpi) {
+                break;
+            }
+            let name = &snap.config.whitelist_processes[idx];
+            let row_r = RECT {
+                left: inner_left,
+                top: ry + scale(2, dpi),
+                right: inner_right,
+                bottom: ry + row_h - scale(2, dpi),
+            };
+            Self::draw_rounded_box(hdc, row_r, COL_CARD_INNER, COL_BLUE, scale(6, dpi));
+            Self::draw_text_in(
+                hdc,
+                &format!("🛡  {name}"),
+                RECT {
+                    left: row_r.left + scale(12, dpi),
+                    top: row_r.top,
+                    right: row_r.right - scale(120, dpi),
+                    bottom: row_r.bottom,
+                },
+                COL_TEXT,
+                self.font_ui_bold,
+                DT_LEFT,
+            );
+            let rm_r = RECT {
+                left: row_r.right - scale(96, dpi),
+                top: row_r.top + scale(4, dpi),
+                right: row_r.right - scale(8, dpi),
+                bottom: row_r.bottom - scale(4, dpi),
+            };
+            self.draw_pill_button(
+                hdc,
+                rm_r,
+                "Retirer",
+                HitTarget::RemoveWhitelist(name.clone()),
+                COL_BTN,
+                COL_BORDER,
+                COL_TEXT,
+                self.font_small_bold,
+            );
+        }
+
+        self.draw_scrollbar(hdc, self.list_rect, total, visible_rows, scroll);
+    }
+
+    fn paint_services_tab(&mut self, hdc: HDC, snap: &UiSnapshot, panel: RECT) {
+        let dpi = self.dpi;
+        let pad = scale(12, dpi);
+        Self::draw_text_in(
+            hdc,
+            "Services Windows non essentiels arrêtés temporairement (StartType jamais modifié) et plan d'alimentation.",
+            RECT {
+                left: panel.left + pad,
+                top: panel.top + scale(6, dpi),
+                right: panel.right - pad,
+                bottom: panel.top + scale(32, dpi),
+            },
+            COL_TEXT_MUTED,
+            self.font_small,
+            DT_LEFT,
+        );
+
+        let inner_left = panel.left + pad;
+        let inner_right = panel.right - pad - scale(8, dpi);
+        self.list_rect = RECT {
+            left: inner_left,
+            top: panel.top + scale(34, dpi),
+            right: panel.right - pad,
+            bottom: panel.bottom - scale(8, dpi),
+        };
+        let row_h = scale(38, dpi);
+        let visible_rows = ((self.list_rect.bottom - self.list_rect.top) / row_h).max(1);
+        let total = snap.config.stop_services.len() + 1;
+        let max_scroll = (total as i32 - visible_rows).max(0);
+        let scroll = self.tab_scroll[3].clamp(0, max_scroll);
+        self.tab_scroll[3] = scroll;
+
+        for (offset, item_idx) in (scroll as usize..total).enumerate() {
+            let ry = self.list_rect.top + offset as i32 * row_h;
+            if ry + row_h > self.list_rect.bottom + scale(2, dpi) {
+                break;
+            }
+            let row_r = RECT {
+                left: inner_left,
+                top: ry + scale(2, dpi),
+                right: inner_right,
+                bottom: ry + row_h - scale(2, dpi),
+            };
+            if item_idx == 0 {
+                let target = HitTarget::PowerPlanToggle;
+                let fill = if self.hover_target.as_ref() == Some(&target) {
+                    COL_BTN
+                } else {
+                    COL_CARD_INNER
+                };
+                Self::draw_rounded_box(hdc, row_r, fill, COL_BLUE, scale(6, dpi));
+                let sw = Self::draw_toggle_switch(
+                    hdc,
+                    row_r.left + scale(10, dpi),
+                    row_r.top + (row_r.bottom - row_r.top - scale(18, dpi)) / 2,
+                    dpi,
+                    snap.config.manage_power_plan,
+                );
+                Self::draw_text_in(
+                    hdc,
+                    "Plan d'alimentation Performances élevées",
+                    RECT {
+                        left: sw.right + scale(12, dpi),
+                        top: row_r.top,
+                        right: row_r.right - scale(90, dpi),
+                        bottom: row_r.bottom,
+                    },
+                    COL_TEXT,
+                    self.font_ui_bold,
+                    DT_LEFT,
+                );
+                Self::draw_text_in(
+                    hdc,
+                    "POWER",
+                    RECT {
+                        left: row_r.right - scale(80, dpi),
+                        top: row_r.top,
+                        right: row_r.right - scale(10, dpi),
+                        bottom: row_r.bottom,
+                    },
+                    COL_BLUE,
+                    self.font_small_bold,
+                    DT_RIGHT,
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: row_r,
+                    target,
+                });
+            } else {
+                let svc_idx = item_idx - 1;
+                let rule = &snap.config.stop_services[svc_idx];
+                let denied = safety::is_service_denied(&rule.name);
+                let target = HitTarget::ServiceToggle(svc_idx);
+                let fill = if self.hover_target.as_ref() == Some(&target) && !denied {
+                    COL_BTN
+                } else {
+                    COL_CARD_INNER
+                };
+                Self::draw_rounded_box(
+                    hdc,
+                    row_r,
+                    fill,
+                    if denied { COL_BORDER_BLOCKED } else { COL_BORDER },
+                    scale(6, dpi),
+                );
+                let sw = Self::draw_toggle_switch(
+                    hdc,
+                    row_r.left + scale(10, dpi),
+                    row_r.top + (row_r.bottom - row_r.top - scale(18, dpi)) / 2,
+                    dpi,
+                    rule.enabled && !denied,
+                );
+                let label = if rule.note.is_empty() {
+                    rule.name.clone()
+                } else {
+                    format!("{} — {}", rule.name, rule.note)
+                };
+                Self::draw_text_in(
+                    hdc,
+                    &label,
+                    RECT {
+                        left: sw.right + scale(12, dpi),
+                        top: row_r.top,
+                        right: row_r.right - scale(80, dpi),
+                        bottom: row_r.bottom,
+                    },
+                    COL_TEXT,
+                    self.font_ui,
+                    DT_LEFT,
+                );
+                Self::draw_text_in(
+                    hdc,
+                    if denied { "BLOQUÉ" } else { "SVC" },
+                    RECT {
+                        left: row_r.right - scale(76, dpi),
+                        top: row_r.top,
+                        right: row_r.right - scale(10, dpi),
+                        bottom: row_r.bottom,
+                    },
+                    if denied { COL_AMBER } else { COL_TEXT_MUTED },
+                    self.font_small_bold,
+                    DT_RIGHT,
+                );
+                if !denied {
+                    self.hit_regions.push(HitRegion {
+                        rect: row_r,
+                        target,
+                    });
+                }
+            }
+        }
+
+        self.draw_scrollbar(hdc, self.list_rect, total, visible_rows, scroll);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -966,18 +1589,18 @@ impl AppState {
     ) {
         let dpi = self.dpi;
         Self::draw_rounded_box(hdc, r, COL_CARD, COL_BORDER, radius);
-        let pad = scale(14, dpi);
+        let pad = scale(12, dpi);
         Self::draw_text_in(
             hdc,
             label,
             RECT {
                 left: r.left + pad,
-                top: r.top + scale(10, dpi),
+                top: r.top + scale(8, dpi),
                 right: r.right - pad,
-                bottom: r.top + scale(26, dpi),
+                bottom: r.top + scale(24, dpi),
             },
             COL_TEXT_MUTED,
-            self.font_small,
+            self.font_small_bold,
             DT_LEFT,
         );
         Self::draw_text_in(
@@ -985,9 +1608,9 @@ impl AppState {
             value,
             RECT {
                 left: r.left + pad,
-                top: r.top + scale(26, dpi),
+                top: r.top + scale(24, dpi),
                 right: r.right - pad,
-                bottom: r.top + scale(56, dpi),
+                bottom: r.top + scale(50, dpi),
             },
             COL_TEXT,
             self.font_metric,
@@ -996,9 +1619,9 @@ impl AppState {
         let bar_h = scale(5, dpi);
         let bar_bg = RECT {
             left: r.left + pad,
-            top: r.top + scale(60, dpi),
+            top: r.top + scale(54, dpi),
             right: r.right - pad,
-            bottom: r.top + scale(60, dpi) + bar_h,
+            bottom: r.top + scale(54, dpi) + bar_h,
         };
         Self::draw_rounded_box(hdc, bar_bg, COL_BORDER, COL_BORDER, bar_h);
         let clamped = ratio.clamp(0.0, 1.0);
@@ -1017,9 +1640,9 @@ impl AppState {
             subtitle,
             RECT {
                 left: r.left + pad,
-                top: r.top + scale(68, dpi),
+                top: r.top + scale(61, dpi),
                 right: r.right - pad,
-                bottom: r.bottom - scale(6, dpi),
+                bottom: r.bottom - scale(5, dpi),
             },
             COL_TEXT_MUTED,
             self.font_small,
@@ -1044,8 +1667,39 @@ impl AppState {
                     unsafe { DestroyWindow(self.hwnd) };
                 }
             }
+            HitTarget::SelectTab(tab) => {
+                self.active_tab = tab;
+                unsafe { InvalidateRect(self.hwnd, null(), 0) };
+            }
+            HitTarget::SetFilter(mode) => {
+                self.filter_mode = mode;
+                self.tab_scroll[0] = 0;
+                unsafe { InvalidateRect(self.hwnd, null(), 0) };
+            }
+            HitTarget::SetSort(mode) => {
+                self.sort_mode = mode;
+                self.tab_scroll[0] = 0;
+                unsafe { InvalidateRect(self.hwnd, null(), 0) };
+            }
+            HitTarget::ToggleKillByName { name, category } => {
+                self.controller
+                    .send(WorkerCommand::ToggleKillByName { name, category });
+            }
+            HitTarget::AddWhitelist(name) => {
+                self.controller.send(WorkerCommand::AddToWhitelist { name });
+            }
+            HitTarget::RemoveWhitelist(name) => {
+                self.controller
+                    .send(WorkerCommand::RemoveFromWhitelist { name });
+            }
             HitTarget::ProcessToggle(idx) => {
                 self.controller.send(WorkerCommand::ToggleProcess(idx));
+            }
+            HitTarget::ForceKillToggle(idx) => {
+                self.controller.send(WorkerCommand::ToggleForceKill(idx));
+            }
+            HitTarget::RemoveKillProcess(idx) => {
+                self.controller.send(WorkerCommand::RemoveKillProcess(idx));
             }
             HitTarget::ServiceToggle(idx) => {
                 self.controller.send(WorkerCommand::ToggleService(idx));
@@ -1111,6 +1765,7 @@ impl Drop for AppState {
             self.font_ui,
             self.font_ui_bold,
             self.font_small,
+            self.font_small_bold,
             self.font_metric,
             self.font_log,
         ] {
@@ -1121,12 +1776,34 @@ impl Drop for AppState {
         if !self.brush_log.is_null() {
             unsafe { DeleteObject(self.brush_log) };
         }
-        if !self.icon_idle.is_null() {
-            unsafe { DestroyIcon(self.icon_idle) };
+        for ic in [
+            self.icon_idle_big,
+            self.icon_idle_small,
+            self.icon_active_big,
+            self.icon_active_small,
+        ] {
+            if !ic.is_null() {
+                unsafe { DestroyIcon(ic) };
+            }
         }
-        if !self.icon_active.is_null() {
-            unsafe { DestroyIcon(self.icon_active) };
-        }
+    }
+}
+
+fn load_app_icon(hinstance: *mut c_void, size: i32, accent_rgb: (u8, u8, u8)) -> HICON {
+    let icon = icon::create_hicon(size, accent_rgb);
+    if !icon.is_null() {
+        return icon;
+    }
+    // Repli sur l'icône embarquée dans les ressources PE (ID 1)
+    unsafe {
+        LoadImageW(
+            hinstance,
+            1usize as *const u16,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        ) as HICON
     }
 }
 
@@ -1163,13 +1840,39 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(state) = state_ptr(hwnd) {
+        if state.msg_taskbar_created != 0 && msg == state.msg_taskbar_created {
+            state.add_tray_icon();
+            return 0;
+        }
+    }
+
     match msg {
         WM_ERASEBKGND => 1,
         WM_GETMINMAXINFO => {
             if let Some(mmi) = (lparam as *mut MINMAXINFO).as_mut() {
                 let dpi = GetDpiForWindow(hwnd).max(96);
-                mmi.ptMinTrackSize.x = scale(740, dpi);
-                mmi.ptMinTrackSize.y = scale(560, dpi);
+                mmi.ptMinTrackSize.x = scale(860, dpi);
+                mmi.ptMinTrackSize.y = scale(620, dpi);
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam & 0xFFFF) as u32;
+            if let Some(state) = state_ptr(hwnd) {
+                state.recreate_fonts(new_dpi.max(96));
+                if let Some(suggested) = (lparam as *const RECT).as_ref() {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        0x0014, // SWP_NOACTIVATE | SWP_NOZORDER
+                    );
+                }
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -1219,7 +1922,7 @@ unsafe extern "system" fn wnd_proc(
                     .hit_regions
                     .iter()
                     .find(|hr| rect_contains(&hr.rect, x, y))
-                    .map(|hr| hr.target);
+                    .map(|hr| hr.target.clone());
                 if next_hover != state.hover_target {
                     state.hover_target = next_hover;
                     InvalidateRect(hwnd, null(), 0);
@@ -1236,19 +1939,17 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_LBUTTONDOWN | WM_LBUTTONUP => {
-            if msg == WM_LBUTTONDOWN {
-                if let Some(state) = state_ptr(hwnd) {
-                    let x = (lparam & 0xFFFF) as i16 as i32;
-                    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                    if let Some(target) = state
-                        .hit_regions
-                        .iter()
-                        .find(|hr| rect_contains(&hr.rect, x, y))
-                        .map(|hr| hr.target)
-                    {
-                        state.handle_click(target);
-                    }
+        WM_LBUTTONDOWN => {
+            if let Some(state) = state_ptr(hwnd) {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                if let Some(target) = state
+                    .hit_regions
+                    .iter()
+                    .find(|hr| rect_contains(&hr.rect, x, y))
+                    .map(|hr| hr.target.clone())
+                {
+                    state.handle_click(target);
                 }
             }
             0
@@ -1256,26 +1957,15 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEWHEEL => {
             if let Some(state) = state_ptr(hwnd) {
                 let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
-                let step = if delta > 0 { -1 } else { 1 };
+                let step = if delta > 0 { -2 } else { 2 };
                 let mut pt = POINT {
                     x: (lparam & 0xFFFF) as i16 as i32,
                     y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
                 };
-                // Convertit en coordonnées client approximatives via GetCursorPos + MapWindowPoints simplifié
-                GetCursorPos(&mut pt);
-                let mut wrc: RECT = std::mem::zeroed();
-                let mut crc: RECT = std::mem::zeroed();
-                windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wrc);
-                GetClientRect(hwnd, &mut crc);
-                let border_x = ((wrc.right - wrc.left) - (crc.right - crc.left)) / 2;
-                let title_y = (wrc.bottom - wrc.top) - (crc.bottom - crc.top) - border_x;
-                let cx = pt.x - wrc.left - border_x;
-                let cy = pt.y - wrc.top - title_y;
-                if rect_contains(&state.left_list_rect, cx, cy) {
-                    state.left_scroll = (state.left_scroll + step).max(0);
-                    InvalidateRect(hwnd, null(), 0);
-                } else if rect_contains(&state.right_list_rect, cx, cy) {
-                    state.right_scroll = (state.right_scroll + step).max(0);
+                ScreenToClient(hwnd, &mut pt);
+                if rect_contains(&state.list_rect, pt.x, pt.y) {
+                    let idx = AppState::tab_index(state.active_tab);
+                    state.tab_scroll[idx] = (state.tab_scroll[idx] + step).max(0);
                     InvalidateRect(hwnd, null(), 0);
                 }
             }
@@ -1365,7 +2055,6 @@ unsafe extern "system" fn wnd_proc(
 
 pub fn run(opts: GuiOptions) -> Result<(), String> {
     unsafe {
-        // DPI Per-Monitor v2
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         // Single-instance guard
@@ -1387,36 +2076,63 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
         let hinstance = GetModuleHandleW(null());
         let class_name = to_wide_null(WINDOW_CLASS);
         let title = to_wide_null("gamemode-rs");
-        let icon_idle = create_shield_icon((59, 130, 246));
-        let icon_active = create_shield_icon((34, 197, 94));
+        let big_size = GetSystemMetrics(SM_CXICON)
+            .max(GetSystemMetrics(SM_CYICON))
+            .max(32);
+        let small_size = GetSystemMetrics(SM_CXSMICON)
+            .max(GetSystemMetrics(SM_CYSMICON))
+            .max(16);
 
-        let wc = WNDCLASSW {
+        let icon_idle_big = load_app_icon(hinstance, big_size, (59, 130, 246));
+        let icon_idle_small = load_app_icon(hinstance, small_size, (59, 130, 246));
+        let icon_active_big = load_app_icon(hinstance, big_size, (34, 197, 94));
+        let icon_active_small = load_app_icon(hinstance, small_size, (34, 197, 94));
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
             lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: icon_idle,
+            hIcon: icon_idle_big,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
             lpszClassName: class_name.as_ptr(),
+            hIconSm: icon_idle_small,
         };
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
 
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        let win_w = 900;
-        let win_h = 680;
-        let win_x = if screen_w > win_w {
-            (screen_w - win_w) / 2
-        } else {
-            CW_USEDEFAULT
+        let init_dpi = GetDpiForSystem().max(96);
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: scale(1040, init_dpi),
+            bottom: scale(740, init_dpi),
         };
-        let win_y = if screen_h > win_h {
-            (screen_h - win_h) / 2
+        AdjustWindowRectExForDpi(&mut wr, WS_OVERLAPPEDWINDOW, 0, WS_EX_APPWINDOW, init_dpi);
+        let mut win_w = wr.right - wr.left;
+        let mut win_h = wr.bottom - wr.top;
+
+        let mut work: RECT = std::mem::zeroed();
+        let (win_x, win_y) = if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            (&mut work as *mut RECT).cast::<c_void>(),
+            0,
+        ) != 0
+        {
+            let max_w = ((work.right - work.left) as f32 * 0.92) as i32;
+            let max_h = ((work.bottom - work.top) as f32 * 0.92) as i32;
+            win_w = win_w.min(max_w);
+            win_h = win_h.min(max_h);
+            (
+                work.left + ((work.right - work.left) - win_w) / 2,
+                work.top + ((work.bottom - work.top) - win_h) / 2,
+            )
         } else {
-            CW_USEDEFAULT
+            (CW_USEDEFAULT, CW_USEDEFAULT)
         };
 
         let hwnd = CreateWindowExW(
@@ -1440,7 +2156,6 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
             return Err("Impossible de créer la fenêtre Win32 gamemode-gui.".to_string());
         }
 
-        // Barre de titre sombre Windows 11
         let dark: i32 = 1;
         DwmSetWindowAttribute(
             hwnd,
@@ -1467,6 +2182,7 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
         );
 
         let dpi = GetDpiForWindow(hwnd).max(96);
+        let msg_taskbar_created = RegisterWindowMessageW(to_wide_null("TaskbarCreated").as_ptr());
         let config_path = opts.config_path.clone();
         let hwnd_send = hwnd as usize;
         let controller = GuiController::spawn(
@@ -1482,25 +2198,31 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
             controller,
             config_path,
             dpi,
+            msg_taskbar_created,
             font_title: null_mut(),
             font_ui: null_mut(),
             font_ui_bold: null_mut(),
             font_small: null_mut(),
+            font_small_bold: null_mut(),
             font_metric: null_mut(),
             font_log: null_mut(),
             brush_log: CreateSolidBrush(COL_CARD_INNER),
-            icon_idle,
-            icon_active,
+            icon_idle_big,
+            icon_idle_small,
+            icon_active_big,
+            icon_active_small,
             tray_active_state: false,
+            active_tab: Tab::Analyzer,
+            filter_mode: FilterMode::Stoppable,
+            sort_mode: SortMode::Impact,
             hit_regions: Vec::new(),
             hover_target: None,
-            left_list_rect: std::mem::zeroed(),
-            right_list_rect: std::mem::zeroed(),
-            left_scroll: 0,
-            right_scroll: 0,
+            list_rect: std::mem::zeroed(),
+            tab_scroll: [0; 4],
             last_log_text: String::new(),
             exiting: false,
         });
+        app_state.apply_window_icons(false);
         app_state.recreate_fonts(dpi);
         app_state.add_tray_icon();
 

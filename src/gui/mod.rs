@@ -1,6 +1,7 @@
 //! Interface graphique native ultra-légère (`windows-sys` GDI/DWM/Shell, sans WebView2 ni Electron).
 
 pub mod controller;
+pub mod icon;
 
 #[cfg(windows)]
 mod win32_ui;

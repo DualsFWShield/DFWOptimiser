@@ -63,6 +63,7 @@ pub const DENIED_SYSTEM_PROCESSES: &[&str] = &[
     "ctfmon",
     "runtimebroker",
     "gamemode-rs",
+    "gamemode-gui",
 ];
 
 /// Launchers de jeux et services/processus anti-cheat (normalisés sans `.exe`).
@@ -175,7 +176,7 @@ pub fn is_service_denied(name: &str) -> bool {
 }
 
 /// Indique si `name` correspond à un processus surveillé (`watch_processes`).
-/// Empêche de cibler un jeu même s'il a été ajouté par erreur à `kill_processes`.
+/// Empêche de cibler un jeu même s'il été ajouté par erreur à `kill_processes`.
 pub fn is_watched_process(name: &str, watch_list: &[String]) -> bool {
     let target = normalize_process_name(name);
     if target.is_empty() {
@@ -185,6 +186,69 @@ pub fn is_watched_process(name: &str, watch_list: &[String]) -> bool {
         .iter()
         .any(|watched| normalize_process_name(watched) == target)
 }
+
+/// Indique si `name` est protégé par la whitelist utilisateur (`whitelist_processes`).
+pub fn is_whitelisted_process(name: &str, whitelist: &[String]) -> bool {
+    let target = normalize_process_name(name);
+    if target.is_empty() {
+        return false;
+    }
+    whitelist
+        .iter()
+        .any(|entry| normalize_process_name(entry) == target)
+}
+
+/// Applications utilisateur courantes pouvant généralement être arrêtées sans risque pendant un jeu.
+pub const KNOWN_STOPPABLE_USER_APPS: &[&str] = &[
+    "widgets",
+    "widgetservice",
+    "chrome",
+    "msedge",
+    "brave",
+    "firefox",
+    "opera",
+    "vivaldi",
+    "discord",
+    "spotify",
+    "msedgewebview2",
+    "phoneexperiencehost",
+    "crossdeviceservice",
+    "wallpaper64",
+    "wallpaper32",
+    "teams",
+    "ms-teams",
+    "slack",
+    "telegram",
+    "whatsapp",
+    "obs64",
+    "obs32",
+    "vlc",
+    "notion",
+    "code",
+    "onedrive",
+    "dropbox",
+    "googledrivesync",
+    "icue",
+    "lghub",
+    "lghub_agent",
+    "armourycrate",
+    "razercentral",
+    "rzsynapse",
+    "epicgameslauncher",
+    "battlenet",
+    "ubisoftconnect",
+    "eadesktop",
+    "medal",
+    "overwolf",
+    "clips",
+    "blitz",
+    "porofessor",
+    "curseforge",
+    "steelseriesgg",
+    "nvidia broadcast",
+    "streamdeck",
+    "voicemeeter",
+];
 
 #[cfg(test)]
 mod tests {
@@ -342,5 +406,15 @@ mod tests {
         assert!(is_watched_process("customgame", &watch));
         assert!(is_watched_process("C:\\Games\\CUSTOMGAME.EXE", &watch));
         assert!(!is_watched_process("Widgets.exe", &watch));
+    }
+
+    #[test]
+    fn protects_gamemode_gui_and_checks_whitelist() {
+        assert!(is_process_denied("gamemode-gui.exe"));
+        assert!(is_process_denied("GAMEMODE-GUI"));
+        let wl = vec!["Discord.exe".to_string(), "Spotify".to_string()];
+        assert!(is_whitelisted_process("discord", &wl));
+        assert!(is_whitelisted_process(r"C:\Apps\SPOTIFY.EXE", &wl));
+        assert!(!is_whitelisted_process("chrome.exe", &wl));
     }
 }

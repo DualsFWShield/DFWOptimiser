@@ -33,6 +33,7 @@ pub struct DryRunReport {
     pub elevated: bool,
     pub blocked_processes: Vec<(String, String)>,
     pub blocked_services: Vec<(String, String)>,
+    pub whitelisted_processes: Vec<String>,
     pub target_processes: Vec<DryRunProcess>,
     pub target_services: Vec<String>,
     pub power_plan_note: String,
@@ -54,6 +55,13 @@ impl DryRunReport {
             }
             for (name, reason) in &self.blocked_services {
                 out.push_str(&format!("  [BLOQUÉ service]   {name} ({reason})\n"));
+            }
+        }
+
+        if !self.whitelisted_processes.is_empty() {
+            out.push_str("\nProcessus ignorés car en whitelist :\n");
+            for name in &self.whitelisted_processes {
+                out.push_str(&format!("  [WHITELIST] {name}\n"));
             }
         }
 
@@ -100,7 +108,7 @@ impl DryRunReport {
 }
 
 /// Retourne la règle active correspondant au processus si et seulement s'il n'est pas
-/// bloqué par la denylist ni par `watch_processes` ni égal au processus courant.
+/// bloqué par la denylist ni par `watch_processes` ni par `whitelist_processes` ni égal au processus courant.
 fn match_allowed_rule<'a>(
     proc_name: &str,
     pid: u32,
@@ -113,6 +121,9 @@ fn match_allowed_rule<'a>(
         return None;
     }
     if safety::is_watched_process(proc_name, &config.watch_processes) {
+        return None;
+    }
+    if safety::is_whitelisted_process(proc_name, &config.whitelist_processes) {
         return None;
     }
     let normalized = safety::normalize_process_name(proc_name);
@@ -588,7 +599,18 @@ pub fn simulate_dry_run(config: &Config, verbose: bool) -> DryRunReport {
     }
 
     if let Ok(processes) = detect::enumerate_processes() {
+        let mut seen_wl = HashSet::new();
         for proc_info in processes {
+            if safety::is_whitelisted_process(&proc_info.name, &config.whitelist_processes) {
+                let norm = safety::normalize_process_name(&proc_info.name);
+                let has_enabled_rule = config.kill_processes.iter().any(|r| {
+                    r.enabled && safety::normalize_process_name(&r.name) == norm
+                });
+                if has_enabled_rule && seen_wl.insert(norm) {
+                    report.whitelisted_processes.push(proc_info.name);
+                }
+                continue;
+            }
             if let Some(rule) = match_allowed_rule(&proc_info.name, proc_info.pid, config) {
                 report.target_processes.push(DryRunProcess {
                     pid: proc_info.pid,
@@ -864,5 +886,21 @@ impl SystemRestorer for WindowsSystemRestorer {
             }
         }
         win_utils::spawn_detached(&entry.executable_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_allowed_rule_respects_whitelist() {
+        let mut cfg = Config::default();
+        assert!(match_allowed_rule("Widgets.exe", 99999, &cfg).is_some());
+
+        cfg.whitelist_processes.push("widgets".to_string());
+        assert!(match_allowed_rule("Widgets.exe", 99999, &cfg).is_none());
+        assert!(match_allowed_rule("WIDGETS.EXE", 99999, &cfg).is_none());
+        assert!(match_allowed_rule("WidgetService.exe", 99999, &cfg).is_some());
     }
 }

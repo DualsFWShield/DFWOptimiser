@@ -11,7 +11,7 @@ use std::path::PathBuf;
     about = "Libère RAM, CPU et VRAM pendant qu'un jeu Steam ou Valorant tourne, puis restaure l'état précédent.",
     group(
         ArgGroup::new("mode")
-            .args(["watch", "on", "off", "restore", "status", "init_config"])
+            .args(["watch", "on", "off", "restore", "status", "analyze", "init_config"])
             .multiple(false)
     )
 )]
@@ -39,6 +39,10 @@ pub struct Cli {
     /// Affiche l'élévation admin, le jeu détecté, state.json et un snapshot RAM/CPU/VRAM.
     #[arg(long)]
     pub status: bool,
+
+    /// Analyse en temps réel les apps consommant RAM/CPU/GPU/VRAM et indique celles arrêtables.
+    #[arg(long)]
+    pub analyze: bool,
 
     /// Génère le fichier config.json par défaut s'il n'existe pas déjà.
     #[arg(long)]
@@ -68,6 +72,7 @@ pub enum Mode {
     On,
     Restore,
     Status,
+    Analyze,
     InitConfig,
 }
 
@@ -80,6 +85,8 @@ impl Cli {
             Mode::InitConfig
         } else if self.status {
             Mode::Status
+        } else if self.analyze {
+            Mode::Analyze
         } else if self.off || self.restore {
             Mode::Restore
         } else if self.on {

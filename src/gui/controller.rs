@@ -1,13 +1,16 @@
 //! Contrôleur d'arrière-plan indépendant de l'UI pour `gamemode-gui`.
 //!
-//! Toutes les opérations potentiellement bloquantes (snapshot processus, delta CPU 500 ms,
-//! fermeture d'applis, services SCM, `powercfg`, rollback) s'exécutent dans un thread dédié.
+//! Toutes les opérations potentiellement bloquantes (analyse PDH, snapshot processus,
+//! delta CPU 500 ms, fermeture d'applis, services SCM, `powercfg`, rollback)
+//! s'exécutent dans un thread dédié.
 
-use crate::config::{self, Config, ValidationReport};
+use crate::analyzer::{AnalyzedApp, ProcessAnalyzer};
+use crate::config::{self, Config, ProcessRule, ResourceCategory, ValidationReport};
 use crate::detect::{self, DebounceAction, DebounceMachine};
 use crate::gui::GuiOptions;
 use crate::metrics::{self, ActionCounts, SystemMetrics};
 use crate::optimizer::{self, WindowsSystemRestorer};
+use crate::safety;
 use crate::state;
 use crate::win_utils;
 use std::collections::VecDeque;
@@ -27,6 +30,18 @@ pub enum WorkerCommand {
     RestoreNow,
     RunDryRun,
     ToggleProcess(usize),
+    ToggleForceKill(usize),
+    RemoveKillProcess(usize),
+    ToggleKillByName {
+        name: String,
+        category: ResourceCategory,
+    },
+    AddToWhitelist {
+        name: String,
+    },
+    RemoveFromWhitelist {
+        name: String,
+    },
     ToggleService(usize),
     TogglePowerPlan,
     ReloadConfig,
@@ -47,6 +62,7 @@ pub struct UiSnapshot {
     pub last_power_plan: Option<String>,
     pub config: Config,
     pub blocked_warnings: Vec<String>,
+    pub analyzed_apps: Vec<AnalyzedApp>,
     pub logs: VecDeque<String>,
 }
 
@@ -64,6 +80,7 @@ impl UiSnapshot {
             last_power_plan: None,
             config,
             blocked_warnings: Vec::new(),
+            analyzed_apps: Vec::new(),
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
         }
     }
@@ -187,39 +204,161 @@ fn update_and_notify(
     notify();
 }
 
-/// Applique un toggle de configuration en mémoire, revalide et sauvegarde atomiquement.
-pub fn apply_config_toggle(cfg: &mut Config, cmd: &WorkerCommand) -> Option<String> {
+/// Applique une commande de modification de configuration en mémoire.
+/// Retourne `Ok(Some(message))` si la config a été modifiée, `Ok(None)` si ignorée,
+/// ou `Err(message)` si refusée par la sécurité / la whitelist.
+pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Option<String>, String> {
     match cmd {
         WorkerCommand::ToggleProcess(idx) => {
-            let rule = cfg.kill_processes.get_mut(*idx)?;
+            let Some(rule) = cfg.kill_processes.get_mut(*idx) else {
+                return Ok(None);
+            };
+            if !rule.enabled {
+                if let Some(reason) = safety::denylist_reason_process(&rule.name) {
+                    return Err(format!("'{}' protégé ({reason}).", rule.name));
+                }
+                if safety::is_whitelisted_process(&rule.name, &cfg.whitelist_processes) {
+                    return Err(format!(
+                        "'{}' est dans la whitelist. Retirez-le d'abord de la whitelist.",
+                        rule.name
+                    ));
+                }
+            }
             rule.enabled = !rule.enabled;
-            Some(format!(
+            Ok(Some(format!(
                 "Processus '{}' : {}",
                 rule.name,
                 if rule.enabled { "activé" } else { "désactivé" }
-            ))
+            )))
+        }
+        WorkerCommand::ToggleForceKill(idx) => {
+            let Some(rule) = cfg.kill_processes.get_mut(*idx) else {
+                return Ok(None);
+            };
+            rule.force_kill = !rule.force_kill;
+            Ok(Some(format!(
+                "Processus '{}' force_kill : {}",
+                rule.name,
+                if rule.force_kill { "oui" } else { "non (doux)" }
+            )))
+        }
+        WorkerCommand::RemoveKillProcess(idx) => {
+            if *idx >= cfg.kill_processes.len() {
+                return Ok(None);
+            }
+            let removed = cfg.kill_processes.remove(*idx);
+            Ok(Some(format!(
+                "Processus '{}' retiré de kill_processes.",
+                removed.name
+            )))
+        }
+        WorkerCommand::ToggleKillByName { name, category } => {
+            if let Some(reason) = safety::denylist_reason_process(name) {
+                return Err(format!("'{name}' est protégé ({reason})."));
+            }
+            if safety::is_watched_process(name, &cfg.watch_processes) {
+                return Err(format!("'{name}' est un jeu surveillé (watch_processes)."));
+            }
+            if safety::is_whitelisted_process(name, &cfg.whitelist_processes) {
+                return Err(format!(
+                    "'{name}' est dans la whitelist. Retirez-le d'abord pour l'arrêter."
+                ));
+            }
+            let target_norm = safety::normalize_process_name(name);
+            if let Some(rule) = cfg
+                .kill_processes
+                .iter_mut()
+                .find(|r| safety::normalize_process_name(&r.name) == target_norm)
+            {
+                rule.enabled = !rule.enabled;
+                Ok(Some(format!(
+                    "Processus '{}' : {}",
+                    rule.name,
+                    if rule.enabled { "Kill ON" } else { "Kill OFF" }
+                )))
+            } else {
+                cfg.kill_processes.push(ProcessRule {
+                    name: name.clone(),
+                    category: *category,
+                    enabled: true,
+                    force_kill: false,
+                    relaunch_on_exit: false,
+                    note: "Ajouté depuis l'analyseur temps réel GUI.".to_string(),
+                });
+                Ok(Some(format!(
+                    "Processus '{name}' ajouté à kill_processes ({category}, Kill ON)."
+                )))
+            }
+        }
+        WorkerCommand::AddToWhitelist { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err("Nom de processus vide.".to_string());
+            }
+            let target_norm = safety::normalize_process_name(trimmed);
+            if !cfg
+                .whitelist_processes
+                .iter()
+                .any(|w| safety::normalize_process_name(w) == target_norm)
+            {
+                cfg.whitelist_processes.push(trimmed.to_string());
+            }
+            // Désactive automatiquement toute règle kill correspondante
+            let mut disabled_rule = false;
+            for rule in &mut cfg.kill_processes {
+                if safety::normalize_process_name(&rule.name) == target_norm && rule.enabled {
+                    rule.enabled = false;
+                    disabled_rule = true;
+                }
+            }
+            let suffix = if disabled_rule {
+                " (règle kill désactivée)"
+            } else {
+                ""
+            };
+            Ok(Some(format!(
+                "'{trimmed}' ajouté à la whitelist{suffix}."
+            )))
+        }
+        WorkerCommand::RemoveFromWhitelist { name } => {
+            let target_norm = safety::normalize_process_name(name);
+            let before = cfg.whitelist_processes.len();
+            cfg.whitelist_processes
+                .retain(|w| safety::normalize_process_name(w) != target_norm);
+            if cfg.whitelist_processes.len() < before {
+                Ok(Some(format!("'{name}' retiré de la whitelist.")))
+            } else {
+                Ok(None)
+            }
         }
         WorkerCommand::ToggleService(idx) => {
-            let rule = cfg.stop_services.get_mut(*idx)?;
+            let Some(rule) = cfg.stop_services.get_mut(*idx) else {
+                return Ok(None);
+            };
+            if !rule.enabled {
+                if let Some(reason) = safety::denylist_reason_service(&rule.name) {
+                    return Err(format!("Service '{}' protégé ({reason}).", rule.name));
+                }
+            }
             rule.enabled = !rule.enabled;
-            Some(format!(
+            Ok(Some(format!(
                 "Service '{}' : {}",
                 rule.name,
                 if rule.enabled { "activé" } else { "désactivé" }
-            ))
+            )))
         }
         WorkerCommand::TogglePowerPlan => {
             cfg.manage_power_plan = !cfg.manage_power_plan;
-            Some(format!(
+            Ok(Some(format!(
                 "Plan d'alimentation Performances élevées : {}",
                 if cfg.manage_power_plan {
                     "activé"
                 } else {
                     "désactivé"
                 }
-            ))
+            )))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -305,6 +444,7 @@ fn worker_loop(
     shared: Arc<Mutex<UiSnapshot>>,
     notify: Box<dyn Fn() + Send + 'static>,
 ) {
+    let mut analyzer = ProcessAnalyzer::new();
     let mut active_config = match ensure_and_load_config(&opts.config_path) {
         Ok((cfg, report)) => {
             let warnings = warnings_from_report(&report);
@@ -346,9 +486,11 @@ fn worker_loop(
         run_restore(&opts.state_path, &shared, notify.as_ref(), "Récupération");
     } else {
         let initial_metrics = metrics::capture_metrics();
+        let initial_apps = analyzer.sample(&active_config);
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.metrics = initial_metrics;
-            s.push_log("Surveillance passive prête (Steam + watch_processes).");
+            s.analyzed_apps = initial_apps;
+            s.push_log("Surveillance passive et analyseur temps réel prêts.");
         });
     }
 
@@ -400,6 +542,10 @@ fn worker_loop(
                         notify.as_ref(),
                     );
                     manual_active = true;
+                    let refreshed = analyzer.sample(&active_config);
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.analyzed_apps = refreshed;
+                    });
                 }
                 WorkerCommand::RestoreNow => {
                     run_restore(&opts.state_path, &shared, notify.as_ref(), "Restauration");
@@ -408,7 +554,9 @@ fn worker_loop(
                         active_config.start_delay_secs,
                         active_config.stop_grace_secs,
                     );
+                    let refreshed = analyzer.sample(&active_config);
                     update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.analyzed_apps = refreshed;
                         s.debounce_state = if watching {
                             debounce.state_label()
                         } else {
@@ -426,18 +574,25 @@ fn worker_loop(
                     });
                 }
                 WorkerCommand::ToggleProcess(_)
+                | WorkerCommand::ToggleForceKill(_)
+                | WorkerCommand::RemoveKillProcess(_)
+                | WorkerCommand::ToggleKillByName { .. }
+                | WorkerCommand::AddToWhitelist { .. }
+                | WorkerCommand::RemoveFromWhitelist { .. }
                 | WorkerCommand::ToggleService(_)
                 | WorkerCommand::TogglePowerPlan => {
-                    if let Some(note) = apply_config_toggle(&mut active_config, &cmd) {
-                        match active_config.save_to_path(&opts.config_path) {
+                    match apply_config_command(&mut active_config, &cmd) {
+                        Ok(Some(note)) => match active_config.save_to_path(&opts.config_path) {
                             Ok(()) => {
                                 let warnings = active_config
                                     .validate()
                                     .map(|r| warnings_from_report(&r))
                                     .unwrap_or_default();
+                                let refreshed = analyzer.sample(&active_config);
                                 update_and_notify(&shared, notify.as_ref(), |s| {
                                     s.config = active_config.clone();
                                     s.blocked_warnings = warnings;
+                                    s.analyzed_apps = refreshed;
                                     s.push_log(format!("Config enregistrée — {note}"));
                                 });
                             }
@@ -446,6 +601,12 @@ fn worker_loop(
                                     s.push_log(format!("[ERREUR] Sauvegarde config : {err}"));
                                 });
                             }
+                        },
+                        Ok(None) => {}
+                        Err(reason) => {
+                            update_and_notify(&shared, notify.as_ref(), |s| {
+                                s.push_log(format!("[SECURITE] {reason}"));
+                            });
                         }
                     }
                 }
@@ -457,9 +618,11 @@ fn worker_loop(
                             active_config.stop_grace_secs,
                         );
                         let warnings = warnings_from_report(&report);
+                        let refreshed = analyzer.sample(&active_config);
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.config = active_config.clone();
                             s.blocked_warnings = warnings.clone();
+                            s.analyzed_apps = refreshed;
                             s.push_log("Configuration rechargée depuis le disque.");
                             for w in warnings {
                                 s.push_log(format!("[SECURITE] {w}"));
@@ -517,6 +680,7 @@ fn worker_loop(
                 }
 
                 let live_metrics = metrics::capture_metrics();
+                let live_apps = analyzer.sample(&active_config);
                 update_and_notify(&shared, notify.as_ref(), |s| {
                     s.detected_game = detected_label;
                     s.debounce_state = if manual_active {
@@ -527,6 +691,7 @@ fn worker_loop(
                         "paused"
                     };
                     s.metrics = live_metrics;
+                    s.analyzed_apps = live_apps;
                 });
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -539,24 +704,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggle_commands_mutate_config_rules() {
+    fn toggle_commands_mutate_config_rules_and_whitelist() {
         let mut cfg = Config::default();
         assert!(cfg.kill_processes[0].enabled);
-        let msg = apply_config_toggle(&mut cfg, &WorkerCommand::ToggleProcess(0)).unwrap();
+
+        let msg = apply_config_command(&mut cfg, &WorkerCommand::ToggleProcess(0))
+            .unwrap()
+            .unwrap();
         assert!(!cfg.kill_processes[0].enabled);
         assert!(msg.contains("désactivé"));
 
+        // ToggleKillByName ajoute une nouvelle app
+        let add_msg = apply_config_command(
+            &mut cfg,
+            &WorkerCommand::ToggleKillByName {
+                name: "Notion.exe".to_string(),
+                category: ResourceCategory::Ram,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(add_msg.contains("ajouté"));
+        assert!(cfg.kill_processes.iter().any(|r| r.name == "Notion.exe" && r.enabled));
+
+        // Refuse un processus en denylist
+        let err = apply_config_command(
+            &mut cfg,
+            &WorkerCommand::ToggleKillByName {
+                name: "MsMpEng.exe".to_string(),
+                category: ResourceCategory::Cpu,
+            },
+        );
+        assert!(err.is_err());
+
+        // Whitelist désactive la règle kill existante et bloque la réactivation
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::AddToWhitelist {
+                name: "Notion.exe".to_string(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(safety::is_whitelisted_process("notion", &cfg.whitelist_processes));
+        assert!(!cfg
+            .kill_processes
+            .iter()
+            .find(|r| r.name == "Notion.exe")
+            .unwrap()
+            .enabled);
+        assert!(apply_config_command(
+            &mut cfg,
+            &WorkerCommand::ToggleKillByName {
+                name: "Notion.exe".to_string(),
+                category: ResourceCategory::Ram,
+            },
+        )
+        .is_err());
+
+        // Retrait de la whitelist
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::RemoveFromWhitelist {
+                name: "notion".to_string(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!safety::is_whitelisted_process("Notion.exe", &cfg.whitelist_processes));
+
+        // force_kill et suppression
+        let notion_idx = cfg
+            .kill_processes
+            .iter()
+            .position(|r| r.name == "Notion.exe")
+            .unwrap();
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleForceKill(notion_idx))
+            .unwrap()
+            .unwrap();
+        assert!(cfg.kill_processes[notion_idx].force_kill);
+        apply_config_command(&mut cfg, &WorkerCommand::RemoveKillProcess(notion_idx))
+            .unwrap()
+            .unwrap();
+        assert!(!cfg.kill_processes.iter().any(|r| r.name == "Notion.exe"));
+
+        // Service & plan d'alimentation
         assert!(cfg.stop_services[0].enabled);
-        let svc_msg = apply_config_toggle(&mut cfg, &WorkerCommand::ToggleService(0)).unwrap();
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleService(0))
+            .unwrap()
+            .unwrap();
         assert!(!cfg.stop_services[0].enabled);
-        assert!(svc_msg.contains("désactivé"));
 
         assert!(cfg.manage_power_plan);
-        let plan_msg = apply_config_toggle(&mut cfg, &WorkerCommand::TogglePowerPlan).unwrap();
+        apply_config_command(&mut cfg, &WorkerCommand::TogglePowerPlan)
+            .unwrap()
+            .unwrap();
         assert!(!cfg.manage_power_plan);
-        assert!(plan_msg.contains("désactivé"));
-
-        assert!(apply_config_toggle(&mut cfg, &WorkerCommand::ToggleProcess(999)).is_none());
     }
 
     #[test]
