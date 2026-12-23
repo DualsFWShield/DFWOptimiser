@@ -31,6 +31,8 @@ pub enum WorkerCommand {
     RunDryRun,
     ToggleProcess(usize),
     ToggleForceKill(usize),
+    ToggleRelaunch(usize),
+    ToggleAutoRelaunchAll,
     RemoveKillProcess(usize),
     ToggleKillByName {
         name: String,
@@ -242,6 +244,28 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                 if rule.force_kill { "oui" } else { "non (doux)" }
             )))
         }
+        WorkerCommand::ToggleRelaunch(idx) => {
+            let Some(rule) = cfg.kill_processes.get_mut(*idx) else {
+                return Ok(None);
+            };
+            rule.relaunch_on_exit = !rule.relaunch_on_exit;
+            Ok(Some(format!(
+                "Processus '{}' relance à la fin : {}",
+                rule.name,
+                if rule.relaunch_on_exit { "oui" } else { "non" }
+            )))
+        }
+        WorkerCommand::ToggleAutoRelaunchAll => {
+            cfg.relaunch_all_closed_apps = !cfg.relaunch_all_closed_apps;
+            Ok(Some(format!(
+                "Relance automatique de toutes les apps fermées : {}",
+                if cfg.relaunch_all_closed_apps {
+                    "activée"
+                } else {
+                    "désactivée (selon chaque règle)"
+                }
+            )))
+        }
         WorkerCommand::RemoveKillProcess(idx) => {
             if *idx >= cfg.kill_processes.len() {
                 return Ok(None);
@@ -277,16 +301,18 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                     if rule.enabled { "Kill ON" } else { "Kill OFF" }
                 )))
             } else {
+                let relaunch = !safety::is_os_auto_respawn_helper(name);
                 cfg.kill_processes.push(ProcessRule {
                     name: name.clone(),
                     category: *category,
                     enabled: true,
                     force_kill: false,
-                    relaunch_on_exit: false,
+                    relaunch_on_exit: relaunch,
                     note: "Ajouté depuis l'analyseur temps réel GUI.".to_string(),
                 });
                 Ok(Some(format!(
-                    "Processus '{name}' ajouté à kill_processes ({category}, Kill ON)."
+                    "Processus '{name}' ajouté à kill_processes ({category}, Kill ON, relance: {}).",
+                    if relaunch { "oui" } else { "non" }
                 )))
             }
         }
@@ -575,6 +601,8 @@ fn worker_loop(
                 }
                 WorkerCommand::ToggleProcess(_)
                 | WorkerCommand::ToggleForceKill(_)
+                | WorkerCommand::ToggleRelaunch(_)
+                | WorkerCommand::ToggleAutoRelaunchAll
                 | WorkerCommand::RemoveKillProcess(_)
                 | WorkerCommand::ToggleKillByName { .. }
                 | WorkerCommand::AddToWhitelist { .. }
@@ -773,12 +801,20 @@ mod tests {
         .unwrap();
         assert!(!safety::is_whitelisted_process("Notion.exe", &cfg.whitelist_processes));
 
-        // force_kill et suppression
+        // force_kill, relaunch et suppression
         let notion_idx = cfg
             .kill_processes
             .iter()
             .position(|r| r.name == "Notion.exe")
             .unwrap();
+        assert!(
+            cfg.kill_processes[notion_idx].relaunch_on_exit,
+            "les applis ajoutées depuis la GUI doivent être relancées par défaut"
+        );
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleRelaunch(notion_idx))
+            .unwrap()
+            .unwrap();
+        assert!(!cfg.kill_processes[notion_idx].relaunch_on_exit);
         apply_config_command(&mut cfg, &WorkerCommand::ToggleForceKill(notion_idx))
             .unwrap()
             .unwrap();
@@ -787,6 +823,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!cfg.kill_processes.iter().any(|r| r.name == "Notion.exe"));
+
+        assert!(cfg.relaunch_all_closed_apps);
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleAutoRelaunchAll)
+            .unwrap()
+            .unwrap();
+        assert!(!cfg.relaunch_all_closed_apps);
 
         // Service & plan d'alimentation
         assert!(cfg.stop_services[0].enabled);

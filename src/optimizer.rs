@@ -133,6 +133,12 @@ fn match_allowed_rule<'a>(
         .find(|rule| rule.enabled && safety::normalize_process_name(&rule.name) == normalized)
 }
 
+/// Indique si une application fermée doit être relancée automatiquement à la restauration.
+pub fn should_relaunch_rule(rule: &ProcessRule, config: &Config) -> bool {
+    rule.relaunch_on_exit
+        || (config.relaunch_all_closed_apps && !safety::is_os_auto_respawn_helper(&rule.name))
+}
+
 /// Lit le GUID du plan d'alimentation actuellement actif via `powercfg /getactivescheme`.
 pub fn get_active_power_plan_guid() -> Result<String, String> {
     let output = win_utils::run_hidden_command("powercfg", &["/getactivescheme"])?;
@@ -250,10 +256,10 @@ fn send_wm_close_to_pid(pid: u32) -> usize {
 }
 
 #[cfg(windows)]
-fn is_pid_running(pid: u32) -> bool {
+fn running_pid_set() -> HashSet<u32> {
     detect::enumerate_processes()
-        .map(|list| list.iter().any(|p| p.pid == pid))
-        .unwrap_or(false)
+        .map(|list| list.into_iter().map(|p| p.pid).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -272,58 +278,76 @@ fn terminate_pid(pid: u32) -> bool {
     }
 }
 
+/// Ferme un lot de processus cibles : envoie `WM_CLOSE` à tous d'abord, attend une seule fois
+/// jusqu'à `graceful_timeout_secs`, puis appelle `TerminateProcess` uniquement pour ceux
+/// encore actifs ayant `force_kill == true`. Retourne l'ensemble des PID effectivement fermés.
 #[cfg(windows)]
-fn close_target_process(
-    pid: u32,
-    name: &str,
-    force_kill: bool,
+fn close_target_processes_batch(
+    targets: &[(u32, String, &ProcessRule)],
     graceful_timeout_secs: u64,
     verbose: bool,
-) -> bool {
+) -> HashSet<u32> {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    // Double vérification de sécurité avant tout appel OpenProcess/WM_CLOSE
-    if pid == std::process::id() || safety::is_process_denied(name) {
-        return false;
+    let mut safe_targets: Vec<(u32, &str, bool)> = Vec::new();
+    for (pid, name, rule) in targets {
+        // Double vérification de sécurité avant tout appel OpenProcess/WM_CLOSE
+        if *pid == std::process::id() || safety::is_process_denied(name) {
+            continue;
+        }
+        let closed_windows = send_wm_close_to_pid(*pid);
+        if verbose {
+            println!(
+                "[VERBOSE] WM_CLOSE envoyé à {closed_windows} fenêtre(s) de {name} (PID {pid})."
+            );
+        }
+        safe_targets.push((*pid, name.as_str(), rule.force_kill));
     }
 
-    let closed_windows = send_wm_close_to_pid(pid);
-    if verbose {
-        println!(
-            "[VERBOSE] WM_CLOSE envoyé à {closed_windows} fenêtre(s) de {name} (PID {pid})."
-        );
+    if safe_targets.is_empty() {
+        return HashSet::new();
     }
 
     let deadline = Instant::now() + Duration::from_secs(graceful_timeout_secs);
+    let mut alive = running_pid_set();
     while Instant::now() < deadline {
-        if !is_pid_running(pid) {
-            return true;
+        if safe_targets.iter().all(|(pid, _, _)| !alive.contains(pid)) {
+            break;
         }
         thread::sleep(Duration::from_millis(200));
+        alive = running_pid_set();
     }
 
-    if !is_pid_running(pid) {
-        return true;
-    }
-
-    if force_kill {
-        if verbose {
-            println!("[VERBOSE] Délai expiré pour {name} (PID {pid}), appel TerminateProcess.");
+    let mut forced_any = false;
+    for &(pid, name, force_kill) in &safe_targets {
+        if !alive.contains(&pid) {
+            continue;
         }
-        if terminate_pid(pid) {
-            thread::sleep(Duration::from_millis(150));
-            return !is_pid_running(pid);
+        if force_kill {
+            if verbose {
+                println!("[VERBOSE] Délai expiré pour {name} (PID {pid}), appel TerminateProcess.");
+            }
+            if terminate_pid(pid) {
+                forced_any = true;
+            }
+        } else if verbose {
+            println!(
+                "[VERBOSE] {name} (PID {pid}) est toujours actif mais force_kill=false : ignoré."
+            );
         }
-        return false;
     }
 
-    if verbose {
-        println!(
-            "[VERBOSE] {name} (PID {pid}) est toujours actif mais force_kill=false : ignoré."
-        );
+    if forced_any {
+        thread::sleep(Duration::from_millis(200));
+        alive = running_pid_set();
     }
-    false
+
+    safe_targets
+        .into_iter()
+        .filter(|(pid, _, _)| !alive.contains(pid))
+        .map(|(pid, _, _)| pid)
+        .collect()
 }
 
 #[cfg(windows)]
@@ -542,14 +566,12 @@ fn query_process_image_path(_pid: u32) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn close_target_process(
-    _pid: u32,
-    _name: &str,
-    _force_kill: bool,
+fn close_target_processes_batch(
+    _targets: &[(u32, String, &ProcessRule)],
     _graceful_timeout_secs: u64,
     _verbose: bool,
-) -> bool {
-    false
+) -> HashSet<u32> {
+    HashSet::new()
 }
 
 #[cfg(not(windows))]
@@ -617,7 +639,7 @@ pub fn simulate_dry_run(config: &Config, verbose: bool) -> DryRunReport {
                     name: proc_info.name,
                     category: rule.category,
                     force_kill: rule.force_kill,
-                    relaunch_on_exit: rule.relaunch_on_exit,
+                    relaunch_on_exit: should_relaunch_rule(rule, config),
                 });
             }
         }
@@ -684,17 +706,18 @@ pub fn apply_optimization(
     let mut session = SessionState::new(reason);
     let elevated = win_utils::is_elevated();
 
-    // 1. Sélection et capture des chemins de relance des processus cibles (hors denylist)
+    // 1. Sélection et capture des chemins de relance des processus cibles (hors denylist/whitelist)
     let running = detect::enumerate_processes().unwrap_or_default();
-    let mut seen_paths = HashSet::new();
+    let mut seen_apps = HashSet::new();
     let mut targets: Vec<(u32, String, &ProcessRule)> = Vec::new();
 
     for proc_info in running {
         if let Some(rule) = match_allowed_rule(&proc_info.name, proc_info.pid, config) {
-            if rule.relaunch_on_exit {
-                if let Some(exe_path) = query_process_image_path(proc_info.pid) {
-                    let key = exe_path.to_ascii_lowercase();
-                    if seen_paths.insert(key) {
+            if should_relaunch_rule(rule, config) {
+                let app_key = safety::normalize_process_name(&proc_info.name);
+                if !seen_apps.contains(&app_key) {
+                    if let Some(exe_path) = query_process_image_path(proc_info.pid) {
+                        seen_apps.insert(app_key);
                         session.relaunch_processes.push(RelaunchEntry {
                             name: proc_info.name.clone(),
                             executable_path: exe_path,
@@ -709,21 +732,29 @@ pub fn apply_optimization(
     // Sauvegarde atomique initiale AVANT toute action destructive/système
     state::save_atomic(state_path, &session)?;
 
-    // 2. Fermeture douce (WM_CLOSE puis attente ; TerminateProcess seulement si force_kill)
-    for (pid, name, rule) in targets {
-        if close_target_process(
-            pid,
-            &name,
-            rule.force_kill,
-            config.graceful_timeout_secs,
-            verbose,
-        ) {
+    // 2. Fermeture douce groupée (WM_CLOSE à tous puis attente unique ; TerminateProcess si force_kill)
+    let closed_pids =
+        close_target_processes_batch(&targets, config.graceful_timeout_secs, verbose);
+    let mut closed_app_keys: HashSet<String> = HashSet::new();
+    for (pid, name, rule) in &targets {
+        if closed_pids.contains(pid) {
+            closed_app_keys.insert(safety::normalize_process_name(name));
             match rule.category {
                 ResourceCategory::Ram => summary.counts.processes_ram += 1,
                 ResourceCategory::Cpu => summary.counts.processes_cpu += 1,
                 ResourceCategory::Gpu => summary.counts.processes_gpu += 1,
             }
         }
+    }
+
+    // Ne conserve dans state.json que les applis dont au moins un processus s'est réellement fermé
+    let before_relaunch_len = session.relaunch_processes.len();
+    session
+        .relaunch_processes
+        .retain(|entry| closed_app_keys.contains(&safety::normalize_process_name(&entry.name)));
+    if session.relaunch_processes.len() != before_relaunch_len {
+        session.touch();
+        state::save_atomic(state_path, &session)?;
     }
 
     // 3. Services et plan d'alimentation (privilèges administrateur requis)
@@ -902,5 +933,37 @@ mod tests {
         assert!(match_allowed_rule("Widgets.exe", 99999, &cfg).is_none());
         assert!(match_allowed_rule("WIDGETS.EXE", 99999, &cfg).is_none());
         assert!(match_allowed_rule("WidgetService.exe", 99999, &cfg).is_some());
+    }
+
+    #[test]
+    fn should_relaunch_rule_respects_global_and_per_rule_flags() {
+        let mut cfg = Config::default();
+        let discord = ProcessRule {
+            name: "Discord.exe".to_string(),
+            category: ResourceCategory::Gpu,
+            enabled: true,
+            force_kill: false,
+            relaunch_on_exit: false,
+            note: String::new(),
+        };
+        let widgets = ProcessRule {
+            name: "Widgets.exe".to_string(),
+            category: ResourceCategory::Gpu,
+            enabled: true,
+            force_kill: false,
+            relaunch_on_exit: false,
+            note: String::new(),
+        };
+
+        // Avec relaunch_all_closed_apps = true (défaut) : Discord relancé, Widgets non (helper OS)
+        assert!(should_relaunch_rule(&discord, &cfg));
+        assert!(!should_relaunch_rule(&widgets, &cfg));
+
+        // Si relaunch_all_closed_apps = false : seul relaunch_on_exit = true est relancé
+        cfg.relaunch_all_closed_apps = false;
+        assert!(!should_relaunch_rule(&discord, &cfg));
+        let mut discord_explicit = discord.clone();
+        discord_explicit.relaunch_on_exit = true;
+        assert!(should_relaunch_rule(&discord_explicit, &cfg));
     }
 }

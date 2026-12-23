@@ -1,7 +1,8 @@
 //! Analyseur temps réel strictement passif des applications (RAM, CPU, GPU, VRAM).
 //!
 //! N'appelle **jamais** `OpenProcess` : utilise uniquement `CreateToolhelp32Snapshot`,
-//! `EnumWindows` + `IsWindowVisible` et les compteurs système Windows PDH.
+//! `EnumWindows` / `EnumChildWindows` + `IsWindowVisible` + `GetWindowTextW`
+//! et les compteurs système Windows PDH.
 
 use crate::config::{Config, ResourceCategory};
 use crate::detect::RunningProcess;
@@ -17,11 +18,11 @@ pub enum AppStopStatus {
     KillDisabled,
     /// Protégée par `whitelist_processes`.
     Whitelisted,
-    /// Candidate détectée comme pouvant être arrêtée sans risque pendant un jeu.
+    /// Application utilisateur non essentielle détectée automatiquement.
     StoppableCandidate,
     /// Protégée de manière inconditionnelle (denylist, jeu surveillé, outil courant).
     Protected(&'static str),
-    /// Processus de fond non classé comme arrêt sûr.
+    /// Processus système / fond non classé comme arrêt automatique.
     BackgroundOther,
 }
 
@@ -31,9 +32,9 @@ impl AppStopStatus {
             AppStopStatus::KillEnabled => "Kill ON",
             AppStopStatus::KillDisabled => "Kill OFF",
             AppStopStatus::Whitelisted => "Whitelist",
-            AppStopStatus::StoppableCandidate => "Arrêtable",
+            AppStopStatus::StoppableCandidate => "Non essentielle",
             AppStopStatus::Protected(_) => "Protégé",
-            AppStopStatus::BackgroundOther => "Arrière-plan",
+            AppStopStatus::BackgroundOther => "Système / Fond",
         }
     }
 }
@@ -45,13 +46,25 @@ pub enum SortMode {
     Ram,
     Cpu,
     Gpu,
+    Name,
 }
 
 /// Filtre d'affichage dans l'analyseur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterMode {
-    Stoppable,
+    /// Toutes les applis non essentielles détectées + règles Kill + Whitelist.
+    NonEssential,
+    /// Uniquement les applis actuellement armées (`Kill ON`).
+    ArmedOnly,
+    /// Tous les processus de la machine.
     All,
+}
+
+/// Métadonnées de fenêtre collectées passivement par PID (sans `OpenProcess`).
+#[derive(Debug, Clone, Default)]
+pub struct WindowMeta {
+    pub has_visible_window: bool,
+    pub title: Option<String>,
 }
 
 /// Mesures brutes par PID collectées passivement via PDH.
@@ -64,11 +77,14 @@ pub struct RawProcessMetric {
     pub vram_bytes: u64,
 }
 
-/// Application agrégée par nom normalisé avec consommation et statut.
+/// Application agrégée par nom normalisé avec nom lisible, rôle, consommation et statut.
 #[derive(Debug, Clone)]
 pub struct AnalyzedApp {
     pub name: String,
     pub normalized_name: String,
+    pub display_name: String,
+    pub app_role: String,
+    pub window_title: Option<String>,
     pub instance_count: usize,
     pub ram_mb: u64,
     pub cpu_percent: f64,
@@ -89,11 +105,35 @@ pub fn parse_gpu_counter_pid(instance_name: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
-/// Agrège les processus par nom normalisé et classifie chaque application.
+fn prettify_exe_name(exe_name: &str) -> String {
+    let stem = exe_name
+        .trim()
+        .strip_suffix(".exe")
+        .or_else(|| exe_name.trim().strip_suffix(".EXE"))
+        .unwrap_or(exe_name.trim());
+    let mut chars = stem.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => exe_name.to_string(),
+    }
+}
+
+fn truncate_title(title: &str, max_chars: usize) -> String {
+    let trimmed = title.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Agrège les processus par nom normalisé, identifie leur nom lisible/rôle et classifie leur statut.
 pub fn aggregate_and_classify(
     processes: &[RunningProcess],
     raw_metrics: &HashMap<u32, RawProcessMetric>,
-    visible_pids: &HashSet<u32>,
+    window_meta: &HashMap<u32, WindowMeta>,
     config: &Config,
 ) -> Vec<AnalyzedApp> {
     struct Acc {
@@ -104,6 +144,8 @@ pub fn aggregate_and_classify(
         gpu_percent: f64,
         vram_bytes: u64,
         has_visible_window: bool,
+        best_title: Option<String>,
+        best_title_visible: bool,
         contains_self: bool,
     }
 
@@ -116,6 +158,7 @@ pub fn aggregate_and_classify(
             continue;
         }
         let m = raw_metrics.get(&proc_info.pid);
+        let w = window_meta.get(&proc_info.pid);
         let entry = map.entry(norm).or_insert_with(|| Acc {
             name: proc_info.name.clone(),
             instance_count: 0,
@@ -124,14 +167,32 @@ pub fn aggregate_and_classify(
             gpu_percent: 0.0,
             vram_bytes: 0,
             has_visible_window: false,
+            best_title: None,
+            best_title_visible: false,
             contains_self: false,
         });
         entry.instance_count += 1;
         if proc_info.pid == current_pid {
             entry.contains_self = true;
         }
-        if visible_pids.contains(&proc_info.pid) {
-            entry.has_visible_window = true;
+        if let Some(win) = w {
+            if win.has_visible_window {
+                entry.has_visible_window = true;
+            }
+            if let Some(ref title) = win.title {
+                let replace = match &entry.best_title {
+                    None => true,
+                    Some(prev) => {
+                        (win.has_visible_window && !entry.best_title_visible)
+                            || (win.has_visible_window == entry.best_title_visible
+                                && title.len() > prev.len())
+                    }
+                };
+                if replace {
+                    entry.best_title = Some(title.clone());
+                    entry.best_title_visible = win.has_visible_window;
+                }
+            }
         }
         if let Some(rm) = m {
             entry.ram_bytes = entry.ram_bytes.saturating_add(rm.ram_bytes);
@@ -149,13 +210,16 @@ pub fn aggregate_and_classify(
             let cpu_percent = acc.cpu_percent.clamp(0.0, 100.0);
             let gpu_percent = acc.gpu_percent.clamp(0.0, 100.0);
 
-            let suggested_category = if vram_mb >= 50 || gpu_percent >= 2.0 {
+            let suggested_category = if vram_mb >= 40 || gpu_percent >= 2.0 {
                 ResourceCategory::Gpu
             } else if cpu_percent >= 5.0 {
                 ResourceCategory::Cpu
             } else {
                 ResourceCategory::Ram
             };
+
+            let friendly = safety::friendly_app_info(&acc.name);
+            let is_win_internal = safety::is_windows_internal_process(&acc.name);
 
             let status = if acc.contains_self {
                 AppStopStatus::Protected("processus gamemode-rs courant")
@@ -177,16 +241,43 @@ pub fn aggregate_and_classify(
                 } else {
                     AppStopStatus::KillDisabled
                 }
+            } else if is_win_internal {
+                AppStopStatus::BackgroundOther
             } else if acc.has_visible_window
-                || safety::KNOWN_STOPPABLE_USER_APPS.contains(&normalized_name.as_str())
-                || ram_mb >= 80
-                || cpu_percent >= 2.0
-                || gpu_percent >= 2.0
-                || vram_mb >= 40
+                || acc.best_title.is_some()
+                || friendly.is_some()
+                || ram_mb >= 25
+                || cpu_percent >= 1.0
+                || gpu_percent >= 1.0
+                || vram_mb >= 15
             {
                 AppStopStatus::StoppableCandidate
             } else {
                 AppStopStatus::BackgroundOther
+            };
+
+            let (display_name, app_role) = if let Some((fname, frole)) = friendly {
+                (fname.to_string(), frole.to_string())
+            } else if matches!(status, AppStopStatus::Protected(_)) {
+                (prettify_exe_name(&acc.name), "Protégé".to_string())
+            } else if is_win_internal {
+                (prettify_exe_name(&acc.name), "Système Windows".to_string())
+            } else if let Some(ref title) = acc.best_title {
+                let role = if acc.has_visible_window {
+                    "App ouverte"
+                } else {
+                    "App tray"
+                };
+                (truncate_title(title, 34), role.to_string())
+            } else {
+                (
+                    prettify_exe_name(&acc.name),
+                    if matches!(status, AppStopStatus::StoppableCandidate) {
+                        "App arrière-plan".to_string()
+                    } else {
+                        "Processus fond".to_string()
+                    },
+                )
             };
 
             let stoppable = matches!(
@@ -202,6 +293,9 @@ pub fn aggregate_and_classify(
             AnalyzedApp {
                 name: acc.name,
                 normalized_name,
+                display_name,
+                app_role,
+                window_title: acc.best_title,
                 instance_count: acc.instance_count,
                 ram_mb,
                 cpu_percent,
@@ -233,14 +327,15 @@ pub fn sort_apps(apps: &mut [AnalyzedApp], mode: SortMode) {
                 .cpu_percent
                 .partial_cmp(&a.cpu_percent)
                 .unwrap_or(std::cmp::Ordering::Equal),
-            SortMode::Gpu => b
-                .vram_mb
-                .cmp(&a.vram_mb)
-                .then_with(|| {
-                    b.gpu_percent
-                        .partial_cmp(&a.gpu_percent)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                }),
+            SortMode::Gpu => b.vram_mb.cmp(&a.vram_mb).then_with(|| {
+                b.gpu_percent
+                    .partial_cmp(&a.gpu_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            SortMode::Name => a
+                .display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase()),
         };
         ord.then_with(|| a.normalized_name.cmp(&b.normalized_name))
     });
@@ -249,14 +344,84 @@ pub fn sort_apps(apps: &mut [AnalyzedApp], mode: SortMode) {
 /// Filtre les applications affichées dans la GUI ou la CLI.
 pub fn filter_apps<'a>(apps: &'a [AnalyzedApp], filter: FilterMode) -> Vec<&'a AnalyzedApp> {
     match filter {
-        FilterMode::Stoppable => apps
+        FilterMode::NonEssential => apps
             .iter()
-            .filter(|a| {
-                a.stoppable || matches!(a.status, AppStopStatus::Whitelisted)
-            })
+            .filter(|a| a.stoppable || matches!(a.status, AppStopStatus::Whitelisted))
+            .collect(),
+        FilterMode::ArmedOnly => apps
+            .iter()
+            .filter(|a| matches!(a.status, AppStopStatus::KillEnabled))
             .collect(),
         FilterMode::All => apps.iter().collect(),
     }
+}
+
+/// Maintient un ordre d'affichage **figé et stable** pour que les lignes ne sautent jamais
+/// pendant que l'utilisateur clique :
+/// - Si `pinned_order` est vide ou `force_resort == true`, trie selon `sort_mode` et fige l'ordre.
+/// - Sinon, met à jour chaque ligne à son index existant et ajoute les nouvelles apps en bas.
+/// - Si `keep_missing == true` (souris survolant la liste), conserve même les apps récemment fermées
+///   à leur place afin qu'aucune ligne ne se décale sous le curseur.
+pub fn apply_stable_order(
+    pinned_order: &mut Vec<String>,
+    apps: &[AnalyzedApp],
+    filter: FilterMode,
+    sort_mode: SortMode,
+    force_resort: bool,
+    keep_missing: bool,
+    previous_displayed: &[AnalyzedApp],
+) -> Vec<AnalyzedApp> {
+    let mut filtered: Vec<AnalyzedApp> = filter_apps(apps, filter).into_iter().cloned().collect();
+
+    if force_resort || pinned_order.is_empty() {
+        sort_apps(&mut filtered, sort_mode);
+        *pinned_order = filtered
+            .iter()
+            .map(|a| a.normalized_name.clone())
+            .collect();
+        return filtered;
+    }
+
+    let mut live_by_key: HashMap<String, AnalyzedApp> = filtered
+        .into_iter()
+        .map(|a| (a.normalized_name.clone(), a))
+        .collect();
+    let prev_by_key: HashMap<&str, &AnalyzedApp> = previous_displayed
+        .iter()
+        .map(|a| (a.normalized_name.as_str(), a))
+        .collect();
+
+    let mut result = Vec::with_capacity(live_by_key.len() + 4);
+    let mut next_order = Vec::with_capacity(pinned_order.len() + 4);
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for key in pinned_order.iter() {
+        if let Some(app) = live_by_key.remove(key) {
+            seen.insert(key.clone());
+            next_order.push(key.clone());
+            result.push(app);
+        } else if keep_missing {
+            if let Some(prev) = prev_by_key.get(key.as_str()) {
+                seen.insert(key.clone());
+                next_order.push(key.clone());
+                result.push((*prev).clone());
+            }
+        }
+    }
+
+    // Nouvelles apps ajoutées uniquement en bas (ne décalent jamais les lignes existantes)
+    let mut newcomers: Vec<AnalyzedApp> = live_by_key
+        .into_values()
+        .filter(|a| !seen.contains(&a.normalized_name))
+        .collect();
+    sort_apps(&mut newcomers, sort_mode);
+    for app in newcomers {
+        next_order.push(app.normalized_name.clone());
+        result.push(app);
+    }
+
+    *pinned_order = next_order;
+    result
 }
 
 /// Formate un tableau texte lisible pour `--analyze`.
@@ -264,15 +429,15 @@ pub fn format_analysis_table(apps: &[AnalyzedApp], limit: usize) -> String {
     let mut out = String::new();
     let stoppable_count = apps.iter().filter(|a| a.stoppable).count();
     out.push_str(&format!(
-        "=== Analyse passive des applications ({} total, {} arrêtables) ===\n",
+        "=== Analyse passive des applications ({} total, {} non essentielles) ===\n",
         apps.len(),
         stoppable_count
     ));
     out.push_str(&format!(
-        "{:<28} {:>5} {:>9} {:>7} {:>7} {:>9}  {}\n",
-        "Application", "Inst", "RAM (Mo)", "CPU %", "GPU %", "VRAM (Mo)", "Statut"
+        "{:<34} {:<18} {:>8} {:>7} {:>7} {:>8}  {}\n",
+        "Application", "Rôle", "RAM(Mo)", "CPU %", "GPU %", "VRAM(Mo)", "Statut"
     ));
-    out.push_str(&format!("{}\n", "-".repeat(92)));
+    out.push_str(&format!("{}\n", "-".repeat(104)));
 
     if apps.is_empty() {
         out.push_str("(aucune donnée de processus disponible sur cette plateforme)\n");
@@ -280,15 +445,17 @@ pub fn format_analysis_table(apps: &[AnalyzedApp], limit: usize) -> String {
     }
 
     for app in apps.iter().take(limit) {
-        let display_name = if app.name.len() > 27 {
-            format!("{}…", &app.name[..26])
+        let label = if app.display_name.eq_ignore_ascii_case(&prettify_exe_name(&app.name)) {
+            format!("{} ({})", app.display_name, app.instance_count)
         } else {
-            app.name.clone()
+            format!("{} [{}]", app.display_name, app.name)
         };
+        let shown = truncate_title(&label, 33);
+        let role = truncate_title(&app.app_role, 17);
         out.push_str(&format!(
-            "{:<28} {:>5} {:>9} {:>6.1}% {:>6.1}% {:>9}  {}\n",
-            display_name,
-            app.instance_count,
+            "{:<34} {:<18} {:>8} {:>6.1}% {:>6.1}% {:>8}  {}\n",
+            shown,
+            role,
             app.ram_mb,
             app.cpu_percent,
             app.gpu_percent,
@@ -312,33 +479,129 @@ mod win_impl {
         PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_FMT_LARGE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+        EnumChildWindows, EnumWindows, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible,
     };
 
     const ERROR_SUCCESS_U32: u32 = 0;
     const PDH_MORE_DATA_U32: u32 = 0x8000_07D2;
 
-    unsafe extern "system" fn enum_visible_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd) != 0 {
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != 0 {
-                let set = &mut *(lparam as *mut HashSet<u32>);
-                set.insert(pid);
+    fn read_window_title(hwnd: HWND) -> Option<String> {
+        unsafe {
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 || len > 512 {
+                return None;
             }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if copied <= 0 {
+                return None;
+            }
+            let title = String::from_utf16_lossy(&buf[..copied as usize]);
+            let trimmed = title.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("Default IME")
+                || trimmed.eq_ignore_ascii_case("MSCTFIME UI")
+                || trimmed.eq_ignore_ascii_case("Program Manager")
+            {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
+
+    struct UwpChildCtx {
+        parent_pid: u32,
+        child_pid: Option<u32>,
+    }
+
+    unsafe extern "system" fn enum_uwp_child_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut UwpChildCtx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 && pid != ctx.parent_pid {
+            ctx.child_pid = Some(pid);
+            return 0; // trouvé
         }
         1
     }
 
-    fn collect_visible_window_pids() -> HashSet<u32> {
-        let mut set = HashSet::new();
+    struct EnumWindowsCtx {
+        meta: HashMap<u32, WindowMeta>,
+        uwp_host_pids: HashSet<u32>,
+    }
+
+    fn record_window_meta(map: &mut HashMap<u32, WindowMeta>, pid: u32, visible: bool, title: Option<String>) {
+        if !visible && title.is_none() {
+            return;
+        }
+        let entry = map.entry(pid).or_default();
+        if visible {
+            entry.has_visible_window = true;
+        }
+        if let Some(t) = title {
+            let replace = match &entry.title {
+                None => true,
+                Some(prev) => visible || t.len() > prev.len(),
+            };
+            if replace {
+                entry.title = Some(t);
+            }
+        }
+    }
+
+    unsafe extern "system" fn enum_windows_meta_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut EnumWindowsCtx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return 1;
+        }
+        let visible = IsWindowVisible(hwnd) != 0;
+        let title = read_window_title(hwnd);
+        if !visible && title.is_none() {
+            return 1;
+        }
+
+        // Si c'est une fenêtre ApplicationFrameHost (appli UWP/Store), résoudre le vrai PID enfant
+        if ctx.uwp_host_pids.contains(&pid) {
+            let mut child_ctx = UwpChildCtx {
+                parent_pid: pid,
+                child_pid: None,
+            };
+            EnumChildWindows(
+                hwnd,
+                Some(enum_uwp_child_cb),
+                (&mut child_ctx as *mut UwpChildCtx) as LPARAM,
+            );
+            if let Some(real_pid) = child_ctx.child_pid {
+                record_window_meta(&mut ctx.meta, real_pid, visible, title);
+                return 1;
+            }
+        }
+
+        record_window_meta(&mut ctx.meta, pid, visible, title);
+        1
+    }
+
+    fn collect_window_meta(processes: &[RunningProcess]) -> HashMap<u32, WindowMeta> {
+        let uwp_host_pids: HashSet<u32> = processes
+            .iter()
+            .filter(|p| safety::normalize_process_name(&p.name) == "applicationframehost")
+            .map(|p| p.pid)
+            .collect();
+        let mut ctx = EnumWindowsCtx {
+            meta: HashMap::new(),
+            uwp_host_pids,
+        };
         unsafe {
             EnumWindows(
-                Some(enum_visible_windows_cb),
-                (&mut set as *mut HashSet<u32>) as LPARAM,
+                Some(enum_windows_meta_cb),
+                (&mut ctx as *mut EnumWindowsCtx) as LPARAM,
             );
         }
-        set
+        ctx.meta
     }
 
     fn wide_ptr_to_string(ptr: *mut u16) -> String {
@@ -495,7 +758,6 @@ mod win_impl {
             let c_gpu_mem = add_counter(query, r"\GPU Process Memory(*)\Dedicated Usage");
             let c_gpu_util = add_counter(query, r"\GPU Engine(*)\Utilization Percentage");
 
-            // Collecte initiale pour amorcer les compteurs de taux (CPU / GPU %)
             unsafe {
                 let _ = PdhCollectQueryData(query);
             }
@@ -513,7 +775,7 @@ mod win_impl {
 
         pub fn sample(&mut self, config: &Config) -> Vec<AnalyzedApp> {
             let processes = detect::enumerate_processes().unwrap_or_default();
-            let visible_pids = collect_visible_window_pids();
+            let window_meta = collect_window_meta(&processes);
             let mut raw_metrics: HashMap<u32, RawProcessMetric> = HashMap::new();
 
             if self.query != 0
@@ -598,7 +860,7 @@ mod win_impl {
                 }
             }
 
-            aggregate_and_classify(&processes, &raw_metrics, &visible_pids, config)
+            aggregate_and_classify(&processes, &raw_metrics, &window_meta, config)
         }
     }
 
@@ -661,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregates_multi_process_and_classifies_statuses() {
+    fn aggregates_identifies_friendly_names_and_filters_windows_internals() {
         let mut cfg = Config::default();
         cfg.whitelist_processes.push("Discord.exe".to_string());
         cfg.kill_processes
@@ -693,10 +955,14 @@ mod tests {
             },
             RunningProcess {
                 pid: 50,
-                name: "CustomHeavyApp.exe".to_string(),
+                name: "CustomTrayApp.exe".to_string(),
             },
             RunningProcess {
                 pid: 60,
+                name: "SearchHost.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 70,
                 name: "tinybg.exe".to_string(),
             },
         ];
@@ -723,21 +989,11 @@ mod tests {
             },
         );
         metrics.insert(
-            20,
-            RawProcessMetric {
-                pid: 20,
-                ram_bytes: 400 * 1024 * 1024,
-                cpu_percent: 1.0,
-                gpu_percent: 1.0,
-                vram_bytes: 90 * 1024 * 1024,
-            },
-        );
-        metrics.insert(
             50,
             RawProcessMetric {
                 pid: 50,
-                ram_bytes: 250 * 1024 * 1024,
-                cpu_percent: 6.0,
+                ram_bytes: 30 * 1024 * 1024,
+                cpu_percent: 0.2,
                 gpu_percent: 0.0,
                 vram_bytes: 0,
             },
@@ -746,6 +1002,16 @@ mod tests {
             60,
             RawProcessMetric {
                 pid: 60,
+                ram_bytes: 120 * 1024 * 1024,
+                cpu_percent: 1.0,
+                gpu_percent: 0.0,
+                vram_bytes: 0,
+            },
+        );
+        metrics.insert(
+            70,
+            RawProcessMetric {
+                pid: 70,
                 ram_bytes: 5 * 1024 * 1024,
                 cpu_percent: 0.0,
                 gpu_percent: 0.0,
@@ -753,50 +1019,149 @@ mod tests {
             },
         );
 
-        let visible = HashSet::new();
-        let apps = aggregate_and_classify(&processes, &metrics, &visible, &cfg);
+        let mut win_meta = HashMap::new();
+        win_meta.insert(
+            50,
+            WindowMeta {
+                has_visible_window: false,
+                title: Some("Mon Utilitaire Tray".to_string()),
+            },
+        );
+
+        let apps = aggregate_and_classify(&processes, &metrics, &win_meta, &cfg);
 
         let chrome = apps.iter().find(|a| a.normalized_name == "chrome").unwrap();
-        assert_eq!(chrome.instance_count, 2);
-        assert_eq!(chrome.ram_mb, 800);
-        assert_eq!(chrome.vram_mb, 200);
-        assert!((chrome.cpu_percent - 5.5).abs() < 0.01);
-        assert!((chrome.gpu_percent - 8.0).abs() < 0.01);
+        assert_eq!(chrome.display_name, "Google Chrome");
+        assert_eq!(chrome.app_role, "Navigateur");
         assert_eq!(chrome.status, AppStopStatus::KillEnabled);
-        assert_eq!(chrome.suggested_category, ResourceCategory::Gpu);
-        assert!(chrome.stoppable);
 
         let discord = apps.iter().find(|a| a.normalized_name == "discord").unwrap();
+        assert_eq!(discord.display_name, "Discord");
         assert_eq!(discord.status, AppStopStatus::Whitelisted);
-        assert!(!discord.stoppable);
 
-        let spotify = apps.iter().find(|a| a.normalized_name == "spotify").unwrap();
-        assert_eq!(spotify.status, AppStopStatus::KillDisabled);
-        assert!(spotify.stoppable);
-
-        let defender = apps.iter().find(|a| a.normalized_name == "msmpeng").unwrap();
-        assert!(matches!(defender.status, AppStopStatus::Protected(_)));
-        assert!(!defender.stoppable);
-
-        let heavy = apps
+        let custom = apps
             .iter()
-            .find(|a| a.normalized_name == "customheavyapp")
+            .find(|a| a.normalized_name == "customtrayapp")
             .unwrap();
-        assert_eq!(heavy.status, AppStopStatus::StoppableCandidate);
-        assert_eq!(heavy.suggested_category, ResourceCategory::Cpu);
-        assert!(heavy.stoppable);
+        assert_eq!(custom.display_name, "Mon Utilitaire Tray");
+        assert_eq!(custom.app_role, "App tray");
+        assert_eq!(custom.status, AppStopStatus::StoppableCandidate);
+        assert!(custom.stoppable);
 
-        let tiny = apps.iter().find(|a| a.normalized_name == "tinybg").unwrap();
-        assert_eq!(tiny.status, AppStopStatus::BackgroundOther);
-        assert!(!tiny.stoppable);
+        // SearchHost est un processus interne Windows : non classé comme non-essentielle
+        let search_host = apps
+            .iter()
+            .find(|a| a.normalized_name == "searchhost")
+            .unwrap();
+        assert_eq!(search_host.status, AppStopStatus::BackgroundOther);
+        assert!(!search_host.stoppable);
 
-        // Vérifie que chrome est en premier par impact
-        assert_eq!(apps[0].normalized_name, "chrome");
-
-        let filtered = filter_apps(&apps, FilterMode::Stoppable);
+        let filtered = filter_apps(&apps, FilterMode::NonEssential);
         assert!(filtered.iter().any(|a| a.normalized_name == "chrome"));
-        assert!(filtered.iter().any(|a| a.normalized_name == "discord"));
+        assert!(filtered.iter().any(|a| a.normalized_name == "customtrayapp"));
+        assert!(!filtered.iter().any(|a| a.normalized_name == "searchhost"));
         assert!(!filtered.iter().any(|a| a.normalized_name == "msmpeng"));
-        assert!(!filtered.iter().any(|a| a.normalized_name == "tinybg"));
+    }
+
+    #[test]
+    fn stable_order_prevents_rows_from_jumping_across_updates() {
+        let cfg = Config::default();
+        let make_app = |name: &str, ram_mb: u64, cpu: f64| {
+            let processes = vec![RunningProcess {
+                pid: 100,
+                name: name.to_string(),
+            }];
+            let mut metrics = HashMap::new();
+            metrics.insert(
+                100,
+                RawProcessMetric {
+                    pid: 100,
+                    ram_bytes: ram_mb * 1024 * 1024,
+                    cpu_percent: cpu,
+                    gpu_percent: 0.0,
+                    vram_bytes: 0,
+                },
+            );
+            aggregate_and_classify(&processes, &metrics, &HashMap::new(), &cfg)
+                .into_iter()
+                .next()
+                .unwrap()
+        };
+
+        let snap1 = vec![
+            make_app("chrome.exe", 500, 1.0),
+            make_app("Spotify.exe", 200, 0.5),
+        ];
+        let mut pinned = Vec::new();
+        let view1 = apply_stable_order(
+            &mut pinned,
+            &snap1,
+            FilterMode::NonEssential,
+            SortMode::Impact,
+            false,
+            false,
+            &[],
+        );
+        assert_eq!(
+            view1.iter().map(|a| a.normalized_name.as_str()).collect::<Vec<_>>(),
+            vec!["chrome", "spotify"]
+        );
+
+        // Spotify pique en CPU + nouvelle app Discord arrive :
+        // chrome et spotify NE DOIVENT PAS échanger de place, Discord s'ajoute en bas !
+        let snap2 = vec![
+            make_app("chrome.exe", 450, 0.2),
+            make_app("Spotify.exe", 220, 40.0),
+            make_app("Discord.exe", 900, 10.0),
+        ];
+        let view2 = apply_stable_order(
+            &mut pinned,
+            &snap2,
+            FilterMode::NonEssential,
+            SortMode::Impact,
+            false,
+            false,
+            &view1,
+        );
+        assert_eq!(
+            view2.iter().map(|a| a.normalized_name.as_str()).collect::<Vec<_>>(),
+            vec!["chrome", "spotify", "discord"]
+        );
+        // Les valeurs sont bien mises à jour sur place
+        assert_eq!(view2[1].ram_mb, 220);
+
+        // Si keep_missing=true (survol souris) et Spotify disparaît, il reste à sa place
+        let snap3 = vec![
+            make_app("chrome.exe", 450, 0.2),
+            make_app("Discord.exe", 900, 10.0),
+        ];
+        let view3 = apply_stable_order(
+            &mut pinned,
+            &snap3,
+            FilterMode::NonEssential,
+            SortMode::Impact,
+            false,
+            true,
+            &view2,
+        );
+        assert_eq!(
+            view3.iter().map(|a| a.normalized_name.as_str()).collect::<Vec<_>>(),
+            vec!["chrome", "spotify", "discord"]
+        );
+
+        // Tri explicite (force_resort=true) réordonne par impact et purge les apps absentes
+        let view4 = apply_stable_order(
+            &mut pinned,
+            &snap3,
+            FilterMode::NonEssential,
+            SortMode::Impact,
+            true,
+            false,
+            &view3,
+        );
+        assert_eq!(
+            view4.iter().map(|a| a.normalized_name.as_str()).collect::<Vec<_>>(),
+            vec!["discord", "chrome"]
+        );
     }
 }

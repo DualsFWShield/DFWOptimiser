@@ -80,13 +80,19 @@ pub fn hide_console_window() {}
 #[cfg(windows)]
 pub fn spawn_detached(executable: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    use std::path::Path;
     use std::process::Stdio;
 
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-    Command::new(executable)
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(executable);
+    if let Some(parent) = Path::new(executable).parent() {
+        if !parent.as_os_str().is_empty() && parent.exists() {
+            cmd.current_dir(parent);
+        }
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)

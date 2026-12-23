@@ -68,6 +68,8 @@ pub struct Config {
     pub manage_power_plan: bool,
     #[serde(default = "default_power_plan_guid")]
     pub game_power_plan_guid: String,
+    #[serde(default = "default_true")]
+    pub relaunch_all_closed_apps: bool,
     #[serde(default)]
     pub kill_processes: Vec<ProcessRule>,
     #[serde(default)]
@@ -108,6 +110,7 @@ impl Default for Config {
             watch_processes: default_watch_processes(),
             manage_power_plan: true,
             game_power_plan_guid: default_power_plan_guid(),
+            relaunch_all_closed_apps: true,
             kill_processes: vec![
                 // Activés par défaut (faible risque, utiles à fermer en jeu)
                 ProcessRule {
@@ -132,7 +135,7 @@ impl Default for Config {
                     category: ResourceCategory::Gpu,
                     enabled: false,
                     force_kill: false,
-                    relaunch_on_exit: false,
+                    relaunch_on_exit: true,
                     note: "Google Chrome : forte consommation RAM/VRAM/GPU si onglets ouverts. Désactivé par défaut pour éviter toute perte de travail.".to_string(),
                 },
                 ProcessRule {
@@ -140,7 +143,7 @@ impl Default for Config {
                     category: ResourceCategory::Gpu,
                     enabled: false,
                     force_kill: false,
-                    relaunch_on_exit: false,
+                    relaunch_on_exit: true,
                     note: "Microsoft Edge : forte consommation RAM/VRAM/GPU. Désactivé par défaut.".to_string(),
                 },
                 ProcessRule {
@@ -148,7 +151,7 @@ impl Default for Config {
                     category: ResourceCategory::Gpu,
                     enabled: false,
                     force_kill: false,
-                    relaunch_on_exit: false,
+                    relaunch_on_exit: true,
                     note: "Brave Browser : consommation RAM/VRAM/GPU. Désactivé par défaut.".to_string(),
                 },
                 ProcessRule {
@@ -156,7 +159,7 @@ impl Default for Config {
                     category: ResourceCategory::Gpu,
                     enabled: false,
                     force_kill: false,
-                    relaunch_on_exit: false,
+                    relaunch_on_exit: true,
                     note: "Mozilla Firefox : consommation RAM/VRAM/GPU. Désactivé par défaut.".to_string(),
                 },
                 ProcessRule {
@@ -164,7 +167,7 @@ impl Default for Config {
                     category: ResourceCategory::Gpu,
                     enabled: false,
                     force_kill: false,
-                    relaunch_on_exit: false,
+                    relaunch_on_exit: true,
                     note: "Discord (Electron) : consomme RAM/GPU. Laissez désactivé si vous utilisez le vocal en jeu.".to_string(),
                 },
                 ProcessRule {
@@ -172,7 +175,7 @@ impl Default for Config {
                     category: ResourceCategory::Ram,
                     enabled: false,
                     force_kill: false,
-                    relaunch_on_exit: false,
+                    relaunch_on_exit: true,
                     note: "Spotify : consomme RAM et accélération matérielle. Désactivé par défaut.".to_string(),
                 },
                 ProcessRule {
@@ -188,7 +191,7 @@ impl Default for Config {
                     category: ResourceCategory::Ram,
                     enabled: false,
                     force_kill: false,
-                    relaunch_on_exit: false,
+                    relaunch_on_exit: true,
                     note: "Application Mobile connecté (Phone Link). Désactivé par défaut.".to_string(),
                 },
                 ProcessRule {
@@ -204,7 +207,7 @@ impl Default for Config {
                     category: ResourceCategory::Gpu,
                     enabled: false,
                     force_kill: false,
-                    relaunch_on_exit: false,
+                    relaunch_on_exit: true,
                     note: "Wallpaper Engine (64-bit) : libère de la VRAM et de la charge GPU 3D. Désactivé par défaut.".to_string(),
                 },
                 ProcessRule {
@@ -212,7 +215,7 @@ impl Default for Config {
                     category: ResourceCategory::Gpu,
                     enabled: false,
                     force_kill: false,
-                    relaunch_on_exit: false,
+                    relaunch_on_exit: true,
                     note: "Wallpaper Engine (32-bit) : libère de la VRAM et de la charge GPU 3D. Désactivé par défaut.".to_string(),
                 },
             ],

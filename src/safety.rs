@@ -198,57 +198,226 @@ pub fn is_whitelisted_process(name: &str, whitelist: &[String]) -> bool {
         .any(|entry| normalize_process_name(entry) == target)
 }
 
-/// Applications utilisateur courantes pouvant généralement être arrêtées sans risque pendant un jeu.
-pub const KNOWN_STOPPABLE_USER_APPS: &[&str] = &[
+/// Processus compagnons Windows relancés automatiquement par l'OS à la demande
+/// (inutile de les relancer explicitement à la fermeture du jeu sauf choix explicite).
+pub const OS_AUTO_RESPAWN_HELPERS: &[&str] = &[
     "widgets",
     "widgetservice",
-    "chrome",
-    "msedge",
-    "brave",
-    "firefox",
-    "opera",
-    "vivaldi",
-    "discord",
-    "spotify",
     "msedgewebview2",
-    "phoneexperiencehost",
     "crossdeviceservice",
-    "wallpaper64",
-    "wallpaper32",
-    "teams",
-    "ms-teams",
-    "slack",
-    "telegram",
-    "whatsapp",
-    "obs64",
-    "obs32",
-    "vlc",
-    "notion",
-    "code",
-    "onedrive",
-    "dropbox",
-    "googledrivesync",
-    "icue",
-    "lghub",
-    "lghub_agent",
-    "armourycrate",
-    "razercentral",
-    "rzsynapse",
-    "epicgameslauncher",
-    "battlenet",
-    "ubisoftconnect",
-    "eadesktop",
-    "medal",
-    "overwolf",
-    "clips",
-    "blitz",
-    "porofessor",
-    "curseforge",
-    "steelseriesgg",
-    "nvidia broadcast",
-    "streamdeck",
-    "voicemeeter",
 ];
+
+/// Indique si le processus est un helper Windows relancé automatiquement par l'OS.
+pub fn is_os_auto_respawn_helper(name: &str) -> bool {
+    let norm = normalize_process_name(name);
+    OS_AUTO_RESPAWN_HELPERS.contains(&norm.as_str())
+}
+
+/// Processus internes Windows (shell, tâches système, terminaux) à ne pas classer
+/// automatiquement comme « application utilisateur non essentielle ».
+pub const WINDOWS_INTERNAL_PROCESSES: &[&str] = &[
+    "searchhost",
+    "searchapp",
+    "searchindexer",
+    "searchprotocolhost",
+    "searchfilterhost",
+    "startmenuexperiencehost",
+    "shellexperiencehost",
+    "shellhost",
+    "textinputhost",
+    "lockapp",
+    "dllhost",
+    "conhost",
+    "openconsole",
+    "wmiprvse",
+    "spoolsv",
+    "applicationframehost",
+    "backgroundtaskhost",
+    "systemsettings",
+    "systemsettingsbroker",
+    "dashost",
+    "sppsvc",
+    "trustedinstaller",
+    "tiworker",
+    "wuauclt",
+    "usoclient",
+    "mousocoreworker",
+    "smartscreen",
+    "aggregatorhost",
+    "compattelrunner",
+    "sedsvc",
+    "wudfhost",
+    "unsecapp",
+    "wlanext",
+    "msdtc",
+    "vssvc",
+    "msiexec",
+    "lsaiso",
+    "sgrmbroker",
+    "spooler",
+    "useroobebroker",
+    "taskmgr",
+    "mmc",
+    "regedit",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "windowsterminal",
+    "wt",
+    "explorer",
+    "dwm",
+    "sihost",
+    "taskhostw",
+    "ctfmon",
+    "runtimebroker",
+    "fontdrvhost",
+    "audiodg",
+    "svchost",
+    "consent",
+    "audiodg",
+    "credentialuibroker",
+    "pickerhost",
+    "smartscreen",
+    "wermgr",
+    "werfault",
+    "gamebar",
+    "gamebarpresencewriter",
+];
+
+/// Indique si un nom normalisé correspond à un processus interne Windows.
+pub fn is_windows_internal_process(name: &str) -> bool {
+    let norm = normalize_process_name(name);
+    WINDOWS_INTERNAL_PROCESSES.contains(&norm.as_str())
+}
+
+/// Catalogue d'identification lisible : `(nom normalisé, nom affiché, rôle court)`.
+pub const FRIENDLY_APPS: &[(&str, &str, &str)] = &[
+    // Navigateurs
+    ("chrome", "Google Chrome", "Navigateur"),
+    ("msedge", "Microsoft Edge", "Navigateur"),
+    ("brave", "Brave Browser", "Navigateur"),
+    ("firefox", "Mozilla Firefox", "Navigateur"),
+    ("opera", "Opera", "Navigateur"),
+    ("operagx", "Opera GX", "Navigateur"),
+    ("vivaldi", "Vivaldi", "Navigateur"),
+    ("arc", "Arc Browser", "Navigateur"),
+    ("zen", "Zen Browser", "Navigateur"),
+    ("waterfox", "Waterfox", "Navigateur"),
+    ("librewolf", "LibreWolf", "Navigateur"),
+    // Communication & social
+    ("discord", "Discord", "Chat / Vocal"),
+    ("discordptb", "Discord PTB", "Chat / Vocal"),
+    ("discordcanary", "Discord Canary", "Chat / Vocal"),
+    ("teams", "Microsoft Teams", "Visio / Chat"),
+    ("ms-teams", "Microsoft Teams", "Visio / Chat"),
+    ("slack", "Slack", "Messagerie"),
+    ("telegram", "Telegram", "Messagerie"),
+    ("whatsapp", "WhatsApp", "Messagerie"),
+    ("zoom", "Zoom", "Visio"),
+    ("skype", "Skype", "Visio / Chat"),
+    ("signal", "Signal", "Messagerie"),
+    // Audio / Vidéo / Streaming
+    ("spotify", "Spotify", "Musique"),
+    ("applemusic", "Apple Music", "Musique"),
+    ("tidal", "Tidal", "Musique"),
+    ("deezer", "Deezer", "Musique"),
+    ("itunes", "iTunes", "Musique"),
+    ("vlc", "VLC Media Player", "Lecteur vidéo"),
+    ("obs64", "OBS Studio", "Capture / Stream"),
+    ("obs32", "OBS Studio", "Capture / Stream"),
+    ("streamlabs obs", "Streamlabs", "Capture / Stream"),
+    ("medal", "Medal.tv", "Clips / Capture"),
+    ("medalencoder", "Medal Encoder", "Clips / Capture"),
+    ("nvidia broadcast", "NVIDIA Broadcast", "IA Audio / Vidéo"),
+    ("streamdeck", "Elgato Stream Deck", "Stream"),
+    ("voicemeeter", "Voicemeeter", "Mixeur audio"),
+    ("voicemeeterpro", "Voicemeeter Banana", "Mixeur audio"),
+    ("voicemeeter8", "Voicemeeter Potato", "Mixeur audio"),
+    ("voicemod", "Voicemod", "Effets vocaux"),
+    ("voicemoddesktop", "Voicemod", "Effets vocaux"),
+    // Personnalisation & Widgets
+    ("wallpaper64", "Wallpaper Engine", "Fond animé GPU"),
+    ("wallpaper32", "Wallpaper Engine", "Fond animé GPU"),
+    ("lively", "Lively Wallpaper", "Fond animé GPU"),
+    ("rainmeter", "Rainmeter", "Widgets bureau"),
+    ("translucenttb", "TranslucentTB", "Barre des tâches"),
+    ("widgets", "Widgets Windows", "Widget OS"),
+    ("widgetservice", "Widgets Service", "Widget OS"),
+    ("msedgewebview2", "Edge WebView2", "Moteur web"),
+    ("phoneexperiencehost", "Mobile connecté", "Sync téléphone"),
+    ("crossdeviceservice", "Appareils associés", "Sync Windows"),
+    // RGB & utilitaires périphériques
+    ("icue", "Corsair iCUE", "RGB / Périphériques"),
+    ("lghub", "Logitech G HUB", "Périphériques"),
+    ("lghub_agent", "Logitech G HUB Agent", "Périphériques"),
+    ("lghub_system_tray", "Logitech G HUB Tray", "Périphériques"),
+    ("razercentral", "Razer Central", "RGB / Périphériques"),
+    ("rzsynapse", "Razer Synapse", "RGB / Périphériques"),
+    ("razerappengine", "Razer AppEngine", "RGB / Périphériques"),
+    ("steelseriesgg", "SteelSeries GG", "Périphériques"),
+    ("steelseriesprism", "SteelSeries Prism", "RGB"),
+    ("armourycrate", "ASUS Armoury Crate", "Utilitaire ASUS"),
+    ("msicenter", "MSI Center", "Utilitaire MSI"),
+    ("nzxt cam", "NZXT CAM", "Monitoring / RGB"),
+    ("signalrgb", "SignalRGB", "Contrôle RGB"),
+    ("openrgb", "OpenRGB", "Contrôle RGB"),
+    ("fancontrol", "FanControl", "Ventilation"),
+    // Launchers tiers & overlays (hors Steam/Riot protégés)
+    ("epicgameslauncher", "Epic Games Launcher", "Launcher"),
+    ("battlenet", "Battle.net", "Launcher"),
+    ("ubisoftconnect", "Ubisoft Connect", "Launcher"),
+    ("upc", "Ubisoft Connect", "Launcher"),
+    ("eadesktop", "EA App", "Launcher"),
+    ("eabackgroundservice", "EA Background", "Launcher"),
+    ("galaxyclient", "GOG Galaxy", "Launcher"),
+    ("xboxpcapp", "Xbox App", "Launcher"),
+    ("xboxapp", "Xbox App", "Launcher"),
+    ("overwolf", "Overwolf", "Overlay jeu"),
+    ("overwolfbrowser", "Overwolf Browser", "Overlay jeu"),
+    ("curseforge", "CurseForge", "Mods"),
+    ("blitz", "Blitz.gg", "Overlay jeu"),
+    ("porofessor", "Porofessor", "Overlay jeu"),
+    ("outplayed", "Outplayed", "Clips jeu"),
+    ("clips", "Clips", "Capture"),
+    // Productivité, cloud, dev & capture
+    ("onedrive", "Microsoft OneDrive", "Sync cloud"),
+    ("dropbox", "Dropbox", "Sync cloud"),
+    ("googledrivesync", "Google Drive", "Sync cloud"),
+    ("googledrivefs", "Google Drive", "Sync cloud"),
+    ("creative cloud", "Adobe Creative Cloud", "Suite Adobe"),
+    ("adobe desktop service", "Adobe Desktop", "Suite Adobe"),
+    ("notion", "Notion", "Productivité"),
+    ("obsidian", "Obsidian", "Notes"),
+    ("code", "VS Code", "Éditeur code"),
+    ("cursor", "Cursor", "Éditeur code"),
+    ("powertoys", "PowerToys", "Utilitaire Windows"),
+    ("sharex", "ShareX", "Capture d'écran"),
+    ("greenshot", "Greenshot", "Capture d'écran"),
+    ("everything", "Everything", "Recherche fichiers"),
+    ("winword", "Microsoft Word", "Bureautique"),
+    ("excel", "Microsoft Excel", "Bureautique"),
+    ("powerpnt", "Microsoft PowerPoint", "Bureautique"),
+    ("outlook", "Microsoft Outlook", "Messagerie"),
+    ("olk", "Nouveau Outlook", "Messagerie"),
+    ("thunderbird", "Thunderbird", "Messagerie"),
+    ("notepad", "Bloc-notes", "Éditeur texte"),
+    ("mspaint", "Paint", "Image"),
+    ("photos", "Photos Windows", "Image"),
+];
+
+/// Retourne `(Nom affiché, Rôle)` si l'application figure dans le catalogue connu.
+pub fn friendly_app_info(name: &str) -> Option<(&'static str, &'static str)> {
+    let norm = normalize_process_name(name);
+    FRIENDLY_APPS
+        .iter()
+        .find(|(key, _, _)| *key == norm)
+        .map(|(_, display, role)| (*display, *role))
+}
+
+/// Indique si le processus figure dans les applications utilisateur connues comme arrêtables.
+pub fn is_known_stoppable_app(name: &str) -> bool {
+    friendly_app_info(name).is_some()
+}
 
 #[cfg(test)]
 mod tests {

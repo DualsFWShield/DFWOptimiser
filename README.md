@@ -42,8 +42,8 @@ powershell -ExecutionPolicy Bypass -File .\register-startup.ps1 -Action Uninstal
 
 - **Tableau de bord en temps réel** : RAM utilisée/libre/libérée, CPU global, VRAM dédiée (PDH / fallback `nvidia-smi`), badge d'élévation (`Admin` / `Non-Admin` avec bouton *Relancer en Admin*), jeu détecté.
 - **4 onglets interactifs** :
-  - **Analyse temps réel** : scan passif Windows PDH (sans `OpenProcess`) des applications consommant RAM, CPU, GPU et VRAM, détection automatique des candidates arrêtables, filtres (*Arrêtables* / *Toutes*), tri (*Impact* / *RAM* / *CPU* / *GPU*), boutons **+ Kill / Kill ON** et **+ WL** en 1 clic.
-  - **Apps à fermer** : activer/désactiver chaque règle, basculer **Doux / Force** (`force_kill`), ajouter à la whitelist ou supprimer.
+  - **Analyse temps réel** : scan passif Windows PDH (sans `OpenProcess`) + titres de fenêtres et applis UWP/Store (`EnumChildWindows`), identification lisible (*Nom convivial · rôle · processus*), détection automatique des applis non essentielles, **ordre figé** pour cliquer sans que les lignes ne sautent (tri à la demande via *Impact / RAM / CPU / GPU / Nom* ou *Réordonner*), filtres (*Non essentielles / Kill ON / Toutes*), boutons **+ Kill / Kill ON** et **+ WL** en 1 clic.
+  - **Apps à fermer** : interrupteur global **Relancer auto les apps fermées à la fin** (`relaunch_all_closed_apps`, activé par défaut), bascules par app **ON/OFF**, **Doux / Force** (`force_kill`), **Relance**, **+ WL** ou suppression.
   - **Whitelist** : applications explicitement protégées (`whitelist_processes` dans `config.json`) en plus de la denylist codée en dur (Windows, Defender, pilotes GPU, Steam/Riot/Vanguard/EAC/BattlEye).
   - **Services & Alimentation** : interrupteurs pour `stop_services` et le plan *Performances élevées*.
 - **Zone de notification (System Tray)** : fermer la fenêtre masque l'app dans la barre des tâches ; icône bouclier bleue (veille) / verte (mode jeu actif) visible dans la taskbar, le tray et l'exécutable ; clic droit pour piloter ou quitter en restaurant proprement.

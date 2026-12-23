@@ -2,11 +2,12 @@
 //!
 //! Zéro WebView2, zéro Electron, zéro surcoût VRAM.
 
-use crate::analyzer::{self, AppStopStatus, FilterMode, SortMode};
+use crate::analyzer::{self, AnalyzedApp, AppStopStatus, FilterMode, SortMode};
 use crate::config::ResourceCategory;
 use crate::gui::controller::{GuiController, UiSnapshot, WorkerCommand};
 use crate::gui::icon;
 use crate::gui::GuiOptions;
+use crate::optimizer;
 use crate::safety;
 use crate::win_utils::to_wide_null;
 use std::ffi::c_void;
@@ -147,6 +148,7 @@ enum HitTarget {
     SelectTab(Tab),
     SetFilter(FilterMode),
     SetSort(SortMode),
+    ResortNow,
     ToggleKillByName {
         name: String,
         category: ResourceCategory,
@@ -155,6 +157,8 @@ enum HitTarget {
     RemoveWhitelist(String),
     ProcessToggle(usize),
     ForceKillToggle(usize),
+    RelaunchToggle(usize),
+    AutoRelaunchToggle,
     RemoveKillProcess(usize),
     ServiceToggle(usize),
     PowerPlanToggle,
@@ -188,6 +192,10 @@ struct AppState {
     active_tab: Tab,
     filter_mode: FilterMode,
     sort_mode: SortMode,
+    pinned_order: Vec<String>,
+    last_displayed_apps: Vec<AnalyzedApp>,
+    pending_resort: bool,
+    hover_in_list: bool,
     hit_regions: Vec<HitRegion>,
     hover_target: Option<HitTarget>,
     list_rect: RECT,
@@ -773,11 +781,12 @@ impl AppState {
         let toolbar_y = panel.top + scale(8, dpi);
         let ctrl_h = scale(24, dpi);
 
-        // Filtres
+        // Filtres (3 modes)
         let mut x = panel.left + pad;
         for (mode, label, w_px) in [
-            (FilterMode::Stoppable, "Arrêtables", 82),
-            (FilterMode::All, "Toutes", 64),
+            (FilterMode::NonEssential, "Non essentielles", 112),
+            (FilterMode::ArmedOnly, "Kill ON", 64),
+            (FilterMode::All, "Toutes", 58),
         ] {
             let active = self.filter_mode == mode;
             let r = RECT {
@@ -796,30 +805,31 @@ impl AppState {
                 if active { COL_TEXT } else { COL_TEXT_MUTED },
                 self.font_small_bold,
             );
-            x += scale(w_px + 6, dpi);
+            x += scale(w_px + 5, dpi);
         }
 
-        // Tri
-        x += scale(12, dpi);
+        // Tri (clic réordonne une fois puis fige l'ordre)
+        x += scale(8, dpi);
         Self::draw_text_in(
             hdc,
             "Tri :",
             RECT {
                 left: x,
                 top: toolbar_y,
-                right: x + scale(30, dpi),
+                right: x + scale(26, dpi),
                 bottom: toolbar_y + ctrl_h,
             },
             COL_TEXT_MUTED,
             self.font_small,
             DT_LEFT,
         );
-        x += scale(30, dpi);
+        x += scale(26, dpi);
         for (mode, label, w_px) in [
-            (SortMode::Impact, "Impact", 58),
-            (SortMode::Ram, "RAM", 46),
-            (SortMode::Cpu, "CPU", 44),
-            (SortMode::Gpu, "GPU", 44),
+            (SortMode::Impact, "Impact", 54),
+            (SortMode::Ram, "RAM", 42),
+            (SortMode::Cpu, "CPU", 40),
+            (SortMode::Gpu, "GPU", 40),
+            (SortMode::Name, "Nom", 42),
         ] {
             let active = self.sort_mode == mode;
             let r = RECT {
@@ -838,34 +848,55 @@ impl AppState {
                 if active { COL_TEXT } else { COL_TEXT_MUTED },
                 self.font_small_bold,
             );
-            x += scale(w_px + 5, dpi);
+            x += scale(w_px + 4, dpi);
         }
 
-        let stoppable_count = snap.analyzed_apps.iter().filter(|a| a.stoppable).count();
-        Self::draw_text_in(
+        // Bouton explicite Réordonner (à droite)
+        let resort_w = scale(86, dpi);
+        let resort_r = RECT {
+            left: panel.right - pad - resort_w,
+            top: toolbar_y,
+            right: panel.right - pad,
+            bottom: toolbar_y + ctrl_h,
+        };
+        self.draw_pill_button(
             hdc,
-            &format!("{stoppable_count} arrêtables détectées"),
-            RECT {
-                left: x + scale(8, dpi),
-                top: toolbar_y,
-                right: panel.right - pad,
-                bottom: toolbar_y + ctrl_h,
-            },
-            COL_TEXT_MUTED,
-            self.font_small,
-            DT_RIGHT,
+            resort_r,
+            "Réordonner",
+            HitTarget::ResortNow,
+            COL_BTN,
+            COL_BORDER,
+            COL_TEXT,
+            self.font_small_bold,
         );
+
+        let stoppable_count = snap.analyzed_apps.iter().filter(|a| a.stoppable).count();
+        if resort_r.left > x + scale(90, dpi) {
+            Self::draw_text_in(
+                hdc,
+                &format!("{stoppable_count} non ess. • ordre figé"),
+                RECT {
+                    left: x + scale(6, dpi),
+                    top: toolbar_y,
+                    right: resort_r.left - scale(8, dpi),
+                    bottom: toolbar_y + ctrl_h,
+                },
+                COL_TEXT_MUTED,
+                self.font_small,
+                DT_RIGHT,
+            );
+        }
 
         // En-tête de tableau
         let col_hdr_top = toolbar_y + ctrl_h + scale(8, dpi);
-        let col_hdr_h = scale(22, dpi);
+        let col_hdr_h = scale(20, dpi);
         let inner_left = panel.left + pad;
         let inner_right = panel.right - pad - scale(8, dpi);
-        let actions_w = scale(164, dpi);
-        let status_w = scale(92, dpi);
-        let gpu_w = scale(114, dpi);
-        let cpu_w = scale(62, dpi);
-        let ram_w = scale(76, dpi);
+        let actions_w = scale(156, dpi);
+        let status_w = scale(104, dpi);
+        let gpu_w = scale(108, dpi);
+        let cpu_w = scale(58, dpi);
+        let ram_w = scale(72, dpi);
         let col_actions = inner_right - actions_w;
         let col_status = col_actions - status_w;
         let col_gpu = col_status - gpu_w;
@@ -873,7 +904,7 @@ impl AppState {
         let col_ram = col_cpu - ram_w;
 
         for (label, l, r, align) in [
-            ("Application", inner_left + scale(6, dpi), col_ram, DT_LEFT),
+            ("Application (nom lisible • rôle • processus)", inner_left + scale(6, dpi), col_ram, DT_LEFT),
             ("RAM", col_ram, col_cpu, DT_RIGHT),
             ("CPU", col_cpu, col_gpu, DT_RIGHT),
             ("GPU / VRAM", col_gpu, col_status, DT_RIGHT),
@@ -895,13 +926,19 @@ impl AppState {
             );
         }
 
-        // Prépare la liste filtrée et triée
-        let mut sorted = snap.analyzed_apps.clone();
-        analyzer::sort_apps(&mut sorted, self.sort_mode);
-        let items: Vec<_> = analyzer::filter_apps(&sorted, self.filter_mode)
-            .into_iter()
-            .cloned()
-            .collect();
+        // Ordre figé : les lignes ne sautent jamais pendant la sélection !
+        let force_resort = self.pending_resort;
+        self.pending_resort = false;
+        let items = analyzer::apply_stable_order(
+            &mut self.pinned_order,
+            &snap.analyzed_apps,
+            self.filter_mode,
+            self.sort_mode,
+            force_resort,
+            self.hover_in_list,
+            &self.last_displayed_apps,
+        );
+        self.last_displayed_apps = items.clone();
 
         self.list_rect = RECT {
             left: inner_left,
@@ -909,16 +946,20 @@ impl AppState {
             right: panel.right - pad,
             bottom: panel.bottom - scale(8, dpi),
         };
-        let row_h = scale(30, dpi);
+        let row_h = scale(38, dpi);
         let visible_rows = ((self.list_rect.bottom - self.list_rect.top) / row_h).max(1);
         let max_scroll = (items.len() as i32 - visible_rows).max(0);
         let scroll = self.tab_scroll[0].clamp(0, max_scroll);
         self.tab_scroll[0] = scroll;
 
         if items.is_empty() {
+            let empty_msg = match self.filter_mode {
+                FilterMode::ArmedOnly => "Aucune application armée (Kill ON) pour le moment.",
+                _ => "Collecte des compteurs RAM / CPU / GPU en cours...",
+            };
             Self::draw_text_in(
                 hdc,
-                "Collecte des compteurs RAM / CPU / GPU en cours...",
+                empty_msg,
                 self.list_rect,
                 COL_TEXT_MUTED,
                 self.font_ui,
@@ -948,24 +989,46 @@ impl AppState {
                 scale(5, dpi),
             );
 
-            let name_display = if app.instance_count > 1 {
-                format!("{} ({})", app.name, app.instance_count)
+            // Identification lisible sur 2 lignes : Nom convivial + (Rôle · process.exe (N))
+            let mid_y = row_r.top + (row_r.bottom - row_r.top) / 2;
+            let title_text = if app.instance_count > 1 {
+                format!("{}  ({})", app.display_name, app.instance_count)
             } else {
-                app.name.clone()
+                app.display_name.clone()
+            };
+            let subtitle_text = match &app.window_title {
+                Some(t) if !t.eq_ignore_ascii_case(&app.display_name) => {
+                    format!("{}  ·  {}  ·  {t}", app.app_role, app.name)
+                }
+                _ => format!("{}  ·  {}", app.app_role, app.name),
             };
             Self::draw_text_in(
                 hdc,
-                &name_display,
+                &title_text,
                 RECT {
                     left: inner_left + scale(8, dpi),
-                    top: row_r.top,
+                    top: row_r.top + scale(2, dpi),
                     right: col_ram - scale(4, dpi),
-                    bottom: row_r.bottom,
+                    bottom: mid_y + scale(1, dpi),
                 },
                 COL_TEXT,
-                self.font_ui,
+                self.font_ui_bold,
                 DT_LEFT,
             );
+            Self::draw_text_in(
+                hdc,
+                &subtitle_text,
+                RECT {
+                    left: inner_left + scale(8, dpi),
+                    top: mid_y - scale(1, dpi),
+                    right: col_ram - scale(4, dpi),
+                    bottom: row_r.bottom - scale(2, dpi),
+                },
+                COL_TEXT_MUTED,
+                self.font_small,
+                DT_LEFT,
+            );
+
             Self::draw_text_in(
                 hdc,
                 &format!("{} Mo", app.ram_mb),
@@ -1006,7 +1069,7 @@ impl AppState {
                     right: col_status - scale(6, dpi),
                     bottom: row_r.bottom,
                 },
-                if app.vram_mb >= 50 || app.gpu_percent >= 2.0 {
+                if app.vram_mb >= 40 || app.gpu_percent >= 2.0 {
                     COL_BLUE
                 } else {
                     COL_TEXT_MUTED
@@ -1024,10 +1087,10 @@ impl AppState {
                 AppStopStatus::BackgroundOther => (COL_TEXT_MUTED, COL_CARD),
             };
             let st_r = RECT {
-                left: col_status + scale(6, dpi),
-                top: row_r.top + scale(3, dpi),
-                right: col_actions - scale(6, dpi),
-                bottom: row_r.bottom - scale(3, dpi),
+                left: col_status + scale(5, dpi),
+                top: row_r.top + scale(6, dpi),
+                right: col_actions - scale(5, dpi),
+                bottom: row_r.bottom - scale(6, dpi),
             };
             Self::draw_rounded_box(hdc, st_r, st_bg, st_fg, scale(5, dpi));
             Self::draw_text_in(
@@ -1041,14 +1104,14 @@ impl AppState {
 
             // Boutons d'action par ligne
             if !is_protected {
-                let btn_y1 = row_r.top + scale(3, dpi);
-                let btn_y2 = row_r.bottom - scale(3, dpi);
+                let btn_y1 = row_r.top + scale(6, dpi);
+                let btn_y2 = row_r.bottom - scale(6, dpi);
                 let wl_is_on = matches!(app.status, AppStopStatus::Whitelisted);
                 if wl_is_on {
                     let r_rm = RECT {
-                        left: col_actions + scale(6, dpi),
+                        left: col_actions + scale(5, dpi),
                         top: btn_y1,
-                        right: inner_right - scale(6, dpi),
+                        right: inner_right - scale(5, dpi),
                         bottom: btn_y2,
                     };
                     self.draw_pill_button(
@@ -1064,9 +1127,9 @@ impl AppState {
                 } else {
                     let kill_is_on = matches!(app.status, AppStopStatus::KillEnabled);
                     let r_kill = RECT {
-                        left: col_actions + scale(6, dpi),
+                        left: col_actions + scale(5, dpi),
                         top: btn_y1,
-                        right: col_actions + scale(80, dpi),
+                        right: col_actions + scale(76, dpi),
                         bottom: btn_y2,
                     };
                     self.draw_pill_button(
@@ -1083,9 +1146,9 @@ impl AppState {
                         self.font_small_bold,
                     );
                     let r_wl = RECT {
-                        left: col_actions + scale(86, dpi),
+                        left: col_actions + scale(82, dpi),
                         top: btn_y1,
-                        right: inner_right - scale(6, dpi),
+                        right: inner_right - scale(5, dpi),
                         bottom: btn_y2,
                     };
                     self.draw_pill_button(
@@ -1108,30 +1171,80 @@ impl AppState {
     fn paint_kill_list_tab(&mut self, hdc: HDC, snap: &UiSnapshot, panel: RECT) {
         let dpi = self.dpi;
         let pad = scale(12, dpi);
-        let hdr_h = scale(26, dpi);
+        let hdr_y = panel.top + scale(8, dpi);
+        let hdr_h = scale(28, dpi);
+
+        // Interrupteur global de relance automatique à la fin du jeu
+        let auto_r = RECT {
+            left: panel.left + pad,
+            top: hdr_y,
+            right: panel.left + pad + scale(310, dpi),
+            bottom: hdr_y + hdr_h,
+        };
+        let auto_fill = if self.hover_target == Some(HitTarget::AutoRelaunchToggle) {
+            COL_BTN
+        } else {
+            COL_CARD_INNER
+        };
+        Self::draw_rounded_box(
+            hdc,
+            auto_r,
+            auto_fill,
+            if snap.config.relaunch_all_closed_apps {
+                COL_GREEN
+            } else {
+                COL_BORDER
+            },
+            scale(6, dpi),
+        );
+        let auto_sw = Self::draw_toggle_switch(
+            hdc,
+            auto_r.left + scale(8, dpi),
+            auto_r.top + (hdr_h - scale(18, dpi)) / 2,
+            dpi,
+            snap.config.relaunch_all_closed_apps,
+        );
         Self::draw_text_in(
             hdc,
-            "Applications configurées dans config.json (ON/OFF, Doux/Force, Whitelist ou suppression)",
+            "Relancer auto les apps fermées à la fin",
             RECT {
-                left: panel.left + pad,
-                top: panel.top + scale(6, dpi),
+                left: auto_sw.right + scale(10, dpi),
+                top: auto_r.top,
+                right: auto_r.right - scale(8, dpi),
+                bottom: auto_r.bottom,
+            },
+            COL_TEXT,
+            self.font_small_bold,
+            DT_LEFT,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: auto_r,
+            target: HitTarget::AutoRelaunchToggle,
+        });
+
+        Self::draw_text_in(
+            hdc,
+            "ON/OFF • Doux/Force • Relance • Whitelist",
+            RECT {
+                left: auto_r.right + scale(10, dpi),
+                top: hdr_y,
                 right: panel.right - pad,
-                bottom: panel.top + scale(6, dpi) + hdr_h,
+                bottom: hdr_y + hdr_h,
             },
             COL_TEXT_MUTED,
             self.font_small,
-            DT_LEFT,
+            DT_RIGHT,
         );
 
         let inner_left = panel.left + pad;
         let inner_right = panel.right - pad - scale(8, dpi);
         self.list_rect = RECT {
             left: inner_left,
-            top: panel.top + scale(8, dpi) + hdr_h,
+            top: hdr_y + hdr_h + scale(6, dpi),
             right: panel.right - pad,
             bottom: panel.bottom - scale(8, dpi),
         };
-        let row_h = scale(34, dpi);
+        let row_h = scale(36, dpi);
         let visible_rows = ((self.list_rect.bottom - self.list_rect.top) / row_h).max(1);
         let total = snap.config.kill_processes.len();
         let max_scroll = (total as i32 - visible_rows).max(0);
@@ -1145,7 +1258,8 @@ impl AppState {
             }
             let rule = &snap.config.kill_processes[idx];
             let denied = safety::is_process_denied(&rule.name);
-            let whitelisted = safety::is_whitelisted_process(&rule.name, &snap.config.whitelist_processes);
+            let whitelisted =
+                safety::is_whitelisted_process(&rule.name, &snap.config.whitelist_processes);
             let row_r = RECT {
                 left: inner_left,
                 top: ry + scale(2, dpi),
@@ -1185,8 +1299,11 @@ impl AppState {
                 });
             }
 
-            // Info live si actif
             let norm = safety::normalize_process_name(&rule.name);
+            let friendly_label = match safety::friendly_app_info(&rule.name) {
+                Some((fname, _)) => format!("{fname}  ({})", rule.name),
+                None => rule.name.clone(),
+            };
             let live_badge = snap
                 .analyzed_apps
                 .iter()
@@ -1200,14 +1317,14 @@ impl AppState {
                 })
                 .unwrap_or_else(|| "inactif".to_string());
 
-            let right_controls_x = row_r.right - scale(226, dpi);
+            let right_controls_x = row_r.right - scale(286, dpi);
             Self::draw_text_in(
                 hdc,
-                &rule.name,
+                &friendly_label,
                 RECT {
                     left: sw.right + scale(10, dpi),
                     top: row_r.top,
-                    right: right_controls_x - scale(150, dpi),
+                    right: right_controls_x - scale(140, dpi),
                     bottom: row_r.bottom,
                 },
                 COL_TEXT,
@@ -1218,7 +1335,7 @@ impl AppState {
                 hdc,
                 &live_badge,
                 RECT {
-                    left: right_controls_x - scale(150, dpi),
+                    left: right_controls_x - scale(140, dpi),
                     top: row_r.top,
                     right: right_controls_x - scale(8, dpi),
                     bottom: row_r.bottom,
@@ -1234,13 +1351,13 @@ impl AppState {
                 DT_RIGHT,
             );
 
-            // Badges / boutons à droite
+            // Badges / boutons à droite : Cat, Doux/Force, Relance, WL, Suppr
             let y1 = row_r.top + scale(4, dpi);
             let y2 = row_r.bottom - scale(4, dpi);
             let cat_r = RECT {
                 left: right_controls_x,
                 top: y1,
-                right: right_controls_x + scale(46, dpi),
+                right: right_controls_x + scale(42, dpi),
                 bottom: y2,
             };
             Self::draw_rounded_box(hdc, cat_r, COL_CARD, COL_BORDER, scale(5, dpi));
@@ -1254,9 +1371,9 @@ impl AppState {
             );
 
             let fk_r = RECT {
-                left: cat_r.right + scale(6, dpi),
+                left: cat_r.right + scale(5, dpi),
                 top: y1,
-                right: cat_r.right + scale(66, dpi),
+                right: cat_r.right + scale(58, dpi),
                 bottom: y2,
             };
             self.draw_pill_button(
@@ -1270,10 +1387,28 @@ impl AppState {
                 self.font_small_bold,
             );
 
-            let wl_r = RECT {
-                left: fk_r.right + scale(6, dpi),
+            let will_relaunch = optimizer::should_relaunch_rule(rule, &snap.config);
+            let rel_r = RECT {
+                left: fk_r.right + scale(5, dpi),
                 top: y1,
-                right: fk_r.right + scale(60, dpi),
+                right: fk_r.right + scale(72, dpi),
+                bottom: y2,
+            };
+            self.draw_pill_button(
+                hdc,
+                rel_r,
+                if will_relaunch { "Relance ✓" } else { "Relance" },
+                HitTarget::RelaunchToggle(idx),
+                if will_relaunch { COL_GREEN_BG } else { COL_BTN },
+                if will_relaunch { COL_GREEN } else { COL_BORDER },
+                if will_relaunch { COL_GREEN } else { COL_TEXT_MUTED },
+                self.font_small_bold,
+            );
+
+            let wl_r = RECT {
+                left: rel_r.right + scale(5, dpi),
+                top: y1,
+                right: rel_r.right + scale(54, dpi),
                 bottom: y2,
             };
             if whitelisted {
@@ -1301,9 +1436,9 @@ impl AppState {
             }
 
             let del_r = RECT {
-                left: wl_r.right + scale(6, dpi),
+                left: wl_r.right + scale(5, dpi),
                 top: y1,
-                right: row_r.right - scale(6, dpi),
+                right: row_r.right - scale(5, dpi),
                 bottom: y2,
             };
             self.draw_pill_button(
@@ -1673,11 +1808,18 @@ impl AppState {
             }
             HitTarget::SetFilter(mode) => {
                 self.filter_mode = mode;
+                self.pending_resort = true;
                 self.tab_scroll[0] = 0;
                 unsafe { InvalidateRect(self.hwnd, null(), 0) };
             }
             HitTarget::SetSort(mode) => {
                 self.sort_mode = mode;
+                self.pending_resort = true;
+                self.tab_scroll[0] = 0;
+                unsafe { InvalidateRect(self.hwnd, null(), 0) };
+            }
+            HitTarget::ResortNow => {
+                self.pending_resort = true;
                 self.tab_scroll[0] = 0;
                 unsafe { InvalidateRect(self.hwnd, null(), 0) };
             }
@@ -1697,6 +1839,12 @@ impl AppState {
             }
             HitTarget::ForceKillToggle(idx) => {
                 self.controller.send(WorkerCommand::ToggleForceKill(idx));
+            }
+            HitTarget::RelaunchToggle(idx) => {
+                self.controller.send(WorkerCommand::ToggleRelaunch(idx));
+            }
+            HitTarget::AutoRelaunchToggle => {
+                self.controller.send(WorkerCommand::ToggleAutoRelaunchAll);
             }
             HitTarget::RemoveKillProcess(idx) => {
                 self.controller.send(WorkerCommand::RemoveKillProcess(idx));
@@ -1918,6 +2066,7 @@ unsafe extern "system" fn wnd_proc(
             if let Some(state) = state_ptr(hwnd) {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                state.hover_in_list = rect_contains(&state.list_rect, x, y);
                 let next_hover = state
                     .hit_regions
                     .iter()
@@ -2213,8 +2362,12 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
             icon_active_small,
             tray_active_state: false,
             active_tab: Tab::Analyzer,
-            filter_mode: FilterMode::Stoppable,
+            filter_mode: FilterMode::NonEssential,
             sort_mode: SortMode::Impact,
+            pinned_order: Vec::new(),
+            last_displayed_apps: Vec::new(),
+            pending_resort: true,
+            hover_in_list: false,
             hit_regions: Vec::new(),
             hover_target: None,
             list_rect: std::mem::zeroed(),
