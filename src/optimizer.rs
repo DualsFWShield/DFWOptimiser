@@ -39,57 +39,63 @@ pub struct DryRunReport {
 }
 
 impl DryRunReport {
-    pub fn print(&self) {
-        println!("=== Simulation --dry-run (aucune modification effectuée) ===");
-        println!(
-            "Élévation administrateur : {}",
+    pub fn format_report(&self) -> String {
+        let mut out = String::new();
+        out.push_str("=== Simulation --dry-run (aucune modification effectuée) ===\n");
+        out.push_str(&format!(
+            "Élévation administrateur : {}\n",
             if self.elevated { "oui" } else { "non" }
-        );
+        ));
 
         if !self.blocked_processes.is_empty() || !self.blocked_services.is_empty() {
-            println!("\nEntrées de config.json bloquées par la denylist :");
+            out.push_str("\nEntrées de config.json bloquées par la denylist :\n");
             for (name, reason) in &self.blocked_processes {
-                println!("  [BLOQUÉ processus] {name} ({reason})");
+                out.push_str(&format!("  [BLOQUÉ processus] {name} ({reason})\n"));
             }
             for (name, reason) in &self.blocked_services {
-                println!("  [BLOQUÉ service]   {name} ({reason})");
+                out.push_str(&format!("  [BLOQUÉ service]   {name} ({reason})\n"));
             }
         }
 
-        println!(
-            "\nProcessus qui seraient fermés ({}) :",
+        out.push_str(&format!(
+            "\nProcessus qui seraient fermés ({}) :\n",
             self.target_processes.len()
-        );
+        ));
         if self.target_processes.is_empty() {
-            println!("  (aucun processus cible actif)");
+            out.push_str("  (aucun processus cible actif)\n");
         } else {
             for proc_target in &self.target_processes {
-                println!(
-                    "  - {} (PID {}, catégorie: {}, force_kill: {}, relaunch_on_exit: {})",
+                out.push_str(&format!(
+                    "  - {} (PID {}, catégorie: {}, force_kill: {}, relaunch_on_exit: {})\n",
                     proc_target.name,
                     proc_target.pid,
                     proc_target.category,
                     proc_target.force_kill,
                     proc_target.relaunch_on_exit
-                );
+                ));
             }
         }
 
-        println!(
-            "\nServices qui seraient arrêtés ({}) :",
+        out.push_str(&format!(
+            "\nServices qui seraient arrêtés ({}) :\n",
             self.target_services.len()
-        );
+        ));
         if !self.elevated {
-            println!("  [INFO] Non administrateur : l'arrêt des services serait ignoré.");
+            out.push_str("  [INFO] Non administrateur : l'arrêt des services serait ignoré.\n");
         } else if self.target_services.is_empty() {
-            println!("  (aucun service cible actuellement en cours d'exécution)");
+            out.push_str("  (aucun service cible actuellement en cours d'exécution)\n");
         } else {
             for svc in &self.target_services {
-                println!("  - {svc}");
+                out.push_str(&format!("  - {svc}\n"));
             }
         }
 
-        println!("\nPlan d'alimentation : {}", self.power_plan_note);
+        out.push_str(&format!("\nPlan d'alimentation : {}", self.power_plan_note));
+        out
+    }
+
+    pub fn print(&self) {
+        println!("{}", self.format_report());
     }
 }
 

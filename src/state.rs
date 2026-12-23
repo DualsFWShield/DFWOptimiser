@@ -70,27 +70,43 @@ pub struct RestoreReport {
 }
 
 impl RestoreReport {
-    pub fn print_summary(&self) {
-        println!(
+    pub fn format_summary(&self) -> String {
+        let mut lines = vec![format!(
             "[RESTAURATION] Services relancés : {}, Plan d'alimentation restauré : {}, Processus relancés : {}.",
             self.services_restored,
             if self.power_plan_restored { "oui" } else { "non" },
             self.processes_relaunched
-        );
+        )];
         if self.failures.is_empty() {
             if self.state_file_removed {
-                println!("[RESTAURATION] État complet restauré ; state.json supprimé.");
+                lines.push("[RESTAURATION] État complet restauré ; state.json supprimé.".to_string());
             }
         } else {
-            eprintln!(
+            lines.push(format!(
                 "[RESTAURATION] {} échec(s) ; les éléments restants sont conservés dans state.json :",
                 self.failures.len()
-            );
+            ));
             for failure in &self.failures {
-                eprintln!(
+                lines.push(format!(
                     "  - [{}] {} : {}",
                     failure.kind, failure.target, failure.error
-                );
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub fn print_summary(&self) {
+        let text = self.format_summary();
+        if self.failures.is_empty() {
+            println!("{text}");
+        } else {
+            let mut lines = text.lines();
+            if let Some(first) = lines.next() {
+                println!("{first}");
+            }
+            for line in lines {
+                eprintln!("{line}");
             }
         }
     }

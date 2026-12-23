@@ -1,17 +1,11 @@
-mod cli;
-mod config;
-mod detect;
-mod metrics;
-mod optimizer;
-mod safety;
-mod state;
-mod win_utils;
-
 use clap::Parser;
-use cli::{Cli, Mode};
-use config::Config;
-use detect::{DebounceAction, DebounceMachine};
-use optimizer::WindowsSystemRestorer;
+use gamemode_rs::cli::{Cli, Mode};
+use gamemode_rs::config::{self, Config};
+use gamemode_rs::detect::{self, DebounceAction, DebounceMachine};
+use gamemode_rs::metrics;
+use gamemode_rs::optimizer::{self, WindowsSystemRestorer};
+use gamemode_rs::state;
+use gamemode_rs::win_utils;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

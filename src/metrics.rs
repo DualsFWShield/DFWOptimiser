@@ -360,6 +360,37 @@ pub fn print_comparison_table(
     }
 }
 
+/// Formate un résumé compact avant/après pour le journal de l'interface graphique.
+pub fn format_compact_delta(
+    before: &SystemMetrics,
+    after: &SystemMetrics,
+    counts: &ActionCounts,
+    power_plan_summary: Option<&str>,
+) -> String {
+    let ram_freed_mb = before.ram_used_mb as i64 - after.ram_used_mb as i64;
+    let vram_part = match (before.vram_used_mb, after.vram_used_mb) {
+        (Some(b), Some(a)) => format!(", VRAM {} -> {} Mo ({:+} Mo)", b, a, a as i64 - b as i64),
+        _ => String::new(),
+    };
+    let plan_part = power_plan_summary
+        .map(|s| format!(" | Plan : {s}"))
+        .unwrap_or_default();
+    format!(
+        "RAM {} -> {} Mo (libérée: {:+} Mo), CPU {:.1}% -> {:.1}%{} | {} proc (ram:{}, cpu:{}, gpu:{}), {} svc{plan_part}",
+        before.ram_used_mb,
+        after.ram_used_mb,
+        ram_freed_mb,
+        before.cpu_percent,
+        after.cpu_percent,
+        vram_part,
+        counts.total_processes(),
+        counts.processes_ram,
+        counts.processes_cpu,
+        counts.processes_gpu,
+        counts.services_stopped,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -358,6 +358,55 @@ impl Config {
         })?;
         Ok((config, report))
     }
+
+    /// Sauvegarde la configuration de manière atomique (fichier temporaire + sync + rename).
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Impossible de créer le dossier '{}' : {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Erreur de sérialisation JSON : {e}"))?;
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.json".to_string());
+        let tmp_name = format!("{file_name}.tmp.{}", std::process::id());
+        let tmp_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => std::path::PathBuf::from(tmp_name),
+        };
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Impossible d'écrire le fichier temporaire '{}' : {e}",
+                tmp_path.display()
+            ));
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Impossible de renommer '{}' vers '{}' : {e}",
+                tmp_path.display(),
+                path.display()
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Génère le fichier `config.json` par défaut sans écraser l'existant sauf si `force == true`.
@@ -505,6 +554,29 @@ mod tests {
         let (loaded, _) = Config::load_from_path(&path).expect("generated config should parse");
         assert_eq!(loaded.poll_interval_secs, 2);
 
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_to_path_round_trip_without_temp_leftover() {
+        let path = temp_config_path("save_atomic");
+        let _ = fs::remove_file(&path);
+
+        let mut cfg = Config::default();
+        cfg.manage_power_plan = false;
+        cfg.kill_processes[0].enabled = false;
+        cfg.save_to_path(&path).expect("atomic save should succeed");
+
+        let (loaded, _) = Config::load_from_path(&path).expect("saved config should reload");
+        assert!(!loaded.manage_power_plan);
+        assert!(!loaded.kill_processes[0].enabled);
+
+        let tmp = path.with_file_name(format!(
+            "{}.tmp.{}",
+            path.file_name().unwrap().to_string_lossy(),
+            std::process::id()
+        ));
+        assert!(!tmp.exists(), "temp file should be renamed away");
         let _ = fs::remove_file(&path);
     }
 }

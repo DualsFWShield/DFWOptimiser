@@ -3,7 +3,9 @@ param(
     [ValidateSet('Install', 'Uninstall')]
     [string]$Action,
 
-    [string]$ExePath = ''
+    [string]$ExePath = '',
+
+    [string]$Arguments = '--minimized'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,7 +25,7 @@ $WorkDir = Split-Path -Parent $ExePath
 # Remplace proprement une tâche existante lors d'une mise à jour
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
 
-$TaskAction = New-ScheduledTaskAction -Execute $ExePath -Argument '--watch --hidden' -WorkingDirectory $WorkDir
+$TaskAction = New-ScheduledTaskAction -Execute $ExePath -Argument $Arguments -WorkingDirectory $WorkDir
 $TaskTrigger = New-ScheduledTaskTrigger -AtLogOn
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $TaskPrincipal = New-ScheduledTaskPrincipal -UserId $CurrentUser -LogonType Interactive -RunLevel Highest
@@ -41,5 +43,5 @@ Register-ScheduledTask `
     -Trigger $TaskTrigger `
     -Principal $TaskPrincipal `
     -Settings $TaskSettings `
-    -Description 'Surveillance passive gamemode-rs (libère RAM/CPU/VRAM en jeu et restaure automatiquement).' `
+    -Description 'Surveillance passive gamemode-rs / gamemode-gui (libère RAM/CPU/VRAM en jeu et restaure automatiquement).' `
     -Force | Out-Null

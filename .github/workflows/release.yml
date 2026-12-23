@@ -32,7 +32,7 @@ jobs:
       - name: Run unit tests
         run: cargo test
 
-      - name: Build release binary
+      - name: Build release binaries (CLI + GUI)
         run: cargo build --release
 
       - name: Build Inno Setup installer
@@ -82,9 +82,10 @@ jobs:
           }
 
           Copy-Item -Path target\release\gamemode-rs.exe -Destination dist\gamemode-rs.exe -Force
+          Copy-Item -Path target\release\gamemode-gui.exe -Destination dist\gamemode-gui.exe -Force
 
           $hashes = @()
-          foreach ($file in @('gamemode-rs.exe', 'gamemode-rs-setup.exe')) {
+          foreach ($file in @('gamemode-rs.exe', 'gamemode-gui.exe', 'gamemode-rs-setup.exe')) {
             $hash = (Get-FileHash -Path "dist\$file" -Algorithm SHA256).Hash.ToLowerInvariant()
             $hashes += "$hash  $file"
           }
@@ -106,7 +107,8 @@ jobs:
           Build automatique de **gamemode-rs** ($displayVersion, commit ``$shortSha``).
 
           ### Fichiers inclus
-          - ``gamemode-rs-setup.exe`` : installateur Windows 11 avec démarrage automatique au logon (tâche planifiée administrateur, console masquée via ``--hidden``).
+          - ``gamemode-rs-setup.exe`` : installateur Windows 11 avec les deux exécutables (CLI + GUI) et démarrage automatique de la GUI dans la zone de notification (tâche planifiée administrateur).
+          - ``gamemode-gui.exe`` : application de bureau native Win32 ultra-légère (sans WebView2 ni Electron, 0 Mo VRAM, console absente, zone de notification).
           - ``gamemode-rs.exe`` : binaire CLI portable autonome.
           - ``SHA256SUMS.txt`` : empreintes SHA-256.
           "@
@@ -116,6 +118,7 @@ jobs:
 
           $assets = @(
             'dist\gamemode-rs.exe',
+            'dist\gamemode-gui.exe',
             'dist\gamemode-rs-setup.exe',
             'dist\SHA256SUMS.txt'
           )

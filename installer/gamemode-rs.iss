@@ -21,40 +21,44 @@ ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
 DisableProgramGroupPage=yes
 CloseApplications=yes
-UninstallDisplayIcon={app}\gamemode-rs.exe
+UninstallDisplayIcon={app}\gamemode-gui.exe
 
 [Languages]
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "autostart"; Description: "Démarrer automatiquement gamemode-rs au démarrage de Windows (tâche planifiée administrateur)"
-Name: "startnow"; Description: "Lancer gamemode-rs en arrière-plan à la fin de l'installation"
+Name: "autostart"; Description: "Démarrer automatiquement gamemode-gui dans la zone de notification au démarrage de Windows (administrateur)"
+Name: "startnow"; Description: "Lancer gamemode-gui à la fin de l'installation"
+Name: "desktopicon"; Description: "Créer un raccourci sur le Bureau"; Flags: unchecked
 
 [Dirs]
 Name: "{app}"; Permissions: users-modify
 
 [Files]
 Source: "..\target\release\gamemode-rs.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\gamemode-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "register-startup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Statut gamemode-rs"; Filename: "cmd.exe"; Parameters: "/k """"{app}\gamemode-rs.exe"""" --status"; WorkingDir: "{app}"
+Name: "{group}\gamemode-rs"; Filename: "{app}\gamemode-gui.exe"; WorkingDir: "{app}"
+Name: "{group}\Statut CLI"; Filename: "cmd.exe"; Parameters: "/k """"{app}\gamemode-rs.exe"""" --status"; WorkingDir: "{app}"
 Name: "{group}\Simulation (dry-run)"; Filename: "cmd.exe"; Parameters: "/k """"{app}\gamemode-rs.exe"""" --dry-run --verbose"; WorkingDir: "{app}"
 Name: "{group}\Restaurer maintenant"; Filename: "cmd.exe"; Parameters: "/k """"{app}\gamemode-rs.exe"""" --restore"; WorkingDir: "{app}"
 Name: "{group}\Modifier config.json"; Filename: "notepad.exe"; Parameters: """{app}\config.json"""; WorkingDir: "{app}"
 Name: "{group}\Désinstaller gamemode-rs"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\gamemode-rs"; Filename: "{app}\gamemode-gui.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\gamemode-rs.exe"; Parameters: "--init-config"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; Check: not FileExists(ExpandConstant('{app}\config.json'))
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register-startup.ps1"" -Action Install -ExePath ""{app}\gamemode-rs.exe"""; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; Tasks: autostart
-Filename: "schtasks.exe"; Parameters: "/Run /TN ""gamemode-rs"""; Flags: runhidden nowait postinstall; Tasks: startnow and autostart; Description: "Démarrer gamemode-rs maintenant"
-Filename: "{app}\gamemode-rs.exe"; Parameters: "--watch --hidden"; WorkingDir: "{app}"; Flags: runhidden nowait postinstall; Tasks: startnow and not autostart; Description: "Démarrer gamemode-rs maintenant"
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register-startup.ps1"" -Action Install -ExePath ""{app}\gamemode-gui.exe"" -Arguments ""--minimized"""; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; Tasks: autostart
+Filename: "schtasks.exe"; Parameters: "/Run /TN ""gamemode-rs"""; Flags: runhidden nowait postinstall; Tasks: startnow and autostart; Description: "Lancer gamemode-gui en arrière-plan maintenant"
+Filename: "{app}\gamemode-gui.exe"; Parameters: ""; WorkingDir: "{app}"; Flags: nowait postinstall; Tasks: startnow and not autostart; Description: "Ouvrir gamemode-gui maintenant"
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register-startup.ps1"" -Action Uninstall"; RunOnceId: "RemoveStartupTask"; Flags: runhidden waituntilterminated
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""taskkill.exe /IM gamemode-rs.exe /T 2>$null; for ($i=0; $i -lt 10; $i++) {{ if (-not (Get-Process -Name gamemode-rs -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 300 }}; Stop-Process -Name gamemode-rs -Force -ErrorAction SilentlyContinue"""; RunOnceId: "StopGamemode"; Flags: runhidden waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""foreach ($n in 'gamemode-gui','gamemode-rs') {{ taskkill.exe /IM ""$n.exe"" /T 2>$null }}; for ($i=0; $i -lt 10; $i++) {{ if (-not (Get-Process -Name gamemode-gui,gamemode-rs -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 300 }}; Stop-Process -Name gamemode-gui,gamemode-rs -Force -ErrorAction SilentlyContinue"""; RunOnceId: "StopGamemode"; Flags: runhidden waituntilterminated
 Filename: "{app}\gamemode-rs.exe"; Parameters: "--restore"; WorkingDir: "{app}"; RunOnceId: "RestoreState"; Flags: runhidden waituntilterminated
 
 [Code]
@@ -63,7 +67,7 @@ var
   ResultCode: Integer;
 begin
   Exec('powershell.exe',
-    '-NoProfile -ExecutionPolicy Bypass -Command "taskkill.exe /IM gamemode-rs.exe /T 2>$null; for ($i=0; $i -lt 10; $i++) { if (-not (Get-Process -Name gamemode-rs -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 300 }; Stop-Process -Name gamemode-rs -Force -ErrorAction SilentlyContinue"',
+    '-NoProfile -ExecutionPolicy Bypass -Command "foreach ($n in ''gamemode-gui'',''gamemode-rs'') { taskkill.exe /IM "$n.exe" /T 2>$null }; for ($i=0; $i -lt 10; $i++) { if (-not (Get-Process -Name gamemode-gui,gamemode-rs -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 300 }; Stop-Process -Name gamemode-gui,gamemode-rs -Force -ErrorAction SilentlyContinue"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := '';
 end;
