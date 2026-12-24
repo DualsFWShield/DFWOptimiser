@@ -150,10 +150,26 @@ fn match_allowed_rule<'a>(
         .find(|rule| rule.enabled && safety::normalize_process_name(&rule.name) == normalized)
 }
 
+/// Indique si une application figure dans la liste « Ne pas relancer » des paramètres.
+pub fn is_relaunch_excluded(process_name: &str, config: &Config) -> bool {
+    let target = safety::normalize_process_name(process_name);
+    config
+        .relaunch_exclusions
+        .iter()
+        .any(|entry| safety::normalize_process_name(entry) == target)
+}
+
 /// Indique si une application fermée doit être relancée automatiquement à la restauration.
-/// `config.relaunch_all_closed_apps` agit comme interrupteur maître global.
+///
+/// `config.relaunch_all_closed_apps` (« Relancer auto à la fin ») agit comme interrupteur
+/// maître global : quand il est actif, toute application détectée ouverte avant la fermeture
+/// puis effectivement fermée est relancée, sauf si elle est listée dans
+/// `config.relaunch_exclusions`, ou si c'est une console / un helper système non relançable.
 pub fn should_relaunch_rule(rule: &ProcessRule, config: &Config) -> bool {
-    config.relaunch_all_closed_apps && rule.relaunch_on_exit
+    config.relaunch_all_closed_apps
+        && !safety::is_os_auto_respawn_helper(&rule.name)
+        && !safety::is_non_relaunchable_console_or_helper(&rule.name)
+        && !is_relaunch_excluded(&rule.name, config)
 }
 
 /// Retourne les PIDs racines d'un groupe de processus appartenant à la même application
@@ -993,8 +1009,14 @@ pub fn apply_optimization(
     let mut session = SessionState::new(reason);
     let elevated = win_utils::is_elevated();
 
-    // 1. Regroupement des processus cibles par application (sépare services Session 0 et apps bureau)
+    // 1. Snapshot AVANT fermeture : toutes les applications de bureau actuellement ouvertes.
+    // Seules celles effectivement fermées ci-dessous seront enregistrées pour relance.
     let running = detect::enumerate_processes().unwrap_or_default();
+    let open_apps_before_close: HashSet<String> = running
+        .iter()
+        .filter(|p| win_utils::query_process_session_id(p.pid) != Some(0))
+        .map(|p| safety::normalize_process_name(&p.name))
+        .collect();
     let service_pid_map = map_own_process_service_pids();
     let mut grouped_procs: HashMap<String, Vec<&RunningProcess>> = HashMap::new();
     let mut grouped_rules: HashMap<String, &ProcessRule> = HashMap::new();
@@ -1044,12 +1066,13 @@ pub fn apply_optimization(
             desktop_procs.push(p);
         }
 
-        if desktop_procs.is_empty() {
+        if desktop_procs.is_empty() || !open_apps_before_close.contains(&norm_name) {
             continue;
         }
 
         let root_pids = find_group_root_pids(&desktop_procs, &visible_pids);
-        let is_non_relaunchable = safety::is_non_relaunchable_console_or_helper(&display_name);
+        let is_non_relaunchable = safety::is_non_relaunchable_console_or_helper(&display_name)
+            || safety::is_os_auto_respawn_helper(&display_name);
 
         if should_relaunch_rule(rule, config) {
             if is_non_relaunchable {
@@ -1123,6 +1146,8 @@ pub fn apply_optimization(
         } else if config.relaunch_all_closed_apps && !is_non_relaunchable {
             non_relaunch_rules.insert(norm_name.clone());
         }
+        // (Les apps listées dans relaunch_exclusions sont volontairement absentes de
+        // session.relaunch_processes et signalées dans les notes de fin de session.)
 
         groups.push(TargetGroup {
             norm_name,
@@ -1146,7 +1171,7 @@ pub fn apply_optimization(
         .count();
     if skipped_relaunch_off > 0 {
         summary.notes.push(format!(
-            "{skipped_relaunch_off} app(s) fermée(s) ont « Relance » désactivé (cliquez sur « Toutes ✓ » dans Apps à fermer)."
+            "{skipped_relaunch_off} app(s) fermée(s) exclue(s) de la relance automatique (voir Paramètres → Ne pas relancer)."
         ));
     }
     for group in &groups {
@@ -1464,9 +1489,9 @@ mod tests {
     }
 
     #[test]
-    fn should_relaunch_rule_respects_global_and_per_rule_flags() {
+    fn should_relaunch_rule_relaunches_all_closed_apps_except_exclusions_and_helpers() {
         let mut cfg = Config::default();
-        let discord_no_relaunch = ProcessRule {
+        let discord = ProcessRule {
             name: "Discord.exe".to_string(),
             category: ResourceCategory::Gpu,
             enabled: true,
@@ -1474,17 +1499,46 @@ mod tests {
             relaunch_on_exit: false,
             note: String::new(),
         };
-        let mut discord_relaunch = discord_no_relaunch.clone();
-        discord_relaunch.relaunch_on_exit = true;
+        let helper = ProcessRule {
+            name: "python.exe".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: true,
+            force_kill: false,
+            relaunch_on_exit: true,
+            note: String::new(),
+        };
 
-        // Avec relaunch_all_closed_apps = true (défaut) : seul relaunch_on_exit = true est relancé
-        assert!(!should_relaunch_rule(&discord_no_relaunch, &cfg));
-        assert!(should_relaunch_rule(&discord_relaunch, &cfg));
+        // Interrupteur global ON : toute app fermée est relancée (même sans drapeau par règle)
+        assert!(should_relaunch_rule(&discord, &cfg));
 
-        // Interrupteur maître global OFF : aucune app n'est relancée même si relaunch_on_exit = true
+        // Exclusion explicite dans les paramètres (insensible à la casse / au chemin)
+        cfg.relaunch_exclusions.push(r"C:\Apps\DISCORD.EXE".to_string());
+        assert!(is_relaunch_excluded("discord", &cfg));
+        assert!(!should_relaunch_rule(&discord, &cfg));
+        // Les autres apps restent relancées
+        let spotify = cfg
+            .kill_processes
+            .iter()
+            .find(|r| r.name == "Spotify.exe")
+            .unwrap()
+            .clone();
+        assert!(should_relaunch_rule(&spotify, &cfg));
+
+        // Consoles / helpers / helpers auto-respawn : jamais relancés
+        assert!(!should_relaunch_rule(&helper, &cfg));
+        let widgets = cfg
+            .kill_processes
+            .iter()
+            .find(|r| r.name == "Widgets.exe")
+            .unwrap()
+            .clone();
+        assert!(!should_relaunch_rule(&widgets, &cfg));
+
+        // Interrupteur maître global OFF : aucune app n'est relancée
         cfg.relaunch_all_closed_apps = false;
-        assert!(!should_relaunch_rule(&discord_no_relaunch, &cfg));
-        assert!(!should_relaunch_rule(&discord_relaunch, &cfg));
+        cfg.relaunch_exclusions.clear();
+        assert!(!should_relaunch_rule(&discord, &cfg));
+        assert!(!should_relaunch_rule(&spotify, &cfg));
     }
 
     #[test]

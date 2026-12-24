@@ -27,25 +27,29 @@ pub enum UiAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Analyzer = 0,
-    KillList = 1,
-    MemoryCleaner = 2,
-    DiskCleaner = 3,
-    Network = 4,
-    Whitelist = 5,
-    Services = 6,
+    Dashboard = 0,
+    Analyzer = 1,
+    KillList = 2,
+    MemoryCleaner = 3,
+    DiskCleaner = 4,
+    Network = 5,
+    Whitelist = 6,
+    Services = 7,
+    Settings = 8,
 }
 
 impl Tab {
     fn from_index(i: usize) -> Self {
         match i {
-            1 => Tab::KillList,
-            2 => Tab::MemoryCleaner,
-            3 => Tab::DiskCleaner,
-            4 => Tab::Network,
-            5 => Tab::Whitelist,
-            6 => Tab::Services,
-            _ => Tab::Analyzer,
+            1 => Tab::Analyzer,
+            2 => Tab::KillList,
+            3 => Tab::MemoryCleaner,
+            4 => Tab::DiskCleaner,
+            5 => Tab::Network,
+            6 => Tab::Whitelist,
+            7 => Tab::Services,
+            8 => Tab::Settings,
+            _ => Tab::Dashboard,
         }
     }
 }
@@ -146,6 +150,7 @@ pub struct PeakApp {
     search_disk: String,
     new_whitelist: String,
     new_mem_exclusion: String,
+    new_relaunch_exclusion: String,
     pinned_order: Vec<String>,
     last_displayed_apps: Vec<AnalyzedApp>,
     pending_resort: bool,
@@ -182,6 +187,7 @@ impl PeakApp {
             search_disk: String::new(),
             new_whitelist: String::new(),
             new_mem_exclusion: String::new(),
+            new_relaunch_exclusion: String::new(),
             pinned_order: Vec::new(),
             last_displayed_apps: Vec::new(),
             pending_resort: true,
@@ -270,15 +276,11 @@ impl PeakApp {
         let cards_h = 88.0;
         self.draw_telemetry_cards(ui, snap, Rect::new(pad, cards_y, inner_w, cards_h));
 
-        // Bande 3 : Barre d'actions rapides
-        let cmd_y = cards_y + cards_h + gap;
-        let cmd_h = 36.0;
-        self.draw_command_bar(ui, snap, Rect::new(pad, cmd_y, inner_w, cmd_h), &mut actions);
-
-        // Bande 4 : Navigation 7 onglets
-        let tabs_y = cmd_y + cmd_h + gap;
+        // Bande 3 : Navigation 9 onglets (les actions rapides sont dans Paramètres)
+        let tabs_y = cards_y + cards_h + gap;
         let tabs_h = 38.0;
         let tab_labels = [
+            "Accueil".to_string(),
             "Analyse".to_string(),
             format!("Fermeture ({})", snap.config.kill_processes.len()),
             "RAM".to_string(),
@@ -286,6 +288,7 @@ impl PeakApp {
             "Réseau".to_string(),
             format!("Whitelist ({})", snap.config.whitelist_processes.len()),
             "Services".to_string(),
+            "Paramètres".to_string(),
         ];
         let tab_refs: Vec<&str> = tab_labels.iter().map(String::as_str).collect();
         let prev_tab = self.active_tab;
@@ -312,6 +315,7 @@ impl PeakApp {
         self.draw_panel_surface(ui, panel_r);
 
         match Tab::from_index(self.active_tab) {
+            Tab::Dashboard => self.draw_dashboard_tab(ui, snap, panel_r, &mut actions),
             Tab::Analyzer => self.draw_analyzer_tab(ui, snap, panel_r, &mut actions),
             Tab::KillList => self.draw_kill_list_tab(ui, snap, panel_r, &mut actions),
             Tab::MemoryCleaner => self.draw_memory_tab(ui, snap, panel_r, &mut actions),
@@ -319,6 +323,7 @@ impl PeakApp {
             Tab::Network => self.draw_network_tab(ui, snap, panel_r, &mut actions),
             Tab::Whitelist => self.draw_whitelist_tab(ui, snap, panel_r, &mut actions),
             Tab::Services => self.draw_services_tab(ui, snap, panel_r, &mut actions),
+            Tab::Settings => self.draw_settings_tab(ui, snap, panel_r, &mut actions),
         }
 
         self.draw_log_dock(ui, snap, log_r);
@@ -953,7 +958,184 @@ impl PeakApp {
         }
     }
 
-    // ---- Onglet 0 : Analyse temps réel ------------------------------------
+    // ---- Onglet 0 : Accueil (dashboard épuré) -----------------------------
+
+    fn draw_dashboard_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        snap: &UiSnapshot,
+        panel: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let theme = ui.theme().clone();
+        let inner = panel.shrink(16.0);
+
+        // Carte héros : état + gros bouton « Optimiser »
+        let hero_h = 156.0;
+        let hero_r = Rect::new(inner.x, inner.y, inner.w, hero_h);
+        ui.fill(hero_r, 14.0, theme.surface_alt);
+        ui.stroke(hero_r, 14.0, 1.0, theme.border);
+
+        let btn_w = (hero_r.w * 0.34).clamp(190.0, 300.0);
+        let btn_r = Rect::new(
+            hero_r.right() - btn_w - 20.0,
+            hero_r.center().y - 25.0,
+            btn_w,
+            50.0,
+        );
+        let btn_resp = ui.at(btn_r, |ui| {
+            Button::new("Optimiser")
+                .large()
+                .shine()
+                .pill()
+                .icon(Icon::Bolt)
+                .full_width()
+                .show(ui)
+        });
+        if btn_resp.clicked {
+            actions.push(UiAction::Command(WorkerCommand::OptimizeAll));
+        }
+        self.note_tip(
+            ui,
+            btn_r,
+            "dash_optimize",
+            "Optimiser en un clic",
+            "Ferme les apps armées, arrête les services cochés, passe en Performances élevées, purge la RAM et applique les optimisations réseau configurées.",
+        );
+
+        let text_w = (btn_r.x - hero_r.x - 40.0).max(160.0);
+        let (st_label, st_tone) = if snap.active {
+            ("Mode Jeu actif", Tone::Success)
+        } else if snap.watching {
+            ("Surveillance active", Tone::Accent)
+        } else {
+            ("En pause", Tone::Neutral)
+        };
+        let badge_w = measure(st_label, 12.0, Weight::Semibold) + 36.0;
+        ui.at(
+            Rect::new(hero_r.x + 20.0, hero_r.y + 18.0, badge_w, 24.0),
+            |ui| {
+                Badge::new(st_label).tone(st_tone).dot().show(ui);
+            },
+        );
+
+        let title = if snap.active {
+            "Votre PC est optimisé pour le jeu"
+        } else {
+            "Prêt à optimiser votre PC"
+        };
+        ui.text_in(
+            Rect::new(hero_r.x + 20.0, hero_r.y + 50.0, text_w, 30.0),
+            &ellipsize(title, 22.0, Weight::Semibold, text_w),
+            22.0,
+            Weight::Semibold,
+            theme.text,
+            Align::Left,
+        );
+        let game_line = format!("Détection : {}", snap.detected_game);
+        ui.text_in(
+            Rect::new(hero_r.x + 20.0, hero_r.y + 84.0, text_w, 18.0),
+            &ellipsize(&game_line, 12.5, Weight::Regular, text_w),
+            12.5,
+            Weight::Regular,
+            theme.text_dim,
+            Align::Left,
+        );
+        let relaunch_line = format!(
+            "Relance auto à la fin : {}  •  {} exclusion(s)",
+            if snap.config.relaunch_all_closed_apps {
+                "activée"
+            } else {
+                "désactivée"
+            },
+            snap.config.relaunch_exclusions.len()
+        );
+        ui.text_in(
+            Rect::new(hero_r.x + 20.0, hero_r.y + 106.0, text_w, 18.0),
+            &ellipsize(&relaunch_line, 12.0, Weight::Regular, text_w),
+            12.0,
+            Weight::Regular,
+            theme.text_faint,
+            Align::Left,
+        );
+
+        // 3 cartes de synthèse compactes
+        let cards_y = hero_r.bottom() + 12.0;
+        let gap = 12.0;
+        let cw = ((inner.w - gap * 2.0) / 3.0).max(120.0);
+        let cards_h = (inner.bottom() - cards_y).clamp(84.0, 104.0);
+
+        let apps_closed = snap.last_counts.processes_ram
+            + snap.last_counts.processes_cpu
+            + snap.last_counts.processes_gpu;
+        let apps_r = Rect::new(inner.x, cards_y, cw, cards_h);
+        self.paint_metric_card(
+            ui,
+            apps_r,
+            "APPS FERMÉES (DERNIÈRE SESSION)",
+            &format!("{apps_closed}"),
+            &format!(
+                "{} service(s) arrêté(s)",
+                snap.last_counts.services_stopped
+            ),
+            None,
+            if apps_closed > 0 { Tone::Success } else { Tone::Neutral },
+        );
+
+        let ram_freed_mb = snap
+            .last_memory_clean
+            .as_ref()
+            .map(|r| r.physical_freed_mb())
+            .or_else(|| snap.ram_freed_mb());
+        let (freed_txt, freed_tone) = match ram_freed_mb {
+            Some(v) if v > 0 => (format!("+{v} Mo"), Tone::Success),
+            Some(v) => (format!("{v} Mo"), Tone::Neutral),
+            None => ("—".to_string(), Tone::Neutral),
+        };
+        let freed_sub = match &snap.last_memory_clean {
+            Some(rep) => rep.reason.clone(),
+            None => "Aucun nettoyage encore".to_string(),
+        };
+        let freed_r = Rect::new(apps_r.right() + gap, cards_y, cw, cards_h);
+        self.paint_metric_card(
+            ui,
+            freed_r,
+            "RAM LIBÉRÉE",
+            &freed_txt,
+            &freed_sub,
+            None,
+            freed_tone,
+        );
+
+        let free_pct = 100u32.saturating_sub(snap.metrics.ram_load_percent as u32);
+        let free_r = Rect::new(freed_r.right() + gap, cards_y, cw, cards_h);
+        self.paint_metric_card(
+            ui,
+            free_r,
+            "RAM LIBRE",
+            &format!("{free_pct}%"),
+            &format!(
+                "{} Mo libres sur {} Mo",
+                snap.metrics.ram_free_mb, snap.metrics.ram_total_mb
+            ),
+            Some((free_pct as f32 / 100.0).clamp(0.0, 1.0)),
+            if free_pct < 20 { Tone::Warning } else { Tone::Accent },
+        );
+
+        let hint = "Activer / Restaurer / Nettoyer RAM / Dry-Run et les exclusions de relance sont dans l'onglet Paramètres.";
+        if inner.bottom() > cards_y + cards_h + 12.0 {
+            ui.text_in(
+                Rect::new(inner.x, cards_y + cards_h + 10.0, inner.w, 18.0),
+                &ellipsize(hint, 12.0, Weight::Regular, inner.w),
+                12.0,
+                Weight::Regular,
+                theme.text_faint,
+                Align::Left,
+            );
+        }
+    }
+
+    // ---- Onglet 1 : Analyse temps réel ------------------------------------
 
     fn draw_analyzer_tab(
         &mut self,
@@ -1294,7 +1476,10 @@ impl PeakApp {
             })
             .collect();
         let eligible_count = eligible_rules.len();
-        let armed_count = eligible_rules.iter().filter(|r| r.relaunch_on_exit).count();
+        let armed_count = eligible_rules
+            .iter()
+            .filter(|r| !optimizer::is_relaunch_excluded(&r.name, &snap.config))
+            .count();
 
         // En-tête : interrupteur global relance + Toutes + recherche
         let bar_r = Rect::new(inner.x, inner.y, inner.w, 38.0);
@@ -1313,7 +1498,7 @@ impl PeakApp {
             master_r,
             "kl_master",
             "Interrupteur global de relance",
-            "Si désactivé, aucune application fermée ne sera relancée à la fin du jeu. Si activé, les apps marquées « Relance » sont relancées (mode normal non-Admin, MSIX/Store et Squirrel).",
+            "Si désactivé, aucune application fermée ne sera relancée à la fin du jeu. Si activé, toutes les applications détectées ouvertes avant la fermeture puis fermées sont relancées, sauf celles exclues dans Paramètres → Ne pas relancer (mode normal non-Admin, MSIX/Store et Squirrel).",
         );
 
         let all_r = Rect::new(master_r.right() + 12.0, bar_r.y + 3.0, 96.0, 32.0);
@@ -1498,12 +1683,13 @@ impl PeakApp {
                                 "Exécutable console ou helper interne : la relance automatique est bloquée.".to_string(),
                             ));
                         } else {
-                            let rel_lbl = if will_rel {
-                                "Relance ON"
-                            } else if rule.relaunch_on_exit && !snap.config.relaunch_all_closed_apps {
+                            let excluded = optimizer::is_relaunch_excluded(&rule.name, &snap.config);
+                            let rel_lbl = if !snap.config.relaunch_all_closed_apps {
                                 "Global OFF"
+                            } else if excluded {
+                                "Exclu relance"
                             } else {
-                                "Relance OFF"
+                                "Relance ON"
                             };
                             let rel_resp = ui.at(rel_r, |ui| {
                                 Button::new(rel_lbl)
@@ -1526,9 +1712,9 @@ impl PeakApp {
                                 if !snap.config.relaunch_all_closed_apps {
                                     "Attention : l'interrupteur global est OFF, aucune app ne sera relancée."
                                 } else if will_rel {
-                                    "Cette app sera relancée automatiquement en mode normal non-Admin."
+                                    "Cette app sera relancée automatiquement en mode normal non-Admin. Cliquez pour l'exclure."
                                 } else {
-                                    "Ne sera pas relancée à la fin du jeu."
+                                    "Exclue de la relance (Paramètres → Ne pas relancer). Cliquez pour la relancer à la fin du jeu."
                                 }
                                 .to_string(),
                             ));
@@ -1790,47 +1976,58 @@ impl PeakApp {
 
                             ui.divider();
 
-                            let interval_lbl = match mc.auto_clean_interval_mins {
-                                0 => "Période : OFF".to_string(),
-                                m if m >= 60 && m % 60 == 0 => format!("Période : {} h", m / 60),
-                                m => format!("Période : {m} min"),
+                            ui.caption("Optimisation RAM périodique en arrière-plan (fenêtre réduite au tray incluse) :");
+                            let interval = mc.auto_clean_interval_mins;
+                            let thresh = mc.auto_clean_below_free_percent;
+                            let interval_lbl = match interval {
+                                0 => "Désactivé".to_string(),
+                                m if m >= 60 && m % 60 == 0 => format!("{} h", m / 60),
+                                m => format!("{m} min"),
                             };
-                            let thresh_lbl = if mc.auto_clean_below_free_percent == 0 {
-                                "Seuil libre : OFF".to_string()
+                            let thresh_lbl = if thresh == 0 {
+                                "Désactivé".to_string()
                             } else {
-                                format!("Si libre < {}%", mc.auto_clean_below_free_percent)
+                                format!("< {thresh}% libre")
                             };
-                            let half = ((ui.available_width() - 10.0) * 0.5).max(110.0);
+                            let half = ((ui.available_width() - 10.0) * 0.5).max(120.0);
                             ui.row(|ui| {
+                                // Toutes les X minutes
                                 ui.column(half, |ui| {
-                                    if Button::new(&interval_lbl)
-                                        .small()
-                                        .style(if mc.auto_clean_interval_mins > 0 {
-                                            ButtonStyle::Primary
-                                        } else {
-                                            ButtonStyle::Secondary
-                                        })
-                                        .full_width()
-                                        .show(ui)
-                                        .clicked
-                                    {
-                                        actions.push(UiAction::Command(WorkerCommand::CycleAutoCleanInterval));
-                                    }
+                                    ui.caption("Toutes les X minutes");
+                                    ui.row(|ui| {
+                                        if Button::new("-").small().show(ui).clicked && interval > 0 {
+                                            let next = interval.saturating_sub(15).min(1440);
+                                            actions.push(UiAction::Command(
+                                                WorkerCommand::SetAutoCleanInterval(next),
+                                            ));
+                                        }
+                                        ui.label(&interval_lbl);
+                                        if Button::new("+").small().show(ui).clicked && interval < 1440 {
+                                            let next = (interval + 15).min(1440);
+                                            actions.push(UiAction::Command(
+                                                WorkerCommand::SetAutoCleanInterval(next),
+                                            ));
+                                        }
+                                    });
                                 });
+                                // Dès qu'il reste moins de X% de RAM libre
                                 ui.column(half, |ui| {
-                                    if Button::new(&thresh_lbl)
-                                        .small()
-                                        .style(if mc.auto_clean_below_free_percent > 0 {
-                                            ButtonStyle::Primary
-                                        } else {
-                                            ButtonStyle::Secondary
-                                        })
-                                        .full_width()
-                                        .show(ui)
-                                        .clicked
-                                    {
-                                        actions.push(UiAction::Command(WorkerCommand::CycleAutoCleanBelowPercent));
-                                    }
+                                    ui.caption("Dès qu'il reste moins de X%");
+                                    ui.row(|ui| {
+                                        if Button::new("-").small().show(ui).clicked && thresh > 0 {
+                                            let next = thresh.saturating_sub(5);
+                                            actions.push(UiAction::Command(
+                                                WorkerCommand::SetAutoCleanBelowPercent(next),
+                                            ));
+                                        }
+                                        ui.label(&thresh_lbl);
+                                        if Button::new("+").small().show(ui).clicked && thresh < 95 {
+                                            let next = (thresh + 5).min(95);
+                                            actions.push(UiAction::Command(
+                                                WorkerCommand::SetAutoCleanBelowPercent(next),
+                                            ));
+                                        }
+                                    });
                                 });
                             });
                         });
@@ -2823,6 +3020,118 @@ impl PeakApp {
         }
     }
 
+    // ---- Onglet 8 : Paramètres --------------------------------------------
+
+    fn draw_settings_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        snap: &UiSnapshot,
+        panel: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let theme = ui.theme().clone();
+        let inner = panel.shrink(14.0);
+
+        ui.at(inner, |ui| {
+            ui.scroll(inner.h, false, |ui| {
+                // Actions rapides (ex-barre de commandes)
+                ui.card(|ui| {
+                    ui.paragraph(
+                        "Actions rapides",
+                        14.0,
+                        Weight::Semibold,
+                        theme.text,
+                        Align::Left,
+                    );
+                    ui.caption(
+                        "Surveillance, activation, restauration, nettoyage RAM, simulation et configuration.",
+                    );
+                    let area = ui.allocate(vec2(ui.available_width(), 44.0));
+                    self.draw_command_bar(ui, snap, area, actions);
+                });
+
+                // Relance automatique de fin de session
+                ui.card(|ui| {
+                    ui.paragraph(
+                        "Relance automatique à la fin",
+                        14.0,
+                        Weight::Semibold,
+                        theme.text,
+                        Align::Left,
+                    );
+                    let mut master = snap.config.relaunch_all_closed_apps;
+                    let r = Toggle::new(&mut master)
+                        .label("Relancer auto à la fin")
+                        .spread()
+                        .show(ui);
+                    if r.changed {
+                        actions.push(UiAction::Command(WorkerCommand::ToggleAutoRelaunchAll));
+                    }
+                    ui.caption(
+                        "À l'ouverture d'un jeu, toutes les apps ouvertes sont mémorisées avant la fermeture. À la fin de la session, seules celles réellement fermées sont relancées, sauf celles listées ci-dessous.",
+                    );
+
+                    ui.divider();
+
+                    ui.paragraph(
+                        &format!(
+                            "Ne pas relancer ces applications ({})",
+                            snap.config.relaunch_exclusions.len()
+                        ),
+                        13.5,
+                        Weight::Semibold,
+                        theme.text,
+                        Align::Left,
+                    );
+                    let input_w = (ui.available_width() - 96.0).max(100.0);
+                    let mut add_submitted = false;
+                    ui.row(|ui| {
+                        let tf = TextField::new(&mut self.new_relaunch_exclusion)
+                            .placeholder("Ex: Discord.exe")
+                            .width(input_w)
+                            .show(ui);
+                        add_submitted |= tf.clicked;
+                        if Button::new("Ajouter").small().show(ui).clicked {
+                            add_submitted = true;
+                        }
+                    });
+                    if add_submitted && !self.new_relaunch_exclusion.trim().is_empty() {
+                        let name = self.new_relaunch_exclusion.trim().to_string();
+                        self.new_relaunch_exclusion.clear();
+                        actions.push(UiAction::Command(WorkerCommand::AddRelaunchExclusion(name)));
+                    }
+
+                    if snap.config.relaunch_exclusions.is_empty() {
+                        ui.caption(
+                            "Aucune exclusion : toutes les applications fermées seront relancées.",
+                        );
+                    } else {
+                        for ex in &snap.config.relaunch_exclusions {
+                            ui.keyed(ex, |ui| {
+                                let label_w = (ui.available_width() - 40.0).max(80.0);
+                                ui.row(|ui| {
+                                    ui.column(label_w, |ui| {
+                                        ui.label(ex);
+                                    });
+                                    if IconButton::new(Icon::Close)
+                                        .style(ButtonStyle::Danger)
+                                        .size(28.0)
+                                        .show(ui)
+                                        .clicked
+                                    {
+                                        actions.push(UiAction::Command(
+                                            WorkerCommand::RemoveRelaunchExclusion(ex.clone()),
+                                        ));
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
+            });
+        });
+    }
+
     // ---- Journal d'activité -----------------------------------------------
 
     fn draw_log_dock(&mut self, ui: &mut Ui<'_>, snap: &UiSnapshot, rect: Rect) {
@@ -3308,13 +3617,13 @@ mod tests {
     }
 
     #[test]
-    fn renders_all_seven_tabs_dark_and_light_without_panic() {
+    fn renders_all_nine_tabs_dark_and_light_without_panic() {
         let snap = sample_snapshot();
         for dark in [true, false] {
             let mut app = PeakApp::new();
             app.dark = dark;
             let mut rt = Runtime::new(dfw_theme(dark, false));
-            for tab in 0..7 {
+            for tab in 0..9 {
                 app.active_tab = tab;
                 let out = rt.frame(1180.0, 800.0, 1.0, 0.016, |ui| {
                     let _ = app.build(ui, &snap);
@@ -3333,18 +3642,22 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Génère les captures PNG des onglets peak-rust dans scratch/ pour inspection visuelle"]
+    #[ignore = "Génère les captures PNG des onglets peak-rust dans artifacts/ui_preview/ pour inspection visuelle"]
     fn render_ui_preview_pngs() {
-        let out_dir = r"C:\Users\noah\.gemini\antigravity\brain\429c2797-72b4-42df-a422-2fab34e3c33d\scratch";
-        std::fs::create_dir_all(out_dir).expect("create scratch dir");
+        let out_dir = "artifacts/ui_preview";
+        std::fs::create_dir_all(out_dir).expect("create artifacts dir");
         let snap = sample_snapshot();
 
         let cases = [
-            (true, 0, "ui_dark_analyzer.png"),
-            (true, 2, "ui_dark_ram.png"),
-            (true, 3, "ui_dark_disk.png"),
-            (true, 4, "ui_dark_network.png"),
-            (false, 0, "ui_light_analyzer.png"),
+            (true, 0, "ui_dark_dashboard.png"),
+            (true, 1, "ui_dark_analyzer.png"),
+            (true, 2, "ui_dark_kill_list.png"),
+            (true, 3, "ui_dark_ram.png"),
+            (true, 4, "ui_dark_disk.png"),
+            (true, 5, "ui_dark_network.png"),
+            (true, 8, "ui_dark_settings.png"),
+            (false, 0, "ui_light_dashboard.png"),
+            (false, 8, "ui_light_settings.png"),
         ];
         for (dark, tab, filename) in cases {
             let mut app = PeakApp::new();

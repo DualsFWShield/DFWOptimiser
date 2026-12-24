@@ -32,12 +32,15 @@ pub enum WorkerCommand {
     SetWatching(bool),
     ActivateNow,
     RestoreNow,
+    OptimizeAll,
     RunDryRun,
     ToggleProcess(usize),
     ToggleForceKill(usize),
     ToggleRelaunch(usize),
     ToggleAutoRelaunchAll,
     SetAllRelaunch(bool),
+    AddRelaunchExclusion(String),
+    RemoveRelaunchExclusion(String),
     RemoveKillProcess(usize),
     ToggleKillByName {
         name: String,
@@ -57,6 +60,8 @@ pub enum WorkerCommand {
     ToggleCleanWhileGaming,
     CycleAutoCleanInterval,
     CycleAutoCleanBelowPercent,
+    SetAutoCleanInterval(u32),
+    SetAutoCleanBelowPercent(u8),
     ToggleMemoryHotkey,
     ToggleMemoryNotifications,
     ToggleProtectGamesInCleaner,
@@ -343,21 +348,44 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             let Some(rule) = cfg.kill_processes.get_mut(*idx) else {
                 return Ok(None);
             };
-            rule.relaunch_on_exit = !rule.relaunch_on_exit;
-            Ok(Some(format!(
-                "Processus '{}' relance à la fin : {}",
-                rule.name,
-                if rule.relaunch_on_exit { "oui" } else { "non" }
-            )))
+            if safety::is_os_auto_respawn_helper(&rule.name)
+                || safety::is_non_relaunchable_console_or_helper(&rule.name)
+            {
+                return Err(format!(
+                    "'{}' est une console/helper système : relance automatique impossible.",
+                    rule.name
+                ));
+            }
+            let norm = safety::normalize_process_name(&rule.name);
+            let was_excluded = cfg
+                .relaunch_exclusions
+                .iter()
+                .any(|e| safety::normalize_process_name(e) == norm);
+            if was_excluded {
+                cfg.relaunch_exclusions
+                    .retain(|e| safety::normalize_process_name(e) != norm);
+                rule.relaunch_on_exit = true;
+                Ok(Some(format!(
+                    "Processus '{}' : relancé automatiquement à la fin du jeu.",
+                    rule.name
+                )))
+            } else {
+                cfg.relaunch_exclusions.push(rule.name.clone());
+                rule.relaunch_on_exit = false;
+                Ok(Some(format!(
+                    "Processus '{}' : ne sera PAS relancé à la fin du jeu (exclusion ajoutée).",
+                    rule.name
+                )))
+            }
         }
         WorkerCommand::ToggleAutoRelaunchAll => {
             cfg.relaunch_all_closed_apps = !cfg.relaunch_all_closed_apps;
             Ok(Some(format!(
-                "Relance automatique globale : {}",
+                "Relancer auto à la fin : {}",
                 if cfg.relaunch_all_closed_apps {
-                    "activée (seules les apps marquées Relance ✓)"
+                    "activé (toutes les apps fermées sont relancées sauf exclusions)"
                 } else {
-                    "désactivée (aucune app ne sera relancée)"
+                    "désactivé (aucune app ne sera relancée)"
                 }
             )))
         }
@@ -365,6 +393,9 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             let mut count = 0usize;
             if *enable {
                 cfg.relaunch_all_closed_apps = true;
+                cfg.relaunch_exclusions.clear();
+            } else {
+                cfg.relaunch_all_closed_apps = false;
             }
             for rule in &mut cfg.kill_processes {
                 let eligible = !safety::is_os_auto_respawn_helper(&rule.name)
@@ -377,10 +408,50 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                 }
             }
             Ok(Some(if *enable {
-                format!("Relance activée sur {count} application(s) de bureau (consoles/helpers exclus).")
+                format!("Relance automatique activée sur {count} application(s) de bureau (consoles/helpers exclus).")
             } else {
-                "Relance individuelle désactivée sur toutes les applications.".to_string()
+                "Relance automatique désactivée sur toutes les applications.".to_string()
             }))
+        }
+        WorkerCommand::AddRelaunchExclusion(name) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err("Nom de processus vide.".to_string());
+            }
+            let norm = safety::normalize_process_name(trimmed);
+            if !cfg
+                .relaunch_exclusions
+                .iter()
+                .any(|e| safety::normalize_process_name(e) == norm)
+            {
+                cfg.relaunch_exclusions.push(trimmed.to_string());
+            }
+            for rule in &mut cfg.kill_processes {
+                if safety::normalize_process_name(&rule.name) == norm {
+                    rule.relaunch_on_exit = false;
+                }
+            }
+            Ok(Some(format!(
+                "'{trimmed}' ne sera pas relancé à la fin du jeu."
+            )))
+        }
+        WorkerCommand::RemoveRelaunchExclusion(name) => {
+            let norm = safety::normalize_process_name(name);
+            let before = cfg.relaunch_exclusions.len();
+            cfg.relaunch_exclusions
+                .retain(|e| safety::normalize_process_name(e) != norm);
+            for rule in &mut cfg.kill_processes {
+                if safety::normalize_process_name(&rule.name) == norm {
+                    rule.relaunch_on_exit = true;
+                }
+            }
+            if cfg.relaunch_exclusions.len() < before {
+                Ok(Some(format!(
+                    "'{name}' sera de nouveau relancé à la fin du jeu."
+                )))
+            } else {
+                Ok(None)
+            }
         }
         WorkerCommand::RemoveKillProcess(idx) => {
             if *idx >= cfg.kill_processes.len() {
@@ -582,6 +653,24 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                 "Nettoyage RAM sur seuil libre : désactivé.".to_string()
             } else {
                 format!("Nettoyage RAM auto si RAM libre < {next}%.")
+            }))
+        }
+        WorkerCommand::SetAutoCleanInterval(mins) => {
+            let clamped = (*mins).min(1440);
+            cfg.memory_cleaner.auto_clean_interval_mins = clamped;
+            Ok(Some(if clamped == 0 {
+                "Nettoyage RAM périodique (arrière-plan) : désactivé.".to_string()
+            } else {
+                format!("Nettoyage RAM périodique (arrière-plan) : toutes les {clamped} min.")
+            }))
+        }
+        WorkerCommand::SetAutoCleanBelowPercent(percent) => {
+            let clamped = (*percent).min(95);
+            cfg.memory_cleaner.auto_clean_below_free_percent = clamped;
+            Ok(Some(if clamped == 0 {
+                "Nettoyage RAM sur seuil libre : désactivé.".to_string()
+            } else {
+                format!("Nettoyage RAM auto (arrière-plan) dès qu'il reste moins de {clamped}% de RAM libre.")
             }))
         }
         WorkerCommand::ToggleMemoryHotkey => {
@@ -855,6 +944,44 @@ fn run_activation(
             });
         }
     }
+}
+
+/// Optimisation complète en un clic : fermeture des apps armées, services, plan
+/// d'alimentation, purge RAM forcée puis optimisation réseau (avec runtime sniffer/relais).
+fn run_optimize_all(
+    cfg: &Config,
+    state_path: &Path,
+    net_runtime: &Arc<Mutex<NetworkRuntime>>,
+    shared: &Arc<Mutex<UiSnapshot>>,
+    notify: &Arc<dyn Fn() + Send + Sync + 'static>,
+) {
+    // 1. Optimisation de session : force le nettoyage RAM et laisse le réseau à l'étape 2
+    //    (pour installer le runtime réseau et éviter une double application).
+    let mut session_cfg = cfg.clone();
+    session_cfg.memory_cleaner.clean_on_game_start = true;
+    session_cfg.network.optimize_on_game_start = false;
+    run_activation(
+        &session_cfg,
+        state_path,
+        "optimisation complète (GUI)",
+        shared,
+        notify.as_ref(),
+    );
+
+    // 2. Optimisation réseau complète en arrière-plan (Nagle, MMCSS, QoS, DNS, MTU, routes...)
+    spawn_network_apply(
+        cfg.clone(),
+        state_path.to_path_buf(),
+        Arc::clone(net_runtime),
+        Arc::clone(shared),
+        Arc::clone(notify),
+    );
+
+    update_and_notify(shared, notify.as_ref(), |s| {
+        s.push_log(
+            "[OPTIMISER] Optimisation complète lancée : apps, services, alimentation, RAM et réseau.",
+        );
+    });
 }
 
 fn run_restore(
@@ -1405,6 +1532,7 @@ fn worker_loop(
         active_config.stop_grace_secs,
     );
     let mut last_auto_clean_interval = Instant::now();
+    let mut last_interval_setting = active_config.memory_cleaner.auto_clean_interval_mins;
     let mut last_auto_clean_low_ram: Option<Instant> = None;
     let mut last_in_game_standby_clean: Option<Instant> = None;
     let mut last_cleaned_game_key: Option<String> = None;
@@ -1586,6 +1714,20 @@ fn worker_loop(
                         s.analyzed_apps = refreshed;
                     });
                 }
+                WorkerCommand::OptimizeAll => {
+                    run_optimize_all(
+                        &active_config,
+                        &opts.state_path,
+                        &net_runtime,
+                        &shared,
+                        &notify,
+                    );
+                    manual_active = true;
+                    let refreshed = analyzer.sample(&active_config);
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.analyzed_apps = refreshed;
+                    });
+                }
                 WorkerCommand::RestoreNow => {
                     if let Ok(mut rt) = net_runtime.lock() {
                         rt.stop_all();
@@ -1630,6 +1772,8 @@ fn worker_loop(
                 | WorkerCommand::ToggleRelaunch(_)
                 | WorkerCommand::ToggleAutoRelaunchAll
                 | WorkerCommand::SetAllRelaunch(_)
+                | WorkerCommand::AddRelaunchExclusion(_)
+                | WorkerCommand::RemoveRelaunchExclusion(_)
                 | WorkerCommand::RemoveKillProcess(_)
                 | WorkerCommand::ToggleKillByName { .. }
                 | WorkerCommand::AddToWhitelist { .. }
@@ -1641,6 +1785,8 @@ fn worker_loop(
                 | WorkerCommand::ToggleCleanWhileGaming
                 | WorkerCommand::CycleAutoCleanInterval
                 | WorkerCommand::CycleAutoCleanBelowPercent
+                | WorkerCommand::SetAutoCleanInterval(_)
+                | WorkerCommand::SetAutoCleanBelowPercent(_)
                 | WorkerCommand::ToggleMemoryHotkey
                 | WorkerCommand::ToggleMemoryNotifications
                 | WorkerCommand::ToggleProtectGamesInCleaner
@@ -1817,6 +1963,11 @@ fn worker_loop(
                         last_in_game_standby_clean = Some(now);
                     } else {
                         let interval_mins = active_config.memory_cleaner.auto_clean_interval_mins;
+                        if interval_mins != last_interval_setting {
+                            // Réglage modifié : on repart d'un cycle complet.
+                            last_interval_setting = interval_mins;
+                            last_auto_clean_interval = now;
+                        }
                         if interval_mins > 0
                             && now.saturating_duration_since(last_auto_clean_interval)
                                 >= Duration::from_secs(interval_mins as u64 * 60)
@@ -2016,6 +2167,55 @@ mod tests {
             .find(|r| r.name == "python.exe")
             .unwrap()
             .relaunch_on_exit);
+
+        // Exclusions de relance (Paramètres → Ne pas relancer)
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::AddRelaunchExclusion("Discord.exe".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(optimizer::is_relaunch_excluded("discord", &cfg));
+        assert!(!cfg
+            .kill_processes
+            .iter()
+            .find(|r| r.name == "Discord.exe")
+            .unwrap()
+            .relaunch_on_exit);
+        // "Toutes ✓" remet toutes les apps relançables (vide les exclusions)
+        apply_config_command(&mut cfg, &WorkerCommand::SetAllRelaunch(true))
+            .unwrap()
+            .unwrap();
+        assert!(cfg.relaunch_exclusions.is_empty());
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::AddRelaunchExclusion("Discord.exe".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::RemoveRelaunchExclusion("discord".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!optimizer::is_relaunch_excluded("Discord.exe", &cfg));
+
+        // Réglages RAM périodique directs (X minutes / X% libre)
+        apply_config_command(&mut cfg, &WorkerCommand::SetAutoCleanInterval(45))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.memory_cleaner.auto_clean_interval_mins, 45);
+        apply_config_command(&mut cfg, &WorkerCommand::SetAutoCleanBelowPercent(12))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.memory_cleaner.auto_clean_below_free_percent, 12);
+        apply_config_command(&mut cfg, &WorkerCommand::SetAutoCleanInterval(0))
+            .unwrap()
+            .unwrap();
+        apply_config_command(&mut cfg, &WorkerCommand::SetAutoCleanBelowPercent(0))
+            .unwrap()
+            .unwrap();
 
         // Service & plan d'alimentation
         assert!(cfg.stop_services[0].enabled);

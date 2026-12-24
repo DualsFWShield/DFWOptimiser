@@ -77,6 +77,9 @@ pub struct Config {
     pub game_power_plan_guid: String,
     #[serde(default = "default_true")]
     pub relaunch_all_closed_apps: bool,
+    /// Applications explicitement exclues de la relance automatique de fin de session.
+    #[serde(default)]
+    pub relaunch_exclusions: Vec<String>,
     #[serde(default)]
     pub kill_processes: Vec<ProcessRule>,
     #[serde(default)]
@@ -126,6 +129,7 @@ impl Default for Config {
             manage_power_plan: true,
             game_power_plan_guid: default_power_plan_guid(),
             relaunch_all_closed_apps: true,
+            relaunch_exclusions: Vec::new(),
             kill_processes: vec![
                 // Activés par défaut (faible risque, utiles à fermer en jeu)
                 ProcessRule {
@@ -328,6 +332,12 @@ impl Config {
         for whitelisted in &self.whitelist_processes {
             if whitelisted.trim().is_empty() {
                 errors.push("whitelist_processes contient une entrée vide.".to_string());
+            }
+        }
+
+        for excluded in &self.relaunch_exclusions {
+            if excluded.trim().is_empty() {
+                errors.push("relaunch_exclusions contient une entrée vide.".to_string());
             }
         }
 
@@ -652,6 +662,7 @@ mod tests {
         }"#;
         let parsed: Config = serde_json::from_str(legacy_json).unwrap();
         assert!(parsed.whitelist_processes.is_empty());
+        assert!(parsed.relaunch_exclusions.is_empty());
         assert!(parsed.detect_known_games);
         assert!(parsed.detect_fullscreen_d3d);
         assert!(parsed.memory_cleaner.clean_on_game_start);
@@ -674,7 +685,9 @@ mod tests {
 
         cfg.memory_cleaner.auto_clean_below_free_percent = 99;
         cfg.memory_cleaner.excluded_processes.push("  ".to_string());
+        cfg.relaunch_exclusions.push("  ".to_string());
         let errs = cfg.validate().unwrap_err();
-        assert_eq!(errs.len(), 2);
+        assert_eq!(errs.len(), 3);
+        assert!(errs.iter().any(|e| e.contains("relaunch_exclusions")));
     }
 }
