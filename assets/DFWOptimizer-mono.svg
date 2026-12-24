@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"
+     role="img" aria-labelledby="title">
+  <title id="title">DFWOptimizer monochrome mark</title>
+  <g id="mark" fill="currentColor" fill-rule="evenodd">
+    <path d="M181.5 68.2 L172.0 51.8 L84.0 51.8 L40.0 128.0 L84.0 204.2 L172.0 204.2 L216.0 128.0 L206.5 111.5 L178.0 128.0 L153.0 171.3 L103.0 171.3 L78.0 128.0 L103.0 84.7 L153.0 84.7 Z"/>
+    <polygon points="207.7,82.0 102.2,123.3 122.8,131.0 119.2,152.7"/>
+  </g>
+</svg>

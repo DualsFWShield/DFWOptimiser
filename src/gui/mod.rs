@@ -1,10 +1,12 @@
-//! Interface graphique native ultra-légère (`windows-sys` GDI/DWM/Shell, sans WebView2 ni Electron).
+//! Interface graphique moderne (`peak-rust` liquid glass) hébergée dans une fenêtre Win32 native
+//! ultra-légère (sans WebView2 ni Electron, zéro surcoût VRAM).
 
 pub mod controller;
 pub mod icon;
+pub mod peak_ui;
 
 #[cfg(windows)]
-mod win32_ui;
+mod host;
 
 use std::path::PathBuf;
 
@@ -19,10 +21,10 @@ pub struct GuiOptions {
 /// Démarre l'interface graphique native sous Windows.
 #[cfg(windows)]
 pub fn run(opts: GuiOptions) -> Result<(), String> {
-    win32_ui::run(opts)
+    host::run(opts)
 }
 
 #[cfg(not(windows))]
 pub fn run(_opts: GuiOptions) -> Result<(), String> {
-    Err("L'interface graphique native DFWOptimizer est disponible uniquement sous Windows.".to_string())
+    Err("L'interface graphique DFWOptimizer est disponible uniquement sous Windows.".to_string())
 }

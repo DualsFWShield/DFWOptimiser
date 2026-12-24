@@ -1,18 +1,22 @@
 # DFWOptimizer
 
 <p align="center">
-  <strong>Optimiseur système, nettoyeur RAM et nettoyeur disque tout-en-un pour Windows 11 — 100 % Rust natif, sans Electron ni WebView2, moins de 1 Mo par binaire.</strong>
+  <img src="./assets/DFWOptimizer.svg" width="88" height="88" alt="DFWOptimizer logo" />
+</p>
+
+<p align="center">
+  <strong>Optimiseur système, nettoyeur RAM, nettoyeur disque et optimiseur réseau tout-en-un pour Windows 11 — 100 % Rust natif, sans Electron ni WebView2.</strong>
 </p>
 
 <p align="center">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square" />
   <img alt="Language" src="https://img.shields.io/badge/written%20in-Rust-DEA584?style=flat-square" />
-  <img alt="UI" src="https://img.shields.io/badge/UI-Native%20Win32%20GDI-22C55E?style=flat-square" />
+  <img alt="UI" src="https://img.shields.io/badge/UI-peak--rust%20%2B%20Win32-38BDF8?style=flat-square" />
   <img alt="Telemetry" src="https://img.shields.io/badge/telemetry-None-111827?style=flat-square" />
 </p>
 
 DFWOptimizer est composé de **deux binaires natifs** partageant le même cœur sécurisé :
-- **`DFWOptimizer.exe`** — interface graphique native Win32 (GDI double-buffered, DWM Dark Mode, System Tray, info-bulles au survol).
+- **`DFWOptimizer.exe`** — interface graphique moderne propulsée par **`peak-rust`** (en-tête liquid glass, thème sombre/clair, typographie Inter, logo vectoriel « Precision Apex Core », info-bulles multi-lignes, toasts, System Tray Win32).
 - **`DFWOptimizer-cli.exe`** — outil en ligne de commande portable et scriptable.
 
 ---
@@ -29,7 +33,7 @@ DFWOptimizer est composé de **deux binaires natifs** partageant le même cœur 
 | **Services & Plan d'alimentation (`Services & Alim.`)** | Arrête temporairement les services Windows non essentiels (`DiagTrack`, `MapsBroker`, `WSearch`, `SysMain`, `Spooler` optionnel) **sans jamais modifier leur `StartType`**, et bascule vers *Performances élevées* puis restaure automatiquement le plan d'origine à la fermeture du jeu. |
 | **Réseau & Ping (`Réseau & Ping`)** | Portage **100 % Rust** d'*AetherRoute V7* et *NGXSMK GameNet Optimizer*. Diagnostic natif Win32 (`GetAdaptersAddresses`, `IcmpSendEcho`/`IcmpSendEcho2Ex`, découverte Path MTU DF) indépendant de la langue. Optimisations réversibles : **Nagle** (`TcpAckFrequency`, `TCPNoDelay`), **MMCSS** (`NetworkThrottlingIndex`, `SystemResponsiveness`), **QoS DSCP 46** pour les jeux UDP, **bascule DNS** (Cloudflare, Google, Quad9, OpenDNS), économie d'énergie NIC, LSO IPv4, WLAN autoconfig, **MTU**. Modes de routage **Split Route** (pré-routage des 12 CIDRs Riot Direct + sniffer UDP passif `GetExtendedUdpTable`, zéro `OpenProcess`), **Wi-Fi Only** (avec **relais transparent DNS/TLS** WinHTTP WSS dual Render/Cloudflare, clé chiffrée **DPAPI**, proxy HTTP Windows intact) et **Ethernet/USB Only**. |
 | **Rollback atomique (`state.json`)** | Enregistre de façon atomique (fichier temporaire + `sync_all` + `rename`) chaque modification *avant* exécution (services, plan d'alim, relances, routes IPv4, DNS, pare-feu, QoS, Nagle, MMCSS, MTU, WLAN). En cas de crash ou redémarrage forcé, l'état précédent est restauré automatiquement au lancement suivant ou via `--restore`. |
-| **System Tray & mode silencieux** | Fermer la fenêtre réduit l'app dans la zone de notification (`--minimized`). Icône bouclier bleue (veille) / verte (mode jeu actif). Clic molette : nettoyage RAM rapide. Clic droit : pilotage complet ou quitter en restaurant. |
+| **System Tray & mode silencieux** | Fermer la fenêtre réduit l'app dans la zone de notification (`--minimized`). Logo vectoriel bleu/cyan (veille) / vert (mode jeu actif). Clic molette : nettoyage RAM rapide. Clic droit : pilotage complet ou quitter en restaurant. |
 
 ---
 
@@ -41,17 +45,17 @@ Mesures relevées localement sur la machine de test (**AMD Ryzen 5 5500 — 12 t
 
 | Métrique | Valeur mesurée |
 |---|---|
-| Taille `DFWOptimizer.exe` (GUI) | **1 145 344 o (~1,09 Mio)** |
-| Taille `DFWOptimizer-cli.exe` (CLI) | **1 205 248 o (~1,15 Mio)** |
-| RAM privée en veille (`--minimized`) | **12,2 Mo** *(mesuré avant ajout du module Réseau)* |
-| Working Set en veille (`--minimized`) | **23,0 – 23,25 Mo** *(mesuré avant ajout du module Réseau)* |
-| CPU moyen en veille (sur 5 s, 12 cœurs logiques) | **0,078 %** *(mesuré avant ajout du module Réseau)* |
-| Threads / Handles | **5 threads / 250 handles** *(mesuré avant ajout du module Réseau)* |
-| VRAM dédiée | **Non mesuré par compteur isolé** (rendu GDI logiciel pur : pas d'Electron, pas de WebView2, pas de contexte Direct3D/WebGL) |
+| Taille `DFWOptimizer.exe` (GUI `peak-rust` + police Inter + `.ico` 7 tailles) | **2 182 656 o (~2,08 Mio)** |
+| Taille `DFWOptimizer-cli.exe` (CLI, sans `peak-rust`) | **1 292 800 o (~1,23 Mio)** |
+| RAM privée en veille (`--minimized`) | **12,23 Mo** |
+| Working Set en veille (`--minimized`) | **22,55 Mo** |
+| CPU moyen en veille (sur 5 s, 12 cœurs logiques) | **0,104 %** |
+| Threads / Handles | **5 threads / 247 handles** |
+| VRAM dédiée | **Non mesuré par compteur isolé** (rendu logiciel `peak-rust` sans WebView2, sans Electron ni contexte Direct3D/WebGL) |
 | Chargement base `Winapp2.ini` (4 128 règles) + `Winsys2.ini` (11 règles) | **0,15 – 0,16 s** |
 | Temps d'analyse disque (`--scan-disk`, défauts sûrs) | **7,42 s** (après nettoyage partiel) |
 | Temps d'analyse réseau complète (`--net-analyze`) | **0,71 s** (Ethernet **4,3 ms**, jitter 1,0 ms, 0 % perte, MTU **1500 o**, Cloudflare DNS **5,3 ms**, CS2 EU **7,0 ms**) |
-| Suite de tests automatisés (`cargo test`) | **81/81 tests réussis** (0 warning) |
+| Suite de tests automatisés (`cargo test`) | **82/82 tests réussis** (2 générateurs visuels ignorés, 0 warning) |
 
 ### Gains observés et métriques non mesurées
 
@@ -69,9 +73,9 @@ Mesures relevées localement sur la machine de test (**AMD Ryzen 5 5500 — 12 t
 
 | Critère | DFWOptimizer | Optimiseurs gaming classiques (ex. Razer Cortex) | Nettoyeurs classiques / Electron |
 |---|---|---|---|
-| **Technologie** | Rust natif + Win32 GDI | .NET / WebView / services résidents lourds | .NET / Electron / WebView2 |
-| **Taille des binaires** | **< 1 Mo** par exécutable | Plusieurs dizaines / centaines de Mo | 10 à 150+ Mo |
-| **RAM en veille** | **12,2 Mo privée** (23 Mo WS) | Souvent nettement supérieure *(non mesuré ici)* | Souvent nettement supérieure *(non mesuré ici)* |
+| **Technologie** | Rust natif + `peak-rust` / Win32 | .NET / WebView / services résidents lourds | .NET / Electron / WebView2 |
+| **Taille des binaires** | **1,23 Mio (CLI) / 2,08 Mio (GUI)** | Plusieurs dizaines / centaines de Mo | 10 à 150+ Mo |
+| **RAM en veille** | **12,23 Mo privée** (22,55 Mo WS) | Souvent nettement supérieure *(non mesuré ici)* | Souvent nettement supérieure *(non mesuré ici)* |
 | **Télémétrie / pubs / compte** | **Zéro** (100 % local-first) | Comptes, pubs, télémétrie fréquents | Fréquemment ads / upsells / « Pro » |
 | **Respect anti-cheat** | Strictement passif (zéro `OpenProcess` / injection) | Variable | Non conçu pour la surveillance jeu |
 | **Transparence nettoyage disque** | Résumé français inline + 5 cibles au survol + défauts sûrs | Opaque | Parfois agressif (cookies, shaders, registre cochés) |
@@ -202,6 +206,7 @@ powercfg /list
 
 DFWOptimizer n'aurait pas existé sans le travail remarquable de ces projets open source :
 
+- **[peak-rust](https://github.com/isaiahagi/peak-rust)** par **Isaiah (@IsaiahSrc)** — bibliothèque UI Rust légère (liquid glass, rendu logiciel anti-aliasé, police Inter, animations à ressort) utilisée pour toute l'interface graphique de DFWOptimizer (pilotée avec `default-features = false` par l'hôte Win32 natif).
 - **[WinMemoryCleaner](https://github.com/IgorMundstein/WinMemoryCleaner)** par **Igor Mundstein** — source d'inspiration et de référence pour le moteur de nettoyage mémoire natif Windows (API documentées et ordre optimal de purge), entièrement réécrit en Rust dans DFWOptimizer.
 - **[FluentCleaner](https://github.com/builtbybel/FluentCleaner)** par **builtbybel** — source d'inspiration pour le moteur de nettoyage disque moderne, sans pub ni télémétrie, et l'intégration des handlers Windows Disk Cleanup (`VolumeCaches`), entièrement réécrit en Rust.
 - **[AetherRoute](https://github.com/Lakshay-exec/AetherRoute)** par **Lakshay-exec** — source d'inspiration pour le Split Routing Ethernet/Wi-Fi, la liste Riot Direct, le sniffer UDP passif et le relais transparent DNS/TLS dual-endpoint (Render + Cloudflare Worker), entièrement réécrits en Rust natif (WinHTTP + DPAPI).

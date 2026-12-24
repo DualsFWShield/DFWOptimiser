@@ -1,99 +1,246 @@
-//! Génération pure-Rust d'icônes Win32 multi-résolutions (bouclier + éclair).
+//! Génération pure-Rust du logo « Precision Apex Core » de DFWOptimizer.
 //!
-//! Utilise `CreateIconFromResourceEx` avec un DIB 32 bits bottom-up (`biHeight = size * 2`)
-//! et un masque AND 1 bpp conforme à la spécification Windows (corrige l'icône invisible
-//! dans la zone de notification et la barre des tâches).
+//! Fournit :
+//! - un rendu vectoriel 4x4 MSAA en pixels BGRA **bottom-up** pour les icônes Win32 / tray ;
+//! - l'encodage DIB 32 bits (`biHeight = size * 2`) et `.ico` multi-résolutions ;
+//! - un helper vectoriel `paint_logo_peak` pour dessiner le même logo dans `peak-rust`.
 
-/// Rendu anti-aliasé d'un bouclier avec éclair en pixels BGRA **bottom-up** (`size x size`).
-pub fn render_shield_bgra(size: u32, accent_rgb: (u8, u8, u8)) -> Vec<u8> {
+/// Sommets normalisés [0..256] de l'armature hexagonale ouverte (portail à -30°).
+pub const FRAME_POLY: [(f32, f32); 14] = [
+    (181.5, 68.2),
+    (172.0, 51.8),
+    (84.0, 51.8),
+    (40.0, 128.0),
+    (84.0, 204.2),
+    (172.0, 204.2),
+    (216.0, 128.0),
+    (206.5, 111.5),
+    (178.0, 128.0),
+    (153.0, 171.3),
+    (103.0, 171.3),
+    (78.0, 128.0),
+    (103.0, 84.7),
+    (153.0, 84.7),
+];
+
+/// Sommets normalisés [0..256] du cœur cinétique blanc (flèche à -30°).
+pub const CORE_POLY: [(f32, f32); 4] = [
+    (207.7, 82.0),
+    (102.2, 123.3),
+    (122.8, 131.0),
+    (119.2, 152.7),
+];
+
+/// Palette du noyau (légèrement épaissi aux petites tailles <= 24 px).
+const CORE_POLY_SMALL: [(f32, f32); 4] = [
+    (211.0, 80.0),
+    (96.0, 121.0),
+    (120.5, 131.0),
+    (116.5, 158.0),
+];
+
+#[inline]
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline]
+fn point_in_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let intersects = ((yi > y) != (yj > y))
+            && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Superellipse (squircle) normalisée centrée en (128, 128), demi-côté 116, exposant 4.2.
+#[inline]
+fn squircle_norm(x: f32, y: f32) -> f32 {
+    let dx = ((x - 128.0).abs() / 116.0).powf(4.2);
+    let dy = ((y - 128.0).abs() / 116.0).powf(4.2);
+    (dx + dy).powf(1.0 / 4.2)
+}
+
+#[inline]
+fn sample_logo_rgba(vx: f32, vy: f32, active: bool, small_cut: bool) -> [f32; 4] {
+    let sq = squircle_norm(vx, vy);
+    if sq > 1.0 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+
+    let (frame_lo, frame_mid, frame_hi, rim_rgb, rim_alpha) = if active {
+        (
+            [22.0, 163.0, 74.0],  // #16A34A
+            [34.0, 197.0, 94.0],  // #22C55E
+            [74.0, 222.0, 128.0], // #4ADE80
+            [74.0, 222.0, 128.0],
+            if small_cut { 0.62 } else { 0.42 },
+        )
+    } else {
+        (
+            [37.0, 99.0, 235.0],  // #2563EB
+            [14.0, 165.0, 233.0], // #0EA5E9
+            [56.0, 189.0, 248.0], // #38BDF8
+            [56.0, 189.0, 248.0],
+            if small_cut { 0.56 } else { 0.36 },
+        )
+    };
+
+    // Fond tuile obsidienne avec dégradé vertical subtil
+    let bg_t = (vy - 12.0) / 232.0;
+    let mut rgb = lerp_rgb([18.0, 24.0, 38.0], [7.0, 10.0, 18.0], bg_t);
+
+    // Lueur radiale très discrète derrière le noyau
+    let gx = vx - 134.0;
+    let gy = vy - 122.0;
+    let glow = (1.0 - (gx * gx + gy * gy).sqrt() / 118.0).max(0.0);
+    let glow_strength = glow * glow * if active { 0.16 } else { 0.14 };
+    rgb = lerp_rgb(rgb, frame_hi, glow_strength);
+
+    // Liseré interne lumineux pour détacher la tuile sur barre des tâches claire ET sombre
+    let rim_inner = if small_cut { 0.90 } else { 0.945 };
+    if sq >= rim_inner && sq <= 0.992 {
+        rgb = lerp_rgb(rgb, rim_rgb, rim_alpha);
+    }
+
+    // Armature hexagonale ouverte (dégradé diagonal #2563EB -> #0EA5E9 -> #38BDF8 ou vert actif)
+    if point_in_poly(vx, vy, &FRAME_POLY) {
+        let gt = (((vx - 40.0) / 176.0) * 0.62 + ((204.2 - vy) / 152.4) * 0.38).clamp(0.0, 1.0);
+        rgb = if gt < 0.55 {
+            lerp_rgb(frame_lo, frame_mid, gt / 0.55)
+        } else {
+            lerp_rgb(frame_mid, frame_hi, (gt - 0.55) / 0.45)
+        };
+    }
+
+    // Cœur cinétique blanc
+    let core = if small_cut { &CORE_POLY_SMALL } else { &CORE_POLY };
+    if point_in_poly(vx, vy, core) {
+        let ct = (((vx - 102.0) / 106.0) * 0.65 + ((152.0 - vy) / 70.0) * 0.35).clamp(0.0, 1.0);
+        rgb = lerp_rgb([226.0, 232.0, 240.0], [255.0, 255.0, 255.0], ct);
+    }
+
+    [rgb[0], rgb[1], rgb[2], 1.0]
+}
+
+/// Rendu anti-aliasé 4x4 MSAA du logo en pixels BGRA **bottom-up** (`size x size`).
+pub fn render_logo_bgra(size: u32, active: bool) -> Vec<u8> {
     let s = size.max(1) as usize;
     let mut out = vec![0u8; s * s * 4];
-    let (ar, ag, ab) = accent_rgb;
-    let inv_s = 1.0 / s as f32;
+    let small_cut = size <= 24;
+    let samples = 4usize;
+    let inv_samples = 1.0 / (samples * samples) as f32;
+    let scale = 256.0 / s as f32;
 
     for y in 0..s {
-        // y_norm en coordonnées top-down [0, 1]
-        let ny = (y as f32 + 0.5) * inv_s;
+        let mut row_bgra = vec![0u8; s * 4];
         for x in 0..s {
-            let nx = ((x as f32 + 0.5) * inv_s - 0.5).abs();
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
+            let mut sum_a = 0.0f32;
 
-            // Forme de bouclier symétrique en coordonnées normalisées
-            let half_w = if ny < 0.08 {
-                -1.0
-            } else if ny <= 0.48 {
-                // Légère courbe en haut
-                let top_t = ((ny - 0.08) / 0.10).clamp(0.0, 1.0);
-                0.38 * (0.72 + 0.28 * top_t)
-            } else if ny <= 0.92 {
-                let t = (ny - 0.48) / 0.44;
-                0.38 * (1.0 - t * t * 0.98)
-            } else {
-                -1.0
-            };
-
-            let edge_dist = half_w - nx;
-            let top_dist = ny - 0.08;
-            let bot_dist = 0.92 - ny;
-            let signed_dist = edge_dist.min(top_dist).min(bot_dist);
-            let aa = (signed_dist * s as f32 + 0.5).clamp(0.0, 1.0);
-
-            if aa <= 0.0 {
-                continue;
+            for sy in 0..samples {
+                let py = (y as f32 + (sy as f32 + 0.5) / samples as f32) * scale;
+                for sx in 0..samples {
+                    let px = (x as f32 + (sx as f32 + 0.5) / samples as f32) * scale;
+                    let c = sample_logo_rgba(px, py, active, small_cut);
+                    if c[3] > 0.0 {
+                        sum_r += c[0] * c[3];
+                        sum_g += c[1] * c[3];
+                        sum_b += c[2] * c[3];
+                        sum_a += c[3];
+                    }
+                }
             }
 
-            // Éclair blanc très lisible au centre
-            let sx = (x as f32 + 0.5) * inv_s;
-            let sy = ny;
-            let bolt_top = sy >= 0.23 && sy <= 0.54 && {
-                let t = (sy - 0.23) / 0.31;
-                let cx = 0.54 - t * 0.11;
-                (sx - cx).abs() <= 0.085
-            };
-            let bolt_bot = sy >= 0.46 && sy <= 0.77 && {
-                let t = (sy - 0.46) / 0.31;
-                let cx = 0.56 - t * 0.12;
-                (sx - cx).abs() <= 0.075
-            };
-            let is_bolt = bolt_top || bolt_bot;
-
-            // Bordure lumineuse pour contraster sur thème clair ET sombre
-            let border_band = (signed_dist * s as f32) < (s as f32 * 0.085).max(1.2);
-            let (r, g, b) = if is_bolt {
-                (250u8, 252u8, 255u8)
-            } else if border_band {
-                (
-                    ar.saturating_add(48),
-                    ag.saturating_add(48),
-                    ab.saturating_add(48),
-                )
-            } else {
-                // Subtil dégradé vertical
-                let shade = 1.0 - (ny - 0.08).clamp(0.0, 0.84) * 0.24;
-                (
-                    (ar as f32 * shade).clamp(0.0, 255.0) as u8,
-                    (ag as f32 * shade).clamp(0.0, 255.0) as u8,
-                    (ab as f32 * shade).clamp(0.0, 255.0) as u8,
-                )
-            };
-
-            let alpha = (aa * 255.0).round() as u8;
-            // Bottom-up : la ligne 0 du tampon est la ligne du bas
-            let dst_y = s - 1 - y;
-            let idx = (dst_y * s + x) * 4;
-            out[idx] = b;
-            out[idx + 1] = g;
-            out[idx + 2] = r;
-            out[idx + 3] = alpha;
+            let alpha = (sum_a * inv_samples).clamp(0.0, 1.0);
+            if alpha > 0.0 {
+                let r = (sum_r / sum_a).round().clamp(0.0, 255.0) as u8;
+                let g = (sum_g / sum_a).round().clamp(0.0, 255.0) as u8;
+                let b = (sum_b / sum_a).round().clamp(0.0, 255.0) as u8;
+                let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                let i = x * 4;
+                row_bgra[i] = b;
+                row_bgra[i + 1] = g;
+                row_bgra[i + 2] = r;
+                row_bgra[i + 3] = a;
+            }
         }
+        // Bottom-up : la ligne 0 du tampon est la ligne du bas
+        let dst_y = s - 1 - y;
+        let dst_start = dst_y * s * 4;
+        out[dst_start..dst_start + s * 4].copy_from_slice(&row_bgra);
     }
 
     out
 }
 
+/// Dessine le même logo vectoriel directement dans `peak-rust` à l'intérieur de `rect`.
+pub fn paint_logo_peak(ui: &mut peak_rust::Ui<'_>, rect: peak_rust::geom::Rect, active: bool) {
+    use peak_rust::prelude::*;
+    use peak_rust::render::Shape;
+
+    let side = rect.w.min(rect.h);
+    let ox = rect.x + (rect.w - side) * 0.5;
+    let oy = rect.y + (rect.h - side) * 0.5;
+    let k = side / 256.0;
+    let tile = Rect::new(ox + 12.0 * k, oy + 12.0 * k, 232.0 * k, 232.0 * k);
+    let radius = 56.0 * k;
+
+    let (c_lo, c_mid, c_hi, rim) = if active {
+        (
+            Color::hex(0x16A34A),
+            Color::hex(0x22C55E),
+            Color::hex(0x4ADE80),
+            Color::hex(0x4ADE80).alpha(0.42),
+        )
+    } else {
+        (
+            Color::hex(0x2563EB),
+            Color::hex(0x0EA5E9),
+            Color::hex(0x38BDF8),
+            Color::hex(0x38BDF8).alpha(0.36),
+        )
+    };
+
+    ui.fill(
+        tile,
+        radius,
+        Paint::vertical(Color::hex(0x121826), Color::hex(0x070A12)),
+    );
+    let stroke_w = (3.2_f32 * k).max(1.0);
+    ui.stroke(tile, radius, stroke_w, rim);
+
+    let map = |&(x, y): &(f32, f32)| vec2(ox + x * k, oy + y * k);
+    ui.push(Shape::Polygon {
+        points: FRAME_POLY.iter().map(map).collect(),
+        paint: Paint::diagonal(c_lo, c_mid, c_hi),
+    });
+    ui.push(Shape::Polygon {
+        points: CORE_POLY.iter().map(map).collect(),
+        paint: Paint::diagonal(Color::hex(0xE2E8F0), Color::hex(0xF8FAFC), Color::WHITE),
+    });
+}
+
 /// Construit un bloc DIB 32 bits ICO/Win32 valide (`BITMAPINFOHEADER` + BGRA bottom-up + masque AND).
-pub fn build_icon_dib_bytes(size: u32, accent_rgb: (u8, u8, u8)) -> Vec<u8> {
+pub fn build_icon_dib_bytes(size: u32, active: bool) -> Vec<u8> {
     let s = size.max(1);
-    let bgra = render_shield_bgra(s, accent_rgb);
+    let bgra = render_logo_bgra(s, active);
     let mask_stride = ((s + 31) / 32) * 4;
     let mask_len = (mask_stride * s) as usize;
     let mut dib = Vec::with_capacity(40 + bgra.len() + mask_len);
@@ -131,11 +278,11 @@ pub fn build_icon_dib_bytes(size: u32, accent_rgb: (u8, u8, u8)) -> Vec<u8> {
 }
 
 /// Construit un fichier `.ico` multi-résolutions complet.
-pub fn build_ico_file(sizes: &[u32], accent_rgb: (u8, u8, u8)) -> Vec<u8> {
+pub fn build_ico_file(sizes: &[u32], active: bool) -> Vec<u8> {
     let entries: Vec<(u32, Vec<u8>)> = sizes
         .iter()
         .copied()
-        .map(|sz| (sz, build_icon_dib_bytes(sz, accent_rgb)))
+        .map(|sz| (sz, build_icon_dib_bytes(sz, active)))
         .collect();
 
     let header_len = 6 + entries.len() * 16;
@@ -167,13 +314,16 @@ pub fn build_ico_file(sizes: &[u32], accent_rgb: (u8, u8, u8)) -> Vec<u8> {
     out
 }
 
-/// Crée un `HICON` Windows net et opaque à partir du DIB 32 bits généré en mémoire.
+/// Crée un `HICON` Windows net à partir du DIB 32 bits généré en mémoire.
 #[cfg(windows)]
-pub fn create_hicon(size: i32, accent_rgb: (u8, u8, u8)) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+pub fn create_hicon(
+    size: i32,
+    active: bool,
+) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, LR_DEFAULTCOLOR};
 
     let sz = size.max(16) as u32;
-    let dib = build_icon_dib_bytes(sz, accent_rgb);
+    let dib = build_icon_dib_bytes(sz, active);
     unsafe {
         CreateIconFromResourceEx(
             dib.as_ptr(),
@@ -188,27 +338,187 @@ pub fn create_hicon(size: i32, accent_rgb: (u8, u8, u8)) -> windows_sys::Win32::
 }
 
 #[cfg(test)]
+pub(crate) fn encode_rgba_png(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let mut raw = Vec::with_capacity(height * (1 + width * 4));
+    for y in 0..height {
+        raw.push(0); // filtre None
+        let row = y * width * 4;
+        raw.extend_from_slice(&rgba[row..row + width * 4]);
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);
+    zlib.extend_from_slice(&[0x78, 0x01]); // zlib header (no compression)
+    let chunks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let last = idx + 1 == chunks.len();
+        zlib.push(if last { 0x01 } else { 0x00 });
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(width as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(height as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn icon_dib_and_ico_format_are_valid() {
-        let dib = build_icon_dib_bytes(32, (59, 130, 246));
+    fn logo_dib_and_ico_format_are_valid() {
+        let dib = build_icon_dib_bytes(32, false);
         assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 32);
         assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 64);
         assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
-        // Expected: 40 header + 32*32*4 XOR + 32*4 AND
         assert_eq!(dib.len(), 40 + 4096 + 128);
 
-        // Vérifie que des pixels opaques sont bien présents au centre
-        let opaque_count = dib[40..40 + 4096]
-            .chunks_exact(4)
-            .filter(|px| px[3] > 200)
-            .count();
-        assert!(opaque_count > 300, "icon should have visible shield body");
+        let bgra = &dib[40..40 + 4096];
+        // Coins transparents (bottom-up : x=0,y=0 est un coin)
+        assert_eq!(bgra[3], 0, "squircle corner must be transparent");
 
-        let ico = build_ico_file(&[16, 32, 48, 256], (59, 130, 246));
+        // Corps de la tuile opaque et noyau blanc présent (~75% d'une grille 32x32)
+        let opaque_count = bgra.chunks_exact(4).filter(|px| px[3] > 200).count();
+        assert!(opaque_count > 650, "logo tile should fill squircle (got {opaque_count})");
+        let bright_core = bgra
+            .chunks_exact(4)
+            .filter(|px| px[0] > 220 && px[1] > 220 && px[2] > 220 && px[3] > 220)
+            .count();
+        assert!(bright_core > 8, "white kinetic core must be visible at 32px (got {bright_core})");
+
+        // L'état actif (vert) se distingue de l'état veille (cyan/bleu)
+        let active_bgra = render_logo_bgra(32, true);
+        let idle_blue: u32 = bgra.chunks_exact(4).map(|p| u32::from(p[0])).sum();
+        let active_blue: u32 = active_bgra.chunks_exact(4).map(|p| u32::from(p[0])).sum();
+        assert!(idle_blue > active_blue, "idle icon should have stronger blue channel");
+
+        let ico = build_ico_file(&[16, 24, 32, 48, 64, 128, 256], false);
         assert_eq!(&ico[0..4], &[0, 0, 1, 0]);
-        assert_eq!(u16::from_le_bytes(ico[4..6].try_into().unwrap()), 4);
+        assert_eq!(u16::from_le_bytes(ico[4..6].try_into().unwrap()), 7);
+    }
+
+    #[test]
+    #[ignore = "Régénère assets/DFWOptimizer.ico et la planche visuelle du logo dans scratch/"]
+    fn generate_logo_ico_and_preview_sheet() {
+        let ico = build_ico_file(&[16, 24, 32, 48, 64, 128, 256], false);
+        std::fs::write("assets/DFWOptimizer.ico", &ico).expect("write assets/DFWOptimizer.ico");
+
+        // Planche comparative : veille (haut) & actif (bas) sur fond sombre (gauche) et clair (droite)
+        let (w, h) = (960usize, 560usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let dark_half = y < h / 2;
+            let c = if dark_half {
+                [10u8, 14u8, 22u8, 255u8]
+            } else {
+                [241u8, 245u8, 249u8, 255u8]
+            };
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&c);
+            }
+        }
+
+        let blit = |dst: &mut [u8], dx: usize, dy: usize, size: u32, active: bool| {
+            let s = size as usize;
+            let src = render_logo_bgra(size, active);
+            for y in 0..s {
+                let src_y = s - 1 - y;
+                for x in 0..s {
+                    let si = (src_y * s + x) * 4;
+                    let a = src[si + 3] as f32 / 255.0;
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    let di = ((dy + y) * w + (dx + x)) * 4;
+                    let sr = src[si + 2] as f32;
+                    let sg = src[si + 1] as f32;
+                    let sb = src[si] as f32;
+                    dst[di] = (sr * a + dst[di] as f32 * (1.0 - a)).round() as u8;
+                    dst[di + 1] = (sg * a + dst[di + 1] as f32 * (1.0 - a)).round() as u8;
+                    dst[di + 2] = (sb * a + dst[di + 2] as f32 * (1.0 - a)).round() as u8;
+                    dst[di + 3] = 255;
+                }
+            }
+        };
+
+        for (band_idx, band_y) in [12usize, 292usize].into_iter().enumerate() {
+            let active_mode = band_idx == 1;
+            // Grande taille (256px)
+            blit(&mut rgba, 24, band_y, 256, active_mode);
+            // Taille moyenne / petite (64, 32, 24, 16)
+            blit(&mut rgba, 312, band_y + 96, 64, active_mode);
+            blit(&mut rgba, 404, band_y + 112, 32, active_mode);
+            blit(&mut rgba, 464, band_y + 116, 24, active_mode);
+            blit(&mut rgba, 514, band_y + 120, 16, active_mode);
+            // Comparatif côte à côte de l'autre état (128px)
+            blit(&mut rgba, 580, band_y + 64, 128, !active_mode);
+            // Zoom 64px -> 16px (x4 pixel preview) à droite
+            let small = render_logo_bgra(16, active_mode);
+            for sy in 0..16usize {
+                for sx in 0..16usize {
+                    let si = ((15 - sy) * 16 + sx) * 4;
+                    let a = small[si + 3] as f32 / 255.0;
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    for zy in 0..8usize {
+                        for zx in 0..8usize {
+                            let di = ((band_y + 64 + sy * 8 + zy) * w + (756 + sx * 8 + zx)) * 4;
+                            rgba[di] = (small[si + 2] as f32 * a + rgba[di] as f32 * (1.0 - a)).round() as u8;
+                            rgba[di + 1] = (small[si + 1] as f32 * a + rgba[di + 1] as f32 * (1.0 - a)).round() as u8;
+                            rgba[di + 2] = (small[si] as f32 * a + rgba[di + 2] as f32 * (1.0 - a)).round() as u8;
+                            rgba[di + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+
+        let out_dir = r"C:\Users\noah\.gemini\antigravity\brain\429c2797-72b4-42df-a422-2fab34e3c33d\scratch";
+        std::fs::create_dir_all(out_dir).expect("create scratch dir");
+        let out_path = format!(r"{out_dir}\logo_sheet.png");
+        let png = encode_rgba_png(w, h, &rgba);
+        std::fs::write(&out_path, &png).expect("write logo_sheet.png");
     }
 }

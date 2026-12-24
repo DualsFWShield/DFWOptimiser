@@ -18,6 +18,7 @@ path = "src/bin/dfw-optimizer-gui.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+peak-rust = { git = "https://github.com/isaiahagi/peak-rust.git", rev = "30877de24e1f42dea38725c1757d3c89b9c4cab3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ctrlc = "3"
@@ -37,6 +38,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",

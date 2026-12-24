@@ -1,0 +1,3264 @@
+//! Interface moderne propulsée par `peak-rust` (mode immédiat, liquid glass, thème sombre/clair).
+//!
+//! 100 % Rust sûr, sans dépendance Win32 directe : consomme un [`UiSnapshot`]
+//! et émet une liste d'actions [`UiAction`] vers l'hôte natif (`src/gui/host.rs`).
+
+use crate::analyzer::{self, AnalyzedApp, AppStopStatus, FilterMode, SortMode};
+use crate::config::ProcessRule;
+use crate::disk_cleaner;
+use crate::gui::controller::{DiskEntryView, UiSnapshot, WorkerCommand};
+use crate::gui::icon;
+use crate::memory_cleaner::MemoryArea;
+use crate::network::{DnsPreset, NetworkRoutingMode, PingStats};
+use crate::optimizer;
+use crate::safety;
+use peak_rust::prelude::*;
+use peak_rust::render::{ellipsize, line_height, measure, wrap, Shape};
+
+/// Actions émises par l'interface `peak-rust` vers l'hôte Win32 / le contrôleur.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    Command(WorkerCommand),
+    OpenConfig,
+    RelaunchAdmin,
+    ThemeChanged(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Analyzer = 0,
+    KillList = 1,
+    MemoryCleaner = 2,
+    DiskCleaner = 3,
+    Network = 4,
+    Whitelist = 5,
+    Services = 6,
+}
+
+impl Tab {
+    fn from_index(i: usize) -> Self {
+        match i {
+            1 => Tab::KillList,
+            2 => Tab::MemoryCleaner,
+            3 => Tab::DiskCleaner,
+            4 => Tab::Network,
+            5 => Tab::Whitelist,
+            6 => Tab::Services,
+            _ => Tab::Analyzer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskFilter {
+    All = 0,
+    Selected = 1,
+    WithResults = 2,
+    Windows = 3,
+    Browsers = 4,
+    Apps = 5,
+}
+
+impl DiskFilter {
+    fn from_index(i: usize) -> Self {
+        match i {
+            1 => DiskFilter::Selected,
+            2 => DiskFilter::WithResults,
+            3 => DiskFilter::Windows,
+            4 => DiskFilter::Browsers,
+            5 => DiskFilter::Apps,
+            _ => DiskFilter::All,
+        }
+    }
+}
+
+/// Construit le thème DFWOptimizer (sombre ou clair, accent vert si Mode Jeu actif, cyan/bleu en veille).
+pub fn dfw_theme(dark: bool, game_active: bool) -> Theme {
+    if dark {
+        let accent = if game_active {
+            Color::hex(0x22C55E)
+        } else {
+            Color::hex(0x38BDF8)
+        };
+        Theme {
+            dark: true,
+            bg: Color::hex(0x05070B),
+            surface: Color::hex(0x0D1118),
+            surface_alt: Color::hex(0x141A24),
+            surface_hover: Color::hex(0x1E2635),
+            border: Color::rgba(255, 255, 255, 28),
+            text: Color::hex(0xF8FAFC),
+            text_dim: Color::hex(0x94A3B8),
+            text_faint: Color::hex(0x64748B),
+            accent,
+            on_accent: Color::hex(0x04070B),
+            success: Color::hex(0x22C55E),
+            warning: Color::hex(0xF59E0B),
+            danger: Color::hex(0xEF4444),
+            radius: 10.0,
+            radius_lg: 16.0,
+            gap: 10.0,
+            control_height: 34.0,
+            font_size: 13.0,
+            reduce_motion: false,
+        }
+    } else {
+        let accent = if game_active {
+            Color::hex(0x16A34A)
+        } else {
+            Color::hex(0x0284C7)
+        };
+        Theme {
+            dark: false,
+            bg: Color::hex(0xF4F7FB),
+            surface: Color::hex(0xFFFFFF),
+            surface_alt: Color::hex(0xEBF0F6),
+            surface_hover: Color::hex(0xDFE6F0),
+            border: Color::rgba(15, 23, 42, 26),
+            text: Color::hex(0x0F172A),
+            text_dim: Color::hex(0x475569),
+            text_faint: Color::hex(0x64748B),
+            accent,
+            on_accent: Color::WHITE,
+            success: Color::hex(0x16A34A),
+            warning: Color::hex(0xD97706),
+            danger: Color::hex(0xDC2626),
+            radius: 10.0,
+            radius_lg: 16.0,
+            gap: 10.0,
+            control_height: 34.0,
+            font_size: 13.0,
+            reduce_motion: false,
+        }
+    }
+}
+
+/// État interne de l'interface `peak-rust`.
+pub struct PeakApp {
+    pub dark: bool,
+    pub active_tab: usize,
+    filter_idx: usize,
+    sort_idx: usize,
+    disk_filter_idx: usize,
+    search_analyzer: String,
+    search_kill: String,
+    search_disk: String,
+    new_whitelist: String,
+    new_mem_exclusion: String,
+    pinned_order: Vec<String>,
+    last_displayed_apps: Vec<AnalyzedApp>,
+    pending_resort: bool,
+    hover_in_analyzer_list: bool,
+    logs_expanded: bool,
+    toasts: Toasts,
+    last_notification_seq: u64,
+    last_applied_active: Option<bool>,
+    // Info-bulle multi-lignes
+    frame_tip: Option<(String, String, String, Rect)>,
+    tip_key: Option<String>,
+    tip_title: String,
+    tip_body: String,
+    tip_anchor: Vec2,
+    tip_dwell: f32,
+}
+
+impl Default for PeakApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PeakApp {
+    pub fn new() -> Self {
+        Self {
+            dark: true,
+            active_tab: 0,
+            filter_idx: 0,
+            sort_idx: 0,
+            disk_filter_idx: 0,
+            search_analyzer: String::new(),
+            search_kill: String::new(),
+            search_disk: String::new(),
+            new_whitelist: String::new(),
+            new_mem_exclusion: String::new(),
+            pinned_order: Vec::new(),
+            last_displayed_apps: Vec::new(),
+            pending_resort: true,
+            hover_in_analyzer_list: false,
+            logs_expanded: true,
+            toasts: Toasts::default(),
+            last_notification_seq: 0,
+            last_applied_active: None,
+            frame_tip: None,
+            tip_key: None,
+            tip_title: String::new(),
+            tip_body: String::new(),
+            tip_anchor: Vec2::default(),
+            tip_dwell: 0.0,
+        }
+    }
+
+    pub fn set_active_tab(&mut self, tab: Tab) {
+        self.active_tab = tab as usize;
+    }
+
+    pub fn push_toast(&mut self, msg: impl Into<String>, tone: Tone) {
+        self.toasts.push(msg, tone);
+    }
+
+    fn note_tip(&mut self, ui: &Ui<'_>, rect: Rect, key: impl Into<String>, title: impl Into<String>, body: impl Into<String>) {
+        if ui.input().pointer.is_some_and(|p| rect.contains(p)) && !ui.input().down {
+            self.frame_tip = Some((key.into(), title.into(), body.into(), rect));
+        }
+    }
+
+    fn filter_mode(&self) -> FilterMode {
+        match self.filter_idx {
+            1 => FilterMode::ArmedOnly,
+            2 => FilterMode::All,
+            _ => FilterMode::NonEssential,
+        }
+    }
+
+    fn sort_mode(&self) -> SortMode {
+        match self.sort_idx {
+            1 => SortMode::Ram,
+            2 => SortMode::Cpu,
+            3 => SortMode::Gpu,
+            4 => SortMode::Name,
+            _ => SortMode::Impact,
+        }
+    }
+
+    /// Construit une frame complète de l'interface et renvoie les actions demandées par l'utilisateur.
+    pub fn build(&mut self, ui: &mut Ui<'_>, snap: &UiSnapshot) -> Vec<UiAction> {
+        let mut actions = Vec::new();
+        self.frame_tip = None;
+
+        // Synchronise l'accent vert/cyan du thème quand le Mode Jeu change
+        if self.last_applied_active != Some(snap.active) {
+            self.last_applied_active = Some(snap.active);
+            ui.set_theme(dfw_theme(self.dark, snap.active));
+        }
+
+        // Convertit les notifications de fond en toasts glass
+        if snap.notification_seq > self.last_notification_seq {
+            self.last_notification_seq = snap.notification_seq;
+            if let Some((ref title, ref body)) = snap.last_notification {
+                let short = if body.len() > 84 {
+                    format!("{title} : {}", ellipsize(body, 13.0, Weight::Medium, 360.0))
+                } else {
+                    format!("{title} : {body}")
+                };
+                self.toasts.push(short, Tone::Success);
+            }
+        }
+
+        let screen = ui.screen();
+        let pad = 16.0;
+        let gap = 10.0;
+        let inner_w = (screen.w - pad * 2.0).max(320.0);
+
+        // Bande 1 : En-tête Liquid Glass
+        let header_h = 66.0;
+        let header_r = Rect::new(pad, 12.0, inner_w, header_h);
+        self.draw_header(ui, snap, header_r, &mut actions);
+
+        // Bande 2 : 3 cartes de télémétrie (RAM, CPU, VRAM)
+        let cards_y = header_r.bottom() + gap;
+        let cards_h = 88.0;
+        self.draw_telemetry_cards(ui, snap, Rect::new(pad, cards_y, inner_w, cards_h));
+
+        // Bande 3 : Barre d'actions rapides
+        let cmd_y = cards_y + cards_h + gap;
+        let cmd_h = 36.0;
+        self.draw_command_bar(ui, snap, Rect::new(pad, cmd_y, inner_w, cmd_h), &mut actions);
+
+        // Bande 4 : Navigation 7 onglets
+        let tabs_y = cmd_y + cmd_h + gap;
+        let tabs_h = 38.0;
+        let tab_labels = [
+            "Analyse".to_string(),
+            format!("Fermeture ({})", snap.config.kill_processes.len()),
+            "RAM".to_string(),
+            "Disque".to_string(),
+            "Réseau".to_string(),
+            format!("Whitelist ({})", snap.config.whitelist_processes.len()),
+            "Services".to_string(),
+        ];
+        let tab_refs: Vec<&str> = tab_labels.iter().map(String::as_str).collect();
+        let prev_tab = self.active_tab;
+        ui.at(Rect::new(pad, tabs_y, inner_w, tabs_h), |ui| {
+            Segmented::new(&mut self.active_tab, &tab_refs)
+                .full_width()
+                .show(ui);
+        });
+        if self.active_tab != prev_tab && Tab::from_index(self.active_tab) == Tab::DiskCleaner {
+            if !snap.disk_loaded && !snap.disk_busy {
+                actions.push(UiAction::Command(WorkerCommand::LoadDiskEntries));
+            }
+        }
+
+        // Bande 6 : Journal d'activité repliable (ancré en bas)
+        let log_h = if self.logs_expanded { 126.0 } else { 34.0 };
+        let log_y = (screen.h - pad - log_h).max(tabs_y + tabs_h + 120.0);
+        let log_r = Rect::new(pad, log_y, inner_w, (screen.h - pad - log_y).max(32.0));
+
+        // Bande 5 : Panneau central du module actif
+        let panel_y = tabs_y + tabs_h + gap;
+        let panel_h = (log_r.y - gap - panel_y).max(160.0);
+        let panel_r = Rect::new(pad, panel_y, inner_w, panel_h);
+        self.draw_panel_surface(ui, panel_r);
+
+        match Tab::from_index(self.active_tab) {
+            Tab::Analyzer => self.draw_analyzer_tab(ui, snap, panel_r, &mut actions),
+            Tab::KillList => self.draw_kill_list_tab(ui, snap, panel_r, &mut actions),
+            Tab::MemoryCleaner => self.draw_memory_tab(ui, snap, panel_r, &mut actions),
+            Tab::DiskCleaner => self.draw_disk_tab(ui, snap, panel_r, &mut actions),
+            Tab::Network => self.draw_network_tab(ui, snap, panel_r, &mut actions),
+            Tab::Whitelist => self.draw_whitelist_tab(ui, snap, panel_r, &mut actions),
+            Tab::Services => self.draw_services_tab(ui, snap, panel_r, &mut actions),
+        }
+
+        self.draw_log_dock(ui, snap, log_r);
+
+        // Info-bulle multi-lignes (après 0.5 s de survol) + Toasts
+        self.render_tooltip_overlay(ui);
+        self.toasts.show(ui);
+
+        actions
+    }
+
+    fn draw_panel_surface(&self, ui: &mut Ui<'_>, rect: Rect) {
+        let theme = ui.theme().clone();
+        ui.shadow(
+            rect,
+            theme.radius_lg,
+            6.0,
+            20.0,
+            Color::BLACK.alpha(if theme.dark { 0.30 } else { 0.06 }),
+        );
+        ui.fill(rect, theme.radius_lg, theme.surface);
+        ui.stroke(rect, theme.radius_lg, 1.0, theme.border);
+    }
+
+    fn draw_header(
+        &mut self,
+        ui: &mut Ui<'_>,
+        snap: &UiSnapshot,
+        rect: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let theme = ui.theme().clone();
+
+        // Subtil motif d'accent derrière le bandeau liquid glass (statique : 0 % CPU en veille)
+        ui.clip(rect, theme.radius_lg, |ui| {
+            let accent = theme.accent;
+            let glow_left = Rect::new(rect.x - 40.0, rect.y - 36.0, 240.0, 140.0);
+            ui.fill(glow_left, 70.0, accent.alpha(if theme.dark { 0.22 } else { 0.16 }));
+            let glow_right = Rect::new(rect.right() - 180.0, rect.y - 24.0, 200.0, 120.0);
+            ui.fill(
+                glow_right,
+                60.0,
+                if snap.active {
+                    Color::hex(0x16A34A)
+                } else {
+                    Color::hex(0x2563EB)
+                }
+                .alpha(if theme.dark { 0.20 } else { 0.12 }),
+            );
+            // Fines lignes de grille pour mettre en valeur la réfraction du verre
+            let line_col = theme.text.alpha(if theme.dark { 0.045 } else { 0.04 });
+            let mut gx = rect.x + 28.0;
+            while gx < rect.right() {
+                ui.fill(Rect::new(gx, rect.y, 1.0, rect.h), 0.0, line_col);
+                gx += 28.0;
+            }
+        });
+
+        let veil = if theme.dark {
+            Color::rgba(14, 19, 29, 140)
+        } else {
+            Color::rgba(255, 255, 255, 165)
+        };
+        ui.glass(
+            rect,
+            theme.radius_lg,
+            GlassStyle {
+                blur: 8.0,
+                refraction: 14.0,
+                bezel: 16.0,
+                highlight: if theme.dark { 0.55 } else { 0.72 },
+                shadow: if theme.dark { 0.26 } else { 0.08 },
+                ..GlassStyle::liquid().tint(veil)
+            },
+        );
+        ui.stroke(rect, theme.radius_lg, 1.0, theme.border);
+
+        // Logo vectoriel + titre + détection passive
+        let logo_rect = Rect::new(rect.x + 14.0, rect.y + 12.0, 42.0, 42.0);
+        icon::paint_logo_peak(ui, logo_rect, snap.active);
+
+        let title_x = logo_rect.right() + 12.0;
+        let right_reserve = if snap.elevated { 390.0 } else { 490.0 };
+        let title_w = (rect.right() - right_reserve - title_x).max(160.0);
+        ui.text_in(
+            Rect::new(title_x, rect.y + 11.0, title_w, 24.0),
+            "DFWOptimizer",
+            19.5,
+            Weight::Semibold,
+            theme.text,
+            Align::Left,
+        );
+        let subtitle_raw = format!("Détection : {}", snap.detected_game);
+        let subtitle = ellipsize(&subtitle_raw, 12.0, Weight::Regular, title_w);
+        ui.text_in(
+            Rect::new(title_x, rect.y + 36.0, title_w, 18.0),
+            &subtitle,
+            12.0,
+            Weight::Regular,
+            theme.text_dim,
+            Align::Left,
+        );
+
+        // Contrôles alignés à droite
+        let mut rx = rect.right() - 12.0;
+        let cy = rect.center().y;
+
+        // Bouton replier/afficher le journal
+        let log_btn_r = Rect::new(rx - 32.0, cy - 16.0, 32.0, 32.0);
+        let log_resp = ui.at(log_btn_r, |ui| {
+            IconButton::new(Icon::Terminal)
+                .style(if self.logs_expanded {
+                    ButtonStyle::Secondary
+                } else {
+                    ButtonStyle::Ghost
+                })
+                .size(32.0)
+                .show(ui)
+        });
+        if log_resp.clicked {
+            self.logs_expanded = !self.logs_expanded;
+        }
+        self.note_tip(
+            ui,
+            log_btn_r,
+            "hdr_logs",
+            "Journal d'activité",
+            "Afficher ou replier le tiroir du journal d'activité en bas de la fenêtre.",
+        );
+        rx -= 40.0;
+
+        // Bouton thème clair / sombre
+        let theme_btn_r = Rect::new(rx - 32.0, cy - 16.0, 32.0, 32.0);
+        let theme_icon = if self.dark { Icon::Sun } else { Icon::Moon };
+        let theme_resp = ui.at(theme_btn_r, |ui| {
+            IconButton::new(theme_icon)
+                .style(ButtonStyle::Secondary)
+                .size(32.0)
+                .show(ui)
+        });
+        if theme_resp.clicked {
+            self.dark = !self.dark;
+            ui.set_theme(dfw_theme(self.dark, snap.active));
+            actions.push(UiAction::ThemeChanged(self.dark));
+        }
+        self.note_tip(
+            ui,
+            theme_btn_r,
+            "hdr_theme",
+            if self.dark { "Passer en thème clair" } else { "Passer en thème sombre" },
+            "Bascule instantanément toute l'interface entre le mode sombre et le mode clair.",
+        );
+        rx -= 42.0;
+
+        // Badge Admin ou bouton Relancer en Admin
+        if snap.elevated {
+            let bw = measure("Admin", 12.0, Weight::Semibold) + 32.0;
+            let br = Rect::new(rx - bw, cy - 12.0, bw, 24.0);
+            ui.at(br, |ui| {
+                Badge::new("Admin").tone(Tone::Success).dot().show(ui);
+            });
+            self.note_tip(
+                ui,
+                br,
+                "hdr_admin",
+                "Privilèges Administrateur",
+                "Requis pour le nettoyeur RAM noyau, l'arrêt temporaire des services, le plan d'alimentation et l'optimisation réseau.",
+            );
+            rx -= bw + 10.0;
+        } else {
+            let bw = measure("Relancer Admin", 12.5, Weight::Semibold) + 46.0;
+            let br = Rect::new(rx - bw, cy - 16.0, bw, 32.0);
+            let resp = ui.at(br, |ui| {
+                Button::new("Relancer Admin")
+                    .small()
+                    .pill()
+                    .outline()
+                    .icon(Icon::Bolt)
+                    .show(ui)
+            });
+            if resp.clicked {
+                actions.push(UiAction::RelaunchAdmin);
+            }
+            self.note_tip(
+                ui,
+                br,
+                "hdr_elevate",
+                "Mode Non-Administrateur",
+                "Cliquez pour relancer DFWOptimizer avec élévation UAC afin d'activer le nettoyeur RAM, les services et le module réseau.",
+            );
+            rx -= bw + 10.0;
+        }
+
+        // Badge statut principal
+        let (st_label, st_tone) = if snap.active {
+            ("Mode Jeu ACTIF", Tone::Success)
+        } else if snap.watching {
+            ("Surveillance active", Tone::Accent)
+        } else {
+            ("En pause", Tone::Neutral)
+        };
+        let sw = measure(st_label, 12.0, Weight::Semibold) + 32.0;
+        let sr = Rect::new(rx - sw, cy - 12.0, sw, 24.0);
+        ui.at(sr, |ui| {
+            Badge::new(st_label).tone(st_tone).dot().show(ui);
+        });
+        self.note_tip(
+            ui,
+            sr,
+            "hdr_status",
+            "État de DFWOptimizer",
+            "Vert : mode jeu actif. Cyan : détection passive Steam + watch_processes active. Gris : surveillance en pause.",
+        );
+    }
+
+    fn draw_telemetry_cards(&mut self, ui: &mut Ui<'_>, snap: &UiSnapshot, area: Rect) {
+        let gap = 10.0;
+        let cw = (area.w - gap * 2.0) / 3.0;
+        let theme = ui.theme().clone();
+
+        // RAM
+        let ram_r = Rect::new(area.x, area.y, cw, area.h);
+        let ram_ratio = if snap.metrics.ram_total_mb > 0 {
+            snap.metrics.ram_used_mb as f32 / snap.metrics.ram_total_mb as f32
+        } else {
+            0.0
+        };
+        let ram_val = if snap.metrics.ram_total_mb > 0 {
+            format!(
+                "{} / {} Mo ({}%)",
+                snap.metrics.ram_used_mb, snap.metrics.ram_total_mb, snap.metrics.ram_load_percent
+            )
+        } else {
+            "N/A".to_string()
+        };
+        let ram_sub = match snap.ram_freed_mb() {
+            Some(freed) if freed > 0 => {
+                format!("{} Mo libres  •  +{freed} Mo libérés", snap.metrics.ram_free_mb)
+            }
+            _ => format!("{} Mo libres", snap.metrics.ram_free_mb),
+        };
+        self.paint_metric_card(
+            ui,
+            ram_r,
+            "RAM UTILISÉE",
+            &ram_val,
+            &ram_sub,
+            Some(ram_ratio),
+            Tone::Accent,
+        );
+        self.note_tip(
+            ui,
+            ram_r,
+            "card_ram",
+            "Mémoire physique & virtuelle",
+            format!(
+                "Physique : {} Mo libres sur {} Mo ({}% utilisée).\nVirtuelle (pagefile) : {} / {} Mo utilisés ({} Mo libres).",
+                snap.metrics.ram_free_mb,
+                snap.metrics.ram_total_mb,
+                snap.metrics.ram_load_percent,
+                snap.metrics.virtual_used_mb,
+                snap.metrics.virtual_total_mb,
+                snap.metrics.virtual_free_mb
+            ),
+        );
+
+        // CPU
+        let cpu_r = Rect::new(ram_r.right() + gap, area.y, cw, area.h);
+        let cpu_val = format!("{:.1} %", snap.metrics.cpu_percent);
+        let cpu_sub = format!("Anti-rebond : {}", snap.debounce_state);
+        let cpu_tone = if snap.metrics.cpu_percent > 80.0 {
+            Tone::Warning
+        } else {
+            Tone::Success
+        };
+        self.paint_metric_card(
+            ui,
+            cpu_r,
+            "CPU GLOBAL",
+            &cpu_val,
+            &cpu_sub,
+            Some((snap.metrics.cpu_percent / 100.0) as f32),
+            cpu_tone,
+        );
+        self.note_tip(
+            ui,
+            cpu_r,
+            "card_cpu",
+            "Processeur & machine à états",
+            format!(
+                "Charge CPU totale mesurée passivement (GetSystemTimes).\nÉtat anti-rebond : {} (évite les bascules sur un pic bref).",
+                snap.debounce_state
+            ),
+        );
+
+        // VRAM
+        let vram_r = Rect::new(cpu_r.right() + gap, area.y, area.right() - (cpu_r.right() + gap), area.h);
+        let vram_val = snap
+            .metrics
+            .vram_used_mb
+            .map(|v| format!("{v} Mo"))
+            .unwrap_or_else(|| "N/A".to_string());
+        let non_ess = snap.analyzed_apps.iter().filter(|a| a.stoppable).count();
+        let vram_sub = format!("Source : {}  •  {non_ess} non ess.", snap.metrics.vram_source);
+        self.paint_metric_card(
+            ui,
+            vram_r,
+            "VRAM DÉDIÉE",
+            &vram_val,
+            &vram_sub,
+            None,
+            Tone::Accent,
+        );
+        ui.fill(
+            Rect::new(vram_r.x + 14.0, vram_r.y + 58.0, 28.0, 4.0),
+            2.0,
+            theme.accent.alpha(0.75),
+        );
+        self.note_tip(
+            ui,
+            vram_r,
+            "card_vram",
+            "Mémoire vidéo GPU",
+            "VRAM dédiée utilisée lue passivement via les compteurs Windows PDH (repli nvidia-smi). Aucun contexte Direct3D créé par DFWOptimizer.",
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_metric_card(
+        &self,
+        ui: &mut Ui<'_>,
+        rect: Rect,
+        title: &str,
+        value: &str,
+        subtitle: &str,
+        progress: Option<f32>,
+        tone: Tone,
+    ) {
+        let theme = ui.theme().clone();
+        ui.fill(rect, theme.radius_lg - 2.0, theme.surface);
+        ui.stroke(rect, theme.radius_lg - 2.0, 1.0, theme.border);
+        let pad = 14.0;
+        let tw = rect.w - pad * 2.0;
+
+        ui.text_in(
+            Rect::new(rect.x + pad, rect.y + 10.0, tw, 14.0),
+            title,
+            10.5,
+            Weight::Semibold,
+            theme.text_faint,
+            Align::Left,
+        );
+        ui.text_in(
+            Rect::new(rect.x + pad, rect.y + 26.0, tw, 26.0),
+            &ellipsize(value, 18.5, Weight::Semibold, tw),
+            18.5,
+            Weight::Semibold,
+            theme.text,
+            Align::Left,
+        );
+        if let Some(p) = progress {
+            let bar_r = Rect::new(rect.x + pad, rect.y + 55.0, tw, 6.0);
+            ui.fill(bar_r, 3.0, theme.surface_hover);
+            let clamped = p.clamp(0.0, 1.0);
+            if clamped > 0.005 {
+                let fill_w = (bar_r.w * clamped).max(bar_r.h);
+                ui.fill(
+                    Rect::new(bar_r.x, bar_r.y, fill_w.min(bar_r.w), bar_r.h),
+                    3.0,
+                    theme.tone(tone),
+                );
+            }
+        }
+        ui.text_in(
+            Rect::new(rect.x + pad, rect.y + 66.0, tw, 16.0),
+            &ellipsize(subtitle, 11.5, Weight::Regular, tw),
+            11.5,
+            Weight::Regular,
+            theme.text_dim,
+            Align::Left,
+        );
+    }
+
+    fn draw_command_bar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        snap: &UiSnapshot,
+        area: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let watch_lbl = if snap.watching {
+            "Surveillance : ON"
+        } else {
+            "Surveillance : OFF"
+        };
+        let clean_lbl = if snap.memory_clean_in_progress {
+            "Nettoyage..."
+        } else {
+            "Nettoyer RAM"
+        };
+
+        let mut tip_hits: Vec<(Rect, &'static str, &'static str, &'static str)> = Vec::new();
+        ui.row_at(area, |ui| {
+            let r1 = Button::new(watch_lbl)
+                .small()
+                .pill()
+                .style(if snap.watching {
+                    ButtonStyle::Secondary
+                } else {
+                    ButtonStyle::Outline
+                })
+                .show(ui);
+            if r1.clicked {
+                actions.push(UiAction::Command(WorkerCommand::SetWatching(!snap.watching)));
+            }
+            tip_hits.push((
+                r1.rect,
+                "cmd_watch",
+                "Surveillance automatique",
+                "Détecte passivement les jeux Steam et watch_processes. Active puis restaure automatiquement l'état du PC.",
+            ));
+
+            let r2 = Button::new("Activer")
+                .small()
+                .pill()
+                .shine()
+                .icon(Icon::Play)
+                .show(ui);
+            if r2.clicked {
+                actions.push(UiAction::Command(WorkerCommand::ActivateNow));
+            }
+            tip_hits.push((
+                r2.rect,
+                "cmd_act",
+                "Activer le mode jeu",
+                "Ferme proprement les apps armées, arrête les services cochés, bascule le plan d'alimentation et nettoie la RAM.",
+            ));
+
+            let r3 = Button::new("Restaurer")
+                .small()
+                .pill()
+                .outline()
+                .icon(Icon::Stop)
+                .show(ui);
+            if r3.clicked {
+                actions.push(UiAction::Command(WorkerCommand::RestoreNow));
+            }
+            tip_hits.push((
+                r3.rect,
+                "cmd_res",
+                "Restaurer l'état précédent",
+                "Relance les services arrêtés, rétablit le plan d'alimentation et réouvre les apps autorisées depuis state.json.",
+            ));
+
+            let r4 = Button::new(clean_lbl)
+                .small()
+                .pill()
+                .secondary()
+                .icon(Icon::Bolt)
+                .loading(snap.memory_clean_in_progress)
+                .show(ui);
+            if r4.clicked {
+                actions.push(UiAction::Command(WorkerCommand::CleanMemoryNow(
+                    "manuel (GUI)".to_string(),
+                )));
+            }
+            tip_hits.push((
+                r4.rect,
+                "cmd_clean",
+                "Nettoyer la RAM maintenant",
+                "Purge immédiatement les zones cochées dans l'onglet RAM. Raccourci global : Ctrl+Shift+M.",
+            ));
+
+            let r5 = Button::new("Dry-Run")
+                .small()
+                .pill()
+                .ghost()
+                .icon(Icon::Terminal)
+                .show(ui);
+            if r5.clicked {
+                actions.push(UiAction::Command(WorkerCommand::RunDryRun));
+            }
+            tip_hits.push((
+                r5.rect,
+                "cmd_dry",
+                "Simulation sans risque",
+                "Affiche dans le journal ce qui serait touché (apps, services, RAM, alimentation) sans rien modifier.",
+            ));
+
+            let r6 = Button::new("config.json")
+                .small()
+                .pill()
+                .ghost()
+                .icon(Icon::Sliders)
+                .show(ui);
+            if r6.clicked {
+                actions.push(UiAction::OpenConfig);
+            }
+            tip_hits.push((
+                r6.rect,
+                "cmd_cfg",
+                "Ouvrir config.json",
+                "Ouvre le fichier de configuration dans votre éditeur par défaut.",
+            ));
+
+            let r7 = Button::new("Recharger").small().pill().ghost().show(ui);
+            if r7.clicked {
+                actions.push(UiAction::Command(WorkerCommand::ReloadConfig));
+            }
+            tip_hits.push((
+                r7.rect,
+                "cmd_reload",
+                "Recharger la configuration",
+                "Relit config.json depuis le disque et actualise immédiatement toutes les listes.",
+            ));
+        });
+
+        for (r, k, t, b) in tip_hits {
+            self.note_tip(ui, r, k, t, b);
+        }
+
+        // Indicateur de raccourci global Ctrl+Shift+M aligné à droite
+        if snap.config.memory_cleaner.enable_hotkey && area.w > 860.0 {
+            let theme = ui.theme().clone();
+            let kbd_w = 136.0;
+            let kr = Rect::new(area.right() - kbd_w, area.center().y - 13.0, kbd_w, 26.0);
+            ui.row_at(kr, |ui| {
+                Kbd::new("Ctrl").show(ui);
+                Kbd::new("Shift").show(ui);
+                Kbd::new("M").show(ui);
+            });
+            ui.text_in(
+                Rect::new(kr.x - 42.0, area.y, 38.0, area.h),
+                "RAM",
+                11.0,
+                Weight::Medium,
+                theme.text_faint,
+                Align::Right,
+            );
+        }
+    }
+
+    // ---- Onglet 0 : Analyse temps réel ------------------------------------
+
+    fn draw_analyzer_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        snap: &UiSnapshot,
+        panel: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let theme = ui.theme().clone();
+        let pad = 14.0;
+        let inner = panel.shrink(pad);
+
+        // Barre d'outils (filtres, tri, recherche, réordonner)
+        let bar_r = Rect::new(inner.x, inner.y, inner.w, 38.0);
+        let prev_filter = self.filter_idx;
+        let prev_sort = self.sort_idx;
+        let filter_w = 252.0;
+        let sort_w = 312.0;
+        let resort_w = 104.0;
+        let search_w = (bar_r.w - filter_w - sort_w - resort_w - 24.0).max(96.0);
+
+        ui.at(Rect::new(bar_r.x, bar_r.y, filter_w, 38.0), |ui| {
+            Segmented::new(&mut self.filter_idx, &["Non ess.", "Kill ON", "Toutes"])
+                .full_width()
+                .show(ui);
+        });
+        let sort_x = bar_r.x + filter_w + 8.0;
+        ui.at(Rect::new(sort_x, bar_r.y, sort_w, 38.0), |ui| {
+            Segmented::new(&mut self.sort_idx, &["Impact", "RAM", "CPU", "GPU", "Nom"])
+                .full_width()
+                .show(ui);
+        });
+        let search_x = sort_x + sort_w + 8.0;
+        if bar_r.right() - (search_x + resort_w + 8.0) >= 80.0 {
+            ui.at(Rect::new(search_x, bar_r.y - 3.0, search_w, 44.0), |ui| {
+                TextField::new(&mut self.search_analyzer)
+                    .placeholder("Filtrer...")
+                    .icon(Icon::Search)
+                    .width(search_w)
+                    .show(ui);
+            });
+        }
+        let resort_r = Rect::new(bar_r.right() - resort_w, bar_r.y + 3.0, resort_w, 32.0);
+        let resort_resp = ui.at(resort_r, |ui| {
+            Button::new("Réordonner").small().secondary().full_width().show(ui)
+        });
+        if resort_resp.clicked || self.filter_idx != prev_filter || self.sort_idx != prev_sort {
+            self.pending_resort = true;
+        }
+        self.note_tip(
+            ui,
+            resort_r,
+            "an_resort",
+            "Réordonner la liste",
+            "Applique immédiatement le tri actif. Sinon, l'ordre reste figé pour éviter que les lignes bougent pendant un clic.",
+        );
+
+        // En-têtes de colonnes
+        let hdr_y = bar_r.bottom() + 10.0;
+        let list_x = inner.x;
+        let list_w = inner.w - 10.0;
+        let act_w = 166.0;
+        let st_w = 128.0;
+        let gpu_w = 96.0;
+        let cpu_w = 58.0;
+        let ram_w = 74.0;
+        let col_act = list_x + list_w - act_w;
+        let col_st = col_act - st_w;
+        let col_gpu = col_st - gpu_w;
+        let col_cpu = col_gpu - cpu_w;
+        let col_ram = col_cpu - ram_w;
+
+        for (lbl, x, w, al) in [
+            ("Application  ·  Rôle  ·  Processus", list_x + 10.0, col_ram - list_x - 14.0, Align::Left),
+            ("RAM", col_ram, ram_w - 8.0, Align::Right),
+            ("CPU", col_cpu, cpu_w - 8.0, Align::Right),
+            ("GPU / VRAM", col_gpu, gpu_w - 8.0, Align::Right),
+            ("Statut", col_st, st_w, Align::Center),
+            ("Actions", col_act, act_w, Align::Center),
+        ] {
+            ui.text_in(
+                Rect::new(x, hdr_y, w, 18.0),
+                lbl,
+                11.0,
+                Weight::Semibold,
+                theme.text_faint,
+                al,
+            );
+        }
+
+        let list_r = Rect::new(inner.x, hdr_y + 22.0, inner.w, (inner.bottom() - (hdr_y + 22.0)).max(60.0));
+        self.hover_in_analyzer_list = ui.input().pointer.is_some_and(|p| list_r.contains(p));
+
+        let force_resort = self.pending_resort;
+        self.pending_resort = false;
+        let filter_mode = self.filter_mode();
+        let sort_mode = self.sort_mode();
+        let mut items = analyzer::apply_stable_order(
+            &mut self.pinned_order,
+            &snap.analyzed_apps,
+            filter_mode,
+            sort_mode,
+            force_resort,
+            self.hover_in_analyzer_list,
+            &self.last_displayed_apps,
+        );
+        self.last_displayed_apps = items.clone();
+
+        let query = self.search_analyzer.trim().to_ascii_lowercase();
+        if !query.is_empty() {
+            items.retain(|a| {
+                a.display_name.to_ascii_lowercase().contains(&query)
+                    || a.name.to_ascii_lowercase().contains(&query)
+                    || a.app_role.to_ascii_lowercase().contains(&query)
+            });
+        }
+
+        if items.is_empty() {
+            let msg = if !query.is_empty() {
+                "Aucune application ne correspond à votre recherche."
+            } else if self.filter_mode() == FilterMode::ArmedOnly {
+                "Aucune application armée (Kill ON) pour le moment."
+            } else {
+                "Collecte des compteurs RAM / CPU / GPU en cours..."
+            };
+            ui.text_in(list_r, msg, 13.5, Weight::Regular, theme.text_dim, Align::Center);
+            return;
+        }
+
+        let row_h = 46.0;
+        let view_top = list_r.y;
+        let view_bottom = list_r.bottom();
+        let mut tips = Vec::new();
+
+        ui.at(list_r, |ui| {
+            ui.scroll(list_r.h, false, |ui| {
+                for app in &items {
+                    let slot = ui.allocate(vec2(ui.available_width(), row_h));
+                    if slot.bottom() < view_top - row_h || slot.y > view_bottom + row_h {
+                        continue;
+                    }
+                    let row_r = Rect::new(slot.x, slot.y + 1.0, slot.w, row_h - 4.0);
+                    let is_protected = matches!(app.status, AppStopStatus::Protected(_));
+                    ui.fill(row_r, 9.0, theme.surface_alt);
+                    ui.stroke(
+                        row_r,
+                        9.0,
+                        1.0,
+                        if is_protected {
+                            theme.warning.alpha(0.45)
+                        } else {
+                            theme.border
+                        },
+                    );
+
+                    // 2 lignes d'identification
+                    let title = if app.instance_count > 1 {
+                        format!("{} ({})", app.display_name, app.instance_count)
+                    } else {
+                        app.display_name.clone()
+                    };
+                    let sub = match &app.window_title {
+                        Some(wt) if !wt.eq_ignore_ascii_case(&app.display_name) => {
+                            format!("{} · {} · {wt}", app.app_role, app.name)
+                        }
+                        _ => format!("{} · {}", app.app_role, app.name),
+                    };
+                    let name_w = (col_ram - row_r.x - 16.0).max(80.0);
+                    ui.text_in(
+                        Rect::new(row_r.x + 10.0, row_r.y + 5.0, name_w, 17.0),
+                        &ellipsize(&title, 12.5, Weight::Semibold, name_w),
+                        12.5,
+                        Weight::Semibold,
+                        theme.text,
+                        Align::Left,
+                    );
+                    ui.text_in(
+                        Rect::new(row_r.x + 10.0, row_r.y + 22.0, name_w, 15.0),
+                        &ellipsize(&sub, 11.0, Weight::Regular, name_w),
+                        11.0,
+                        Weight::Regular,
+                        theme.text_dim,
+                        Align::Left,
+                    );
+
+                    ui.text_in(
+                        Rect::new(col_ram, row_r.y, ram_w - 8.0, row_r.h),
+                        &format!("{} Mo", app.ram_mb),
+                        12.0,
+                        Weight::Medium,
+                        theme.text,
+                        Align::Right,
+                    );
+                    ui.text_in(
+                        Rect::new(col_cpu, row_r.y, cpu_w - 8.0, row_r.h),
+                        &format!("{:.1}%", app.cpu_percent),
+                        12.0,
+                        Weight::Regular,
+                        if app.cpu_percent >= 5.0 {
+                            theme.warning
+                        } else {
+                            theme.text_dim
+                        },
+                        Align::Right,
+                    );
+                    let gpu_str = if app.vram_mb > 0 || app.gpu_percent >= 0.1 {
+                        format!("{:.0}% / {} Mo", app.gpu_percent, app.vram_mb)
+                    } else {
+                        "-".to_string()
+                    };
+                    ui.text_in(
+                        Rect::new(col_gpu, row_r.y, gpu_w - 8.0, row_r.h),
+                        &gpu_str,
+                        11.5,
+                        Weight::Regular,
+                        if app.vram_mb >= 40 || app.gpu_percent >= 2.0 {
+                            theme.accent
+                        } else {
+                            theme.text_dim
+                        },
+                        Align::Right,
+                    );
+
+                    let st_tone = match app.status {
+                        AppStopStatus::KillEnabled => Tone::Success,
+                        AppStopStatus::Whitelisted => Tone::Accent,
+                        AppStopStatus::StoppableCandidate => Tone::Warning,
+                        AppStopStatus::Protected(_) => Tone::Danger,
+                        _ => Tone::Neutral,
+                    };
+                    let st_label = app.status.short_label();
+                    let sw = measure(st_label, 12.0, Weight::Semibold) + 20.0;
+                    ui.at(
+                        Rect::new(col_st + (st_w - sw) * 0.5, row_r.center().y - 12.0, sw, 24.0),
+                        |ui| {
+                            Badge::new(st_label).tone(st_tone).show(ui);
+                        },
+                    );
+
+                    if !is_protected {
+                        ui.keyed(&app.normalized_name, |ui| {
+                            if matches!(app.status, AppStopStatus::Whitelisted) {
+                                let r = Rect::new(col_act + 8.0, row_r.center().y - 15.0, act_w - 16.0, 30.0);
+                                let resp = ui.at(r, |ui| {
+                                    Button::new("Retirer WL").small().secondary().full_width().show(ui)
+                                });
+                                if resp.clicked {
+                                    actions.push(UiAction::Command(WorkerCommand::RemoveFromWhitelist {
+                                        name: app.name.clone(),
+                                    }));
+                                }
+                            } else {
+                                let kill_on = matches!(app.status, AppStopStatus::KillEnabled);
+                                let rk = Rect::new(col_act + 6.0, row_r.center().y - 15.0, 82.0, 30.0);
+                                let resp_k = ui.at(rk, |ui| {
+                                    Button::new(if kill_on { "Kill ON" } else { "+ Kill" })
+                                        .small()
+                                        .style(if kill_on {
+                                            ButtonStyle::Primary
+                                        } else {
+                                            ButtonStyle::Secondary
+                                        })
+                                        .full_width()
+                                        .show(ui)
+                                });
+                                if resp_k.clicked {
+                                    actions.push(UiAction::Command(WorkerCommand::ToggleKillByName {
+                                        name: app.name.clone(),
+                                        category: app.suggested_category,
+                                    }));
+                                }
+
+                                let rw = Rect::new(rk.right() + 6.0, row_r.center().y - 15.0, 64.0, 30.0);
+                                let resp_w = ui.at(rw, |ui| {
+                                    Button::new("+ WL").small().outline().full_width().show(ui)
+                                });
+                                if resp_w.clicked {
+                                    actions.push(UiAction::Command(WorkerCommand::AddToWhitelist {
+                                        name: app.name.clone(),
+                                    }));
+                                }
+                            }
+                        });
+                    }
+
+                    let tip_body = match app.status {
+                        AppStopStatus::Protected(reason) => format!(
+                            "Processus : {} ({} instance(s))\nProtégé par la denylist : {reason}.",
+                            app.name, app.instance_count
+                        ),
+                        AppStopStatus::KillEnabled => format!(
+                            "Processus : {} ({} instance(s))\nArmée : fermée automatiquement pendant un jeu.",
+                            app.name, app.instance_count
+                        ),
+                        AppStopStatus::Whitelisted => format!(
+                            "Processus : {} ({} instance(s))\nProtégée par votre whitelist (fermeture et Working Set ignorés).",
+                            app.name, app.instance_count
+                        ),
+                        _ => format!(
+                            "Processus : {} ({} instance(s))\nRôle : {}\nRAM {} Mo · CPU {:.1}% · VRAM {} Mo.",
+                            app.name, app.instance_count, app.app_role, app.ram_mb, app.cpu_percent, app.vram_mb
+                        ),
+                    };
+                    tips.push((
+                        Rect::new(row_r.x, row_r.y, (col_act - row_r.x).max(60.0), row_r.h),
+                        format!("an_row_{}", app.normalized_name),
+                        app.display_name.clone(),
+                        tip_body,
+                    ));
+                }
+            });
+        });
+
+        for (r, k, t, b) in tips {
+            self.note_tip(ui, r, k, t, b);
+        }
+    }
+
+    // ---- Onglet 1 : Apps à fermer -----------------------------------------
+
+    fn draw_kill_list_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        snap: &UiSnapshot,
+        panel: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let theme = ui.theme().clone();
+        let inner = panel.shrink(14.0);
+
+        let eligible_rules: Vec<&ProcessRule> = snap
+            .config
+            .kill_processes
+            .iter()
+            .filter(|r| {
+                !safety::is_os_auto_respawn_helper(&r.name)
+                    && !safety::is_non_relaunchable_console_or_helper(&r.name)
+            })
+            .collect();
+        let eligible_count = eligible_rules.len();
+        let armed_count = eligible_rules.iter().filter(|r| r.relaunch_on_exit).count();
+
+        // En-tête : interrupteur global relance + Toutes + recherche
+        let bar_r = Rect::new(inner.x, inner.y, inner.w, 38.0);
+        let mut master = snap.config.relaunch_all_closed_apps;
+        let master_lbl = format!("Relancer auto à la fin ({armed_count}/{eligible_count})");
+        let master_w = measure(&master_lbl, 13.0, Weight::Regular) + 64.0;
+        let master_r = Rect::new(bar_r.x, bar_r.y + 3.0, master_w, 32.0);
+        let master_resp = ui.at(master_r, |ui| {
+            Toggle::new(&mut master).label(&master_lbl).show(ui)
+        });
+        if master_resp.changed {
+            actions.push(UiAction::Command(WorkerCommand::ToggleAutoRelaunchAll));
+        }
+        self.note_tip(
+            ui,
+            master_r,
+            "kl_master",
+            "Interrupteur global de relance",
+            "Si désactivé, aucune application fermée ne sera relancée à la fin du jeu. Si activé, les apps marquées « Relance » sont relancées (mode normal non-Admin, MSIX/Store et Squirrel).",
+        );
+
+        let all_r = Rect::new(master_r.right() + 12.0, bar_r.y + 3.0, 96.0, 32.0);
+        let all_resp = ui.at(all_r, |ui| {
+            Button::new("Toutes")
+                .small()
+                .pill()
+                .secondary()
+                .icon(Icon::Check)
+                .full_width()
+                .show(ui)
+        });
+        if all_resp.clicked {
+            actions.push(UiAction::Command(WorkerCommand::SetAllRelaunch(true)));
+        }
+        self.note_tip(
+            ui,
+            all_r,
+            "kl_all",
+            "Armer la relance sur toutes les apps",
+            "Active la relance sur 100 % des applications de bureau (exclut consoles et helpers OS).",
+        );
+
+        let search_w = (bar_r.right() - (all_r.right() + 12.0)).clamp(120.0, 260.0);
+        ui.at(Rect::new(bar_r.right() - search_w, bar_r.y - 3.0, search_w, 44.0), |ui| {
+            TextField::new(&mut self.search_kill)
+                .placeholder("Rechercher une app...")
+                .icon(Icon::Search)
+                .width(search_w)
+                .show(ui);
+        });
+
+        let query = self.search_kill.trim().to_ascii_lowercase();
+        let filtered: Vec<(usize, &ProcessRule)> = snap
+            .config
+            .kill_processes
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                if query.is_empty() {
+                    return true;
+                }
+                let fname = safety::friendly_app_info(&r.name)
+                    .map(|(f, _)| f.to_ascii_lowercase())
+                    .unwrap_or_default();
+                r.name.to_ascii_lowercase().contains(&query) || fname.contains(&query)
+            })
+            .collect();
+
+        let list_r = Rect::new(inner.x, bar_r.bottom() + 12.0, inner.w, (inner.bottom() - (bar_r.bottom() + 12.0)).max(60.0));
+        let row_h = 46.0;
+        let view_top = list_r.y;
+        let view_bottom = list_r.bottom();
+        let mut tips = Vec::new();
+
+        ui.at(list_r, |ui| {
+            ui.scroll(list_r.h, false, |ui| {
+                for (idx, rule) in filtered {
+                    let slot = ui.allocate(vec2(ui.available_width(), row_h));
+                    if slot.bottom() < view_top - row_h || slot.y > view_bottom + row_h {
+                        continue;
+                    }
+                    let row_r = Rect::new(slot.x, slot.y + 1.0, slot.w, row_h - 4.0);
+                    let denied = safety::is_process_denied(&rule.name);
+                    let whitelisted =
+                        safety::is_whitelisted_process(&rule.name, &snap.config.whitelist_processes);
+
+                    ui.fill(row_r, 9.0, theme.surface_alt);
+                    ui.stroke(
+                        row_r,
+                        9.0,
+                        1.0,
+                        if denied {
+                            theme.warning.alpha(0.55)
+                        } else if whitelisted {
+                            theme.accent.alpha(0.55)
+                        } else {
+                            theme.border
+                        },
+                    );
+
+                    ui.keyed(&rule.name, |ui| {
+                        let sw_r = Rect::new(row_r.x + 10.0, row_r.center().y - 10.0, 38.0, 20.0);
+                        let sw_on = rule.enabled && !denied && !whitelisted;
+                        if spring_switch(ui, sw_r, sw_on, !denied && !whitelisted) {
+                            actions.push(UiAction::Command(WorkerCommand::ToggleProcess(idx)));
+                        }
+
+                        let controls_w = 342.0;
+                        let name_x = sw_r.right() + 12.0;
+                        let name_w = (row_r.right() - controls_w - name_x - 10.0).max(80.0);
+                        let norm = safety::normalize_process_name(&rule.name);
+                        let friendly = match safety::friendly_app_info(&rule.name) {
+                            Some((fname, _)) => format!("{fname} ({})", rule.name),
+                            None => rule.name.clone(),
+                        };
+                        let live = snap
+                            .analyzed_apps
+                            .iter()
+                            .find(|a| a.normalized_name == norm)
+                            .map(|a| {
+                                if a.vram_mb > 0 {
+                                    format!("{} Mo RAM · {} Mo VRAM", a.ram_mb, a.vram_mb)
+                                } else {
+                                    format!("{} Mo RAM", a.ram_mb)
+                                }
+                            })
+                            .unwrap_or_else(|| "inactif".to_string());
+
+                        ui.text_in(
+                            Rect::new(name_x, row_r.y + 5.0, name_w, 17.0),
+                            &ellipsize(&friendly, 12.5, Weight::Semibold, name_w),
+                            12.5,
+                            Weight::Semibold,
+                            theme.text,
+                            Align::Left,
+                        );
+                        ui.text_in(
+                            Rect::new(name_x, row_r.y + 22.0, name_w, 15.0),
+                            &live,
+                            11.0,
+                            Weight::Regular,
+                            if denied {
+                                theme.warning
+                            } else if whitelisted {
+                                theme.accent
+                            } else {
+                                theme.text_dim
+                            },
+                            Align::Left,
+                        );
+
+                        // Contrôles alignés à droite : Cat, Doux/Force, Relance, WL, Suppr
+                        let mut cx = row_r.right() - controls_w;
+                        let cy = row_r.center().y;
+
+                        let cat_txt = rule.category.to_string().to_ascii_uppercase();
+                        ui.at(Rect::new(cx, cy - 12.0, 50.0, 24.0), |ui| {
+                            Badge::new(&cat_txt).show(ui);
+                        });
+                        cx += 56.0;
+
+                        let fk_r = Rect::new(cx, cy - 15.0, 62.0, 30.0);
+                        let fk_resp = ui.at(fk_r, |ui| {
+                            Button::new(if rule.force_kill { "Force" } else { "Doux" })
+                                .small()
+                                .style(if rule.force_kill {
+                                    ButtonStyle::Outline
+                                } else {
+                                    ButtonStyle::Secondary
+                                })
+                                .full_width()
+                                .show(ui)
+                        });
+                        if fk_resp.clicked {
+                            actions.push(UiAction::Command(WorkerCommand::ToggleForceKill(idx)));
+                        }
+                        tips.push((
+                            fk_r,
+                            format!("kl_fk_{idx}"),
+                            if rule.force_kill { "Mode Force" } else { "Mode Doux" }.to_string(),
+                            if rule.force_kill {
+                                "Envoie WM_CLOSE puis termine les processus du groupe s'ils résistent (Spotify, Discord, Widgets)."
+                            } else {
+                                "Envoie WM_CLOSE aux fenêtres visibles. Les apps réduites en tray sont aussi fermées proprement."
+                            }
+                            .to_string(),
+                        ));
+                        cx += 68.0;
+
+                        let non_rel = safety::is_non_relaunchable_console_or_helper(&rule.name);
+                        let will_rel = !non_rel && optimizer::should_relaunch_rule(rule, &snap.config);
+                        let rel_r = Rect::new(cx, cy - 15.0, 106.0, 30.0);
+                        if non_rel {
+                            ui.at(Rect::new(cx + 8.0, cy - 12.0, 90.0, 24.0), |ui| {
+                                Badge::new("CLI / Helper").show(ui);
+                            });
+                            tips.push((
+                                rel_r,
+                                format!("kl_rel_{idx}"),
+                                "Non relancé automatiquement".to_string(),
+                                "Exécutable console ou helper interne : la relance automatique est bloquée.".to_string(),
+                            ));
+                        } else {
+                            let rel_lbl = if will_rel {
+                                "Relance ON"
+                            } else if rule.relaunch_on_exit && !snap.config.relaunch_all_closed_apps {
+                                "Global OFF"
+                            } else {
+                                "Relance OFF"
+                            };
+                            let rel_resp = ui.at(rel_r, |ui| {
+                                Button::new(rel_lbl)
+                                    .small()
+                                    .style(if will_rel {
+                                        ButtonStyle::Primary
+                                    } else {
+                                        ButtonStyle::Secondary
+                                    })
+                                    .full_width()
+                                    .show(ui)
+                            });
+                            if rel_resp.clicked {
+                                actions.push(UiAction::Command(WorkerCommand::ToggleRelaunch(idx)));
+                            }
+                            tips.push((
+                                rel_r,
+                                format!("kl_rel_{idx}"),
+                                "Relance à la fermeture du jeu".to_string(),
+                                if !snap.config.relaunch_all_closed_apps {
+                                    "Attention : l'interrupteur global est OFF, aucune app ne sera relancée."
+                                } else if will_rel {
+                                    "Cette app sera relancée automatiquement en mode normal non-Admin."
+                                } else {
+                                    "Ne sera pas relancée à la fin du jeu."
+                                }
+                                .to_string(),
+                            ));
+                        }
+                        cx += 112.0;
+
+                        let wl_r = Rect::new(cx, cy - 15.0, 62.0, 30.0);
+                        let wl_resp = ui.at(wl_r, |ui| {
+                            Button::new(if whitelisted { "WL ON" } else { "+ WL" })
+                                .small()
+                                .style(if whitelisted {
+                                    ButtonStyle::Primary
+                                } else {
+                                    ButtonStyle::Outline
+                                })
+                                .full_width()
+                                .show(ui)
+                        });
+                        if wl_resp.clicked {
+                            if whitelisted {
+                                actions.push(UiAction::Command(WorkerCommand::RemoveFromWhitelist {
+                                    name: rule.name.clone(),
+                                }));
+                            } else {
+                                actions.push(UiAction::Command(WorkerCommand::AddToWhitelist {
+                                    name: rule.name.clone(),
+                                }));
+                            }
+                        }
+                        cx += 68.0;
+
+                        let del_r = Rect::new(cx, cy - 15.0, 30.0, 30.0);
+                        let del_resp = ui.at(del_r, |ui| {
+                            IconButton::new(Icon::Close)
+                                .style(ButtonStyle::Danger)
+                                .size(30.0)
+                                .show(ui)
+                        });
+                        if del_resp.clicked {
+                            actions.push(UiAction::Command(WorkerCommand::RemoveKillProcess(idx)));
+                        }
+                        tips.push((
+                            del_r,
+                            format!("kl_del_{idx}"),
+                            "Supprimer la règle".to_string(),
+                            "Retire définitivement cette application de kill_processes dans config.json.".to_string(),
+                        ));
+
+                        if !rule.note.is_empty() {
+                            tips.push((
+                                Rect::new(name_x, row_r.y, name_w, row_r.h),
+                                format!("kl_row_{idx}"),
+                                friendly,
+                                rule.note.clone(),
+                            ));
+                        }
+                    });
+                }
+            });
+        });
+
+        for (r, k, t, b) in tips {
+            self.note_tip(ui, r, k, t, b);
+        }
+    }
+
+    // ---- Onglet 2 : Nettoyeur RAM -----------------------------------------
+
+    fn draw_memory_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        snap: &UiSnapshot,
+        panel: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let theme = ui.theme().clone();
+        let inner = panel.shrink(14.0);
+        let mc = &snap.config.memory_cleaner;
+
+        // Bandeau supérieur
+        let banner_r = Rect::new(inner.x, inner.y, inner.w, 60.0);
+        ui.fill(banner_r, 12.0, theme.surface_alt);
+        ui.stroke(banner_r, 12.0, 1.0, theme.border);
+
+        let btn_w = 258.0;
+        let btn_r = Rect::new(banner_r.right() - btn_w - 12.0, banner_r.y + 11.0, btn_w, 38.0);
+        let btn_lbl = if snap.memory_clean_in_progress {
+            "Nettoyage en cours..."
+        } else {
+            "Nettoyer la RAM maintenant"
+        };
+        let btn_resp = ui.at(btn_r, |ui| {
+            Button::new(btn_lbl)
+                .shine()
+                .pill()
+                .icon(Icon::Bolt)
+                .loading(snap.memory_clean_in_progress)
+                .full_width()
+                .show(ui)
+        });
+        if btn_resp.clicked {
+            actions.push(UiAction::Command(WorkerCommand::CleanMemoryNow(
+                "manuel (GUI)".to_string(),
+            )));
+        }
+
+        let info_w = (btn_r.x - banner_r.x - 28.0).max(160.0);
+        let phys = format!(
+            "Physique : {} / {} Mo libres ({}% chargée)  •  Virtuelle : {} / {} Mo libres",
+            snap.metrics.ram_free_mb,
+            snap.metrics.ram_total_mb,
+            snap.metrics.ram_load_percent,
+            snap.metrics.virtual_free_mb,
+            snap.metrics.virtual_total_mb
+        );
+        ui.text_in(
+            Rect::new(banner_r.x + 14.0, banner_r.y + 10.0, info_w, 20.0),
+            &ellipsize(&phys, 13.0, Weight::Semibold, info_w),
+            13.0,
+            Weight::Semibold,
+            theme.text,
+            Align::Left,
+        );
+        let last = match &snap.last_memory_clean {
+            Some(rep) => format!("Dernier nettoyage : {}", rep.format_compact_summary()),
+            None if !snap.elevated => {
+                "Mode Non-Admin : relancez en administrateur pour activer le nettoyage noyau.".to_string()
+            }
+            None => "Portage natif 100 % Rust de WinMemoryCleaner  ·  Raccourci Ctrl+Shift+M".to_string(),
+        };
+        ui.text_in(
+            Rect::new(banner_r.x + 14.0, banner_r.y + 32.0, info_w, 18.0),
+            &ellipsize(&last, 12.0, Weight::Regular, info_w),
+            12.0,
+            Weight::Regular,
+            if snap.last_memory_clean.is_some() {
+                theme.success
+            } else if !snap.elevated {
+                theme.warning
+            } else {
+                theme.text_dim
+            },
+            Align::Left,
+        );
+
+        // Corps 2 colonnes scrollable
+        let body_r = Rect::new(
+            inner.x,
+            banner_r.bottom() + 12.0,
+            inner.w,
+            (inner.bottom() - (banner_r.bottom() + 12.0)).max(120.0),
+        );
+        let gap = 12.0;
+        let left_w = ((body_r.w - 10.0 - gap) * 0.50).floor();
+        let right_w = (body_r.w - 10.0 - gap - left_w).max(200.0);
+        let mut tips = Vec::new();
+
+        ui.at(body_r, |ui| {
+            ui.scroll(body_r.h, false, |ui| {
+                ui.row(|ui| {
+                    // Colonne gauche : 8 zones mémoire
+                    ui.column(left_w, |ui| {
+                        ui.card(|ui| {
+                            ui.paragraph(
+                                "Zones mémoire à nettoyer",
+                                14.0,
+                                Weight::Semibold,
+                                theme.text,
+                                Align::Left,
+                            );
+                            for area in MemoryArea::ALL {
+                                let mut on = mc.areas.is_enabled(*area);
+                                let resp = Toggle::new(&mut on)
+                                    .label(area.label_fr())
+                                    .spread()
+                                    .show(ui);
+                                if resp.changed {
+                                    actions.push(UiAction::Command(WorkerCommand::ToggleMemoryArea(*area)));
+                                }
+                                tips.push((
+                                    resp.rect,
+                                    format!("mc_area_{}", area.cli_key()),
+                                    area.label_fr().to_string(),
+                                    area.description_fr().to_string(),
+                                ));
+                            }
+                        });
+                    });
+
+                    // Colonne droite : Automatisation + Exclusions Working Set
+                    ui.column(right_w, |ui| {
+                        ui.card(|ui| {
+                            ui.paragraph(
+                                "Automatisation & options",
+                                14.0,
+                                Weight::Semibold,
+                                theme.text,
+                                Align::Left,
+                            );
+                            let mut t_start = mc.clean_on_game_start;
+                            let r1 = Toggle::new(&mut t_start)
+                                .label("Nettoyer au lancement d'un jeu")
+                                .spread()
+                                .show(ui);
+                            if r1.changed {
+                                actions.push(UiAction::Command(WorkerCommand::ToggleCleanOnGameStart));
+                            }
+                            tips.push((
+                                r1.rect,
+                                "mc_start".to_string(),
+                                "Nettoyage auto au lancement".to_string(),
+                                "Purge les zones cochées à chaque démarrage ou changement de jeu détecté.".to_string(),
+                            ));
+
+                            let mut t_game = mc.clean_while_gaming;
+                            let r2 = Toggle::new(&mut t_game)
+                                .label("Anti-stutter en jeu (Standby < 20%)")
+                                .spread()
+                                .show(ui);
+                            if r2.changed {
+                                actions.push(UiAction::Command(WorkerCommand::ToggleCleanWhileGaming));
+                            }
+                            tips.push((
+                                r2.rect,
+                                "mc_gaming".to_string(),
+                                "Anti-stutter en partie".to_string(),
+                                "Si la RAM libre descend sous 20 % en jeu, purge uniquement la Standby List / cache noyau (cooldown 3 min, zéro OpenProcess).".to_string(),
+                            ));
+
+                            let mut t_hk = mc.enable_hotkey;
+                            if Toggle::new(&mut t_hk)
+                                .label("Raccourci global Ctrl+Shift+M")
+                                .spread()
+                                .show(ui)
+                                .changed
+                            {
+                                actions.push(UiAction::Command(WorkerCommand::ToggleMemoryHotkey));
+                            }
+
+                            let mut t_notif = mc.show_notifications;
+                            if Toggle::new(&mut t_notif)
+                                .label("Notifications après nettoyage")
+                                .spread()
+                                .show(ui)
+                                .changed
+                            {
+                                actions.push(UiAction::Command(WorkerCommand::ToggleMemoryNotifications));
+                            }
+
+                            let mut t_prot = mc.protect_games_and_whitelist;
+                            if Toggle::new(&mut t_prot)
+                                .label("Protéger jeux & Whitelist (Working Set)")
+                                .spread()
+                                .show(ui)
+                                .changed
+                            {
+                                actions.push(UiAction::Command(WorkerCommand::ToggleProtectGamesInCleaner));
+                            }
+
+                            ui.divider();
+
+                            let interval_lbl = match mc.auto_clean_interval_mins {
+                                0 => "Période : OFF".to_string(),
+                                m if m >= 60 && m % 60 == 0 => format!("Période : {} h", m / 60),
+                                m => format!("Période : {m} min"),
+                            };
+                            let thresh_lbl = if mc.auto_clean_below_free_percent == 0 {
+                                "Seuil libre : OFF".to_string()
+                            } else {
+                                format!("Si libre < {}%", mc.auto_clean_below_free_percent)
+                            };
+                            let half = ((ui.available_width() - 10.0) * 0.5).max(110.0);
+                            ui.row(|ui| {
+                                ui.column(half, |ui| {
+                                    if Button::new(&interval_lbl)
+                                        .small()
+                                        .style(if mc.auto_clean_interval_mins > 0 {
+                                            ButtonStyle::Primary
+                                        } else {
+                                            ButtonStyle::Secondary
+                                        })
+                                        .full_width()
+                                        .show(ui)
+                                        .clicked
+                                    {
+                                        actions.push(UiAction::Command(WorkerCommand::CycleAutoCleanInterval));
+                                    }
+                                });
+                                ui.column(half, |ui| {
+                                    if Button::new(&thresh_lbl)
+                                        .small()
+                                        .style(if mc.auto_clean_below_free_percent > 0 {
+                                            ButtonStyle::Primary
+                                        } else {
+                                            ButtonStyle::Secondary
+                                        })
+                                        .full_width()
+                                        .show(ui)
+                                        .clicked
+                                    {
+                                        actions.push(UiAction::Command(WorkerCommand::CycleAutoCleanBelowPercent));
+                                    }
+                                });
+                            });
+                        });
+
+                        ui.card(|ui| {
+                            ui.paragraph(
+                                &format!("Exclusions Working Set ({})", mc.excluded_processes.len()),
+                                13.5,
+                                Weight::Semibold,
+                                theme.text,
+                                Align::Left,
+                            );
+                            let input_w = (ui.available_width() - 96.0).max(100.0);
+                            let mut add_submitted = false;
+                            ui.row(|ui| {
+                                let tf = TextField::new(&mut self.new_mem_exclusion)
+                                    .placeholder("Ex: obs64.exe")
+                                    .width(input_w)
+                                    .show(ui);
+                                add_submitted |= tf.clicked;
+                                if Button::new("Ajouter").small().show(ui).clicked {
+                                    add_submitted = true;
+                                }
+                            });
+                            if add_submitted && !self.new_mem_exclusion.trim().is_empty() {
+                                let name = self.new_mem_exclusion.trim().to_string();
+                                self.new_mem_exclusion.clear();
+                                actions.push(UiAction::Command(WorkerCommand::AddMemoryExclusion(name)));
+                            }
+                            if mc.excluded_processes.is_empty() {
+                                ui.caption("Aucune exclusion perso (jeux & Whitelist déjà protégés).");
+                            } else {
+                                for ex in &mc.excluded_processes {
+                                    ui.keyed(ex, |ui| {
+                                        let label_w = (ui.available_width() - 40.0).max(80.0);
+                                        ui.row(|ui| {
+                                            ui.column(label_w, |ui| {
+                                                ui.label(ex);
+                                            });
+                                            if IconButton::new(Icon::Close)
+                                                .style(ButtonStyle::Danger)
+                                                .size(28.0)
+                                                .show(ui)
+                                                .clicked
+                                            {
+                                                actions.push(UiAction::Command(
+                                                    WorkerCommand::RemoveMemoryExclusion(ex.clone()),
+                                                ));
+                                            }
+                                        });
+                                    });
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+        });
+
+        for (r, k, t, b) in tips {
+            self.note_tip(ui, r, k, t, b);
+        }
+    }
+
+    // ---- Onglet 3 : Nettoyeur Disque --------------------------------------
+
+    fn draw_disk_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        snap: &UiSnapshot,
+        panel: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let theme = ui.theme().clone();
+        let inner = panel.shrink(14.0);
+
+        // Bandeau supérieur
+        let banner_r = Rect::new(inner.x, inner.y, inner.w, 60.0);
+        ui.fill(banner_r, 12.0, theme.surface_alt);
+        ui.stroke(banner_r, 12.0, 1.0, theme.border);
+
+        let mut right_x = banner_r.right() - 12.0;
+        if snap.disk_busy {
+            let cancel_r = Rect::new(right_x - 104.0, banner_r.y + 13.0, 104.0, 34.0);
+            if ui
+                .at(cancel_r, |ui| Button::new("Annuler").small().danger().full_width().show(ui))
+                .clicked
+            {
+                actions.push(UiAction::Command(WorkerCommand::CancelDiskOp));
+            }
+            right_x = cancel_r.x - 10.0;
+        } else {
+            let clean_r = Rect::new(right_x - 104.0, banner_r.y + 13.0, 104.0, 34.0);
+            if ui
+                .at(clean_r, |ui| {
+                    Button::new("Nettoyer").small().pill().shine().full_width().show(ui)
+                })
+                .clicked
+            {
+                actions.push(UiAction::Command(WorkerCommand::CleanDiskNow));
+            }
+            let scan_r = Rect::new(clean_r.x - 106.0, banner_r.y + 13.0, 98.0, 34.0);
+            if ui
+                .at(scan_r, |ui| {
+                    Button::new("Analyser")
+                        .small()
+                        .pill()
+                        .secondary()
+                        .icon(Icon::Search)
+                        .full_width()
+                        .show(ui)
+                })
+                .clicked
+            {
+                actions.push(UiAction::Command(WorkerCommand::ScanDiskNow));
+            }
+            right_x = scan_r.x - 12.0;
+        }
+
+        let title_w = (right_x - banner_r.x - 14.0).max(160.0);
+        let headline = if snap.disk_reclaimable_bytes > 0 {
+            format!(
+                "Récupérable (sélection) : {}  •  {}",
+                disk_cleaner::format_bytes(snap.disk_reclaimable_bytes),
+                if snap.disk_source_summary.is_empty() {
+                    "FluentCleaner (Rust)"
+                } else {
+                    &snap.disk_source_summary
+                }
+            )
+        } else if !snap.disk_source_summary.is_empty() {
+            format!("Base : {}", snap.disk_source_summary)
+        } else {
+            "Nettoyeur Disque — Winapp2.ini & Windows Storage (COM)".to_string()
+        };
+        ui.text_in(
+            Rect::new(banner_r.x + 14.0, banner_r.y + 8.0, title_w, 20.0),
+            &ellipsize(&headline, 13.0, Weight::Semibold, title_w),
+            13.0,
+            Weight::Semibold,
+            theme.text,
+            Align::Left,
+        );
+        ui.text_in(
+            Rect::new(banner_r.x + 14.0, banner_r.y + 29.0, title_w, 16.0),
+            &ellipsize(&snap.disk_status, 11.5, Weight::Regular, title_w),
+            11.5,
+            Weight::Regular,
+            if snap.disk_busy {
+                theme.accent
+            } else if snap.disk_reclaimable_bytes > 0 || snap.disk_last_freed_bytes.is_some() {
+                theme.success
+            } else {
+                theme.text_dim
+            },
+            Align::Left,
+        );
+        if snap.disk_busy {
+            ui.at(Rect::new(banner_r.x + 14.0, banner_r.bottom() - 10.0, title_w, 6.0), |ui| {
+                ProgressBar::indeterminate().show(ui);
+            });
+        }
+
+        // Barre de filtres + recherche + défauts sûrs
+        let bar_y = banner_r.bottom() + 10.0;
+        let seg_w = 500.0;
+        let clr_w = 104.0;
+        let def_w = 100.0;
+        let search_w = (inner.w - seg_w - clr_w - def_w - 24.0).max(90.0);
+
+        ui.at(Rect::new(inner.x, bar_y, seg_w, 38.0), |ui| {
+            Segmented::new(
+                &mut self.disk_filter_idx,
+                &["Toutes", "Cochées", "Résultats", "Windows", "Navig.", "Apps"],
+            )
+            .full_width()
+            .show(ui);
+        });
+        let search_x = inner.x + seg_w + 8.0;
+        if inner.right() - (clr_w + def_w + 16.0) - search_x >= 80.0 {
+            ui.at(Rect::new(search_x, bar_y - 3.0, search_w, 44.0), |ui| {
+                TextField::new(&mut self.search_disk)
+                    .placeholder("Rechercher...")
+                    .icon(Icon::Search)
+                    .width(search_w)
+                    .show(ui);
+            });
+        }
+        let clr_r = Rect::new(inner.right() - clr_w, bar_y + 3.0, clr_w, 32.0);
+        if ui
+            .at(clr_r, |ui| Button::new("Tout décocher").small().ghost().full_width().show(ui))
+            .clicked
+        {
+            actions.push(UiAction::Command(WorkerCommand::DeselectAllDiskEntries));
+        }
+        let def_r = Rect::new(clr_r.x - def_w - 6.0, bar_y + 3.0, def_w, 32.0);
+        let def_resp = ui.at(def_r, |ui| {
+            Button::new("Défauts sûrs").small().secondary().full_width().show(ui)
+        });
+        if def_resp.clicked {
+            actions.push(UiAction::Command(WorkerCommand::SelectSafeDiskDefaults));
+        }
+        self.note_tip(
+            ui,
+            def_r,
+            "dc_defaults",
+            "Réinitialiser aux défauts sûrs",
+            "Coche uniquement les déchets sans risque (temp, logs, crashs, caches web). Shaders, cookies, historiques, registre et caches dev restent décochés.",
+        );
+
+        let is_browser = |cat: &str| {
+            let l = cat.to_ascii_lowercase();
+            l.contains("chrome")
+                || l.contains("edge")
+                || l.contains("firefox")
+                || l.contains("brave")
+                || l.contains("opera")
+                || l.contains("vivaldi")
+                || l.contains("arc")
+                || l.contains("safari")
+        };
+        let is_win = |cat: &str| {
+            let l = cat.to_ascii_lowercase();
+            l == "windows" || l.contains("storage (by windows)")
+        };
+
+        let df = DiskFilter::from_index(self.disk_filter_idx);
+        let q = self.search_disk.trim().to_ascii_lowercase();
+        let items: Vec<&DiskEntryView> = snap
+            .disk_entries
+            .iter()
+            .filter(|e| {
+                let f_ok = match df {
+                    DiskFilter::All => true,
+                    DiskFilter::Selected => e.selected,
+                    DiskFilter::WithResults => e.scanned && (e.bytes > 0 || e.file_count + e.reg_count > 0),
+                    DiskFilter::Windows => is_win(&e.category),
+                    DiskFilter::Browsers => is_browser(&e.category),
+                    DiskFilter::Apps => !is_win(&e.category) && !is_browser(&e.category),
+                };
+                if !f_ok {
+                    return false;
+                }
+                if q.is_empty() {
+                    true
+                } else {
+                    e.name.to_ascii_lowercase().contains(&q)
+                        || e.category.to_ascii_lowercase().contains(&q)
+                        || e.summary_fr.to_ascii_lowercase().contains(&q)
+                }
+            })
+            .collect();
+
+        let list_r = Rect::new(inner.x, bar_y + 48.0, inner.w, (inner.bottom() - (bar_y + 48.0)).max(60.0));
+        if items.is_empty() {
+            let msg = if snap.disk_busy {
+                "Chargement / analyse en cours..."
+            } else if !snap.disk_loaded {
+                "Cliquez sur « Analyser » pour charger et scanner les règles."
+            } else {
+                "Aucune règle ne correspond à ce filtre."
+            };
+            ui.text_in(list_r, msg, 13.5, Weight::Regular, theme.text_dim, Align::Center);
+            return;
+        }
+
+        let row_h = 52.0;
+        let view_top = list_r.y;
+        let view_bottom = list_r.bottom();
+        let mut tips = Vec::new();
+
+        ui.at(list_r, |ui| {
+            ui.scroll(list_r.h, false, |ui| {
+                for e in &items {
+                    let slot = ui.allocate(vec2(ui.available_width(), row_h));
+                    if slot.bottom() < view_top - row_h || slot.y > view_bottom + row_h {
+                        continue;
+                    }
+                    let row_r = Rect::new(slot.x, slot.y + 1.0, slot.w, row_h - 4.0);
+                    let risky = !e.safe_default && e.selected;
+                    let border = if e.selected {
+                        if risky {
+                            theme.warning.alpha(0.75)
+                        } else {
+                            theme.accent.alpha(0.65)
+                        }
+                    } else {
+                        theme.border
+                    };
+
+                    ui.keyed(&e.name, |ui| {
+                        let id = ui.id();
+                        let row_resp = ui.interact(id, row_r);
+                        if row_resp.clicked {
+                            actions.push(UiAction::Command(WorkerCommand::ToggleDiskEntry(e.name.clone())));
+                        }
+                        let bg = if row_resp.hovered {
+                            theme.surface_hover
+                        } else {
+                            theme.surface_alt
+                        };
+                        ui.fill(row_r, 9.0, bg);
+                        ui.stroke(row_r, 9.0, 1.0, border);
+
+                        let sw_r = Rect::new(row_r.x + 10.0, row_r.center().y - 10.0, 38.0, 20.0);
+                        draw_switch_visual(ui, sw_r, e.selected, true);
+
+                        let cat_w = 132.0;
+                        let cat_txt = ellipsize(&e.category, 11.5, Weight::Semibold, cat_w - 16.0);
+                        let cat_r = Rect::new(sw_r.right() + 10.0, row_r.center().y - 12.0, cat_w, 24.0);
+                        ui.fill(
+                            cat_r,
+                            12.0,
+                            if e.is_volume_cache {
+                                theme.accent.alpha(0.18)
+                            } else {
+                                theme.surface
+                            },
+                        );
+                        ui.stroke(
+                            cat_r,
+                            12.0,
+                            1.0,
+                            if e.is_volume_cache {
+                                theme.accent.alpha(0.55)
+                            } else {
+                                theme.border
+                            },
+                        );
+                        ui.text_in(
+                            cat_r,
+                            &cat_txt,
+                            11.5,
+                            Weight::Semibold,
+                            if e.is_volume_cache {
+                                theme.accent
+                            } else {
+                                theme.text_dim
+                            },
+                            Align::Center,
+                        );
+
+                        let size_w = 156.0;
+                        let tx = cat_r.right() + 12.0;
+                        let tw = (row_r.right() - size_w - tx - 10.0).max(80.0);
+                        let warn_icon = e.warning.is_some() || risky;
+                        let name_x = if warn_icon {
+                            ui.icon(
+                                Icon::Bell,
+                                Rect::new(tx, row_r.y + 7.0, 14.0, 14.0),
+                                theme.warning,
+                            );
+                            tx + 18.0
+                        } else {
+                            tx
+                        };
+                        let name_col = if warn_icon {
+                            theme.warning
+                        } else if e.selected {
+                            theme.text
+                        } else {
+                            theme.text_dim
+                        };
+                        ui.text_in(
+                            Rect::new(name_x, row_r.y + 6.0, tw - (name_x - tx), 18.0),
+                            &ellipsize(&e.name, 12.5, Weight::Semibold, tw - (name_x - tx)),
+                            12.5,
+                            Weight::Semibold,
+                            name_col,
+                            Align::Left,
+                        );
+                        let summary_line = format!("Nettoie : {}", e.summary_fr);
+                        ui.text_in(
+                            Rect::new(tx, row_r.y + 26.0, tw, 16.0),
+                            &ellipsize(&summary_line, 11.5, Weight::Regular, tw),
+                            11.5,
+                            Weight::Regular,
+                            if e.warning.is_some() {
+                                theme.warning
+                            } else {
+                                theme.text_dim
+                            },
+                            Align::Left,
+                        );
+
+                        let right_lbl = if e.scanned {
+                            if e.bytes > 0 {
+                                format!(
+                                    "{} ({} élém.)",
+                                    disk_cleaner::format_bytes(e.bytes),
+                                    e.file_count + e.reg_count
+                                )
+                            } else if e.reg_count > 0 {
+                                format!("{} clé(s) rég.", e.reg_count)
+                            } else {
+                                "0 o".to_string()
+                            }
+                        } else if !e.safe_default {
+                            "Optionnel".to_string()
+                        } else {
+                            e.source_label.clone()
+                        };
+                        ui.text_in(
+                            Rect::new(row_r.right() - size_w - 8.0, row_r.y, size_w, row_r.h),
+                            &right_lbl,
+                            12.0,
+                            Weight::Medium,
+                            if e.scanned && e.bytes > 0 {
+                                theme.success
+                            } else {
+                                theme.text_dim
+                            },
+                            Align::Right,
+                        );
+
+                        let mut tip = format!("Nettoie : {}", e.summary_fr);
+                        if let Some(ref reason) = e.caution_reason {
+                            tip.push_str(&format!("\nPrécaution : {reason}"));
+                        }
+                        if let Some(ref w) = e.warning {
+                            tip.push_str(&format!("\nWinapp2 : {w}"));
+                        }
+                        if !e.target_preview.is_empty() {
+                            tip.push_str("\nCibles :");
+                            for p in &e.target_preview {
+                                tip.push_str(&format!("\n  • {p}"));
+                            }
+                        }
+                        if e.scanned {
+                            tip.push_str(&format!(
+                                "\nAnalyse : {} ({} fich., {} rég.)",
+                                disk_cleaner::format_bytes(e.bytes),
+                                e.file_count,
+                                e.reg_count
+                            ));
+                        }
+                        tip.push_str(&format!("\nCatégorie : {} · Source : {}", e.category, e.source_label));
+                        tips.push((row_r, format!("dc_{}", e.name), e.name.clone(), tip));
+                    });
+                }
+            });
+        });
+
+        for (r, k, t, b) in tips {
+            self.note_tip(ui, r, k, t, b);
+        }
+    }
+
+    // ---- Onglet 4 : Réseau & Ping -----------------------------------------
+
+    fn draw_network_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        snap: &UiSnapshot,
+        panel: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let theme = ui.theme().clone();
+        let inner = panel.shrink(14.0);
+        let net = &snap.config.network;
+
+        // Bandeau supérieur : ProgressRing score + statut + actions
+        let banner_r = Rect::new(inner.x, inner.y, inner.w, 64.0);
+        ui.fill(banner_r, 12.0, theme.surface_alt);
+        ui.stroke(banner_r, 12.0, 1.0, theme.border);
+
+        let mut text_x = banner_r.x + 14.0;
+        if let Some(ref rep) = snap.net_analysis {
+            ui.at(Rect::new(banner_r.x + 12.0, banner_r.y + 8.0, 48.0, 48.0), |ui| {
+                ProgressRing::new(rep.quality_score as f32 / 100.0)
+                    .size(48.0)
+                    .show(ui);
+            });
+            text_x = banner_r.x + 70.0;
+        }
+
+        let res_r = Rect::new(banner_r.right() - 142.0, banner_r.y + 15.0, 130.0, 34.0);
+        if ui
+            .at(res_r, |ui| {
+                Button::new("Restaurer réseau")
+                    .small()
+                    .style(if snap.net_active {
+                        ButtonStyle::Outline
+                    } else {
+                        ButtonStyle::Ghost
+                    })
+                    .full_width()
+                    .show(ui)
+            })
+            .clicked
+        {
+            actions.push(UiAction::Command(WorkerCommand::RestoreNetworkNow));
+        }
+
+        let opt_r = Rect::new(res_r.x - 110.0, banner_r.y + 15.0, 102.0, 34.0);
+        if ui
+            .at(opt_r, |ui| {
+                Button::new(if snap.net_busy { "..." } else { "Optimiser" })
+                    .small()
+                    .pill()
+                    .shine()
+                    .loading(snap.net_busy)
+                    .full_width()
+                    .show(ui)
+            })
+            .clicked
+        {
+            actions.push(UiAction::Command(WorkerCommand::ApplyNetworkNow));
+        }
+
+        let ana_r = Rect::new(opt_r.x - 108.0, banner_r.y + 15.0, 100.0, 34.0);
+        if ui
+            .at(ana_r, |ui| {
+                Button::new(if snap.net_busy { "Analyse..." } else { "Analyser" })
+                    .small()
+                    .pill()
+                    .secondary()
+                    .icon(Icon::Search)
+                    .full_width()
+                    .show(ui)
+            })
+            .clicked
+        {
+            actions.push(UiAction::Command(WorkerCommand::AnalyzeNetworkNow));
+        }
+
+        let info_w = (ana_r.x - text_x - 12.0).max(140.0);
+        let title_str = match &snap.net_analysis {
+            Some(rep) => format!(
+                "Qualité réseau : {}/100 ({})  •  {}",
+                rep.quality_score,
+                rep.quality_label_fr,
+                if snap.net_active { "ACTIF" } else { "Prêt" }
+            ),
+            None if snap.net_active => "Optimisations réseau ACTIVES (state.json)".to_string(),
+            None => "Réseau & Ping — AetherRoute V7 & NGXSMK (100 % Rust)".to_string(),
+        };
+        ui.text_in(
+            Rect::new(text_x, banner_r.y + 12.0, info_w, 20.0),
+            &ellipsize(&title_str, 13.0, Weight::Semibold, info_w),
+            13.0,
+            Weight::Semibold,
+            theme.text,
+            Align::Left,
+        );
+        ui.text_in(
+            Rect::new(text_x, banner_r.y + 34.0, info_w, 18.0),
+            &ellipsize(&snap.net_status, 11.5, Weight::Regular, info_w),
+            11.5,
+            Weight::Regular,
+            if snap.net_busy {
+                theme.accent
+            } else if snap.net_active {
+                theme.success
+            } else {
+                theme.text_dim
+            },
+            Align::Left,
+        );
+
+        let body_r = Rect::new(
+            inner.x,
+            banner_r.bottom() + 12.0,
+            inner.w,
+            (inner.bottom() - (banner_r.bottom() + 12.0)).max(120.0),
+        );
+        let gap = 12.0;
+        let left_w = ((body_r.w - 10.0 - gap) * 0.52).floor();
+        let right_w = (body_r.w - 10.0 - gap - left_w).max(200.0);
+        let mut tips = Vec::new();
+
+        ui.at(body_r, |ui| {
+            ui.scroll(body_r.h, false, |ui| {
+                ui.row(|ui| {
+                    // Colonne gauche : Routage + DNS + 9 switches
+                    ui.column(left_w, |ui| {
+                        ui.card(|ui| {
+                            ui.paragraph("Routage", 12.5, Weight::Semibold, theme.text_dim, Align::Left);
+                            let mut route_idx = NetworkRoutingMode::ALL
+                                .iter()
+                                .position(|&m| m == net.routing_mode)
+                                .unwrap_or(0);
+                            let route_labels: Vec<&str> =
+                                NetworkRoutingMode::ALL.iter().map(|m| m.label_fr()).collect();
+                            if Segmented::new(&mut route_idx, &route_labels)
+                                .full_width()
+                                .show(ui)
+                                .changed
+                            {
+                                actions.push(UiAction::Command(WorkerCommand::SetNetworkRoutingMode(
+                                    NetworkRoutingMode::ALL[route_idx],
+                                )));
+                            }
+
+                            ui.paragraph("Serveur DNS", 12.5, Weight::Semibold, theme.text_dim, Align::Left);
+                            let mut dns_idx = DnsPreset::ALL
+                                .iter()
+                                .position(|&p| p == net.dns_preset)
+                                .unwrap_or(0);
+                            let dns_labels: Vec<&str> =
+                                DnsPreset::ALL.iter().map(|p| p.label_fr()).collect();
+                            if Segmented::new(&mut dns_idx, &dns_labels)
+                                .full_width()
+                                .show(ui)
+                                .changed
+                            {
+                                actions.push(UiAction::Command(WorkerCommand::SetNetworkDnsPreset(
+                                    DnsPreset::ALL[dns_idx],
+                                )));
+                            }
+
+                            ui.divider();
+
+                            let relay_lbl = if net.relay.protected_key_hex.is_empty() {
+                                "Relais DNS/TLS Wi-Fi (CLI --set-relay)"
+                            } else {
+                                "Relais transparent DNS/TLS Wi-Fi"
+                            };
+                            let switches: [(bool, &str, WorkerCommand, &str); 9] = [
+                                (
+                                    net.optimize_on_game_start,
+                                    "Appliquer auto au lancement d'un jeu",
+                                    WorkerCommand::ToggleNetworkOnGameStart,
+                                    "Applique ces réglages réseau à chaque lancement de jeu et restaure tout à la fermeture.",
+                                ),
+                                (
+                                    net.disable_nagle,
+                                    "Désactiver Nagle (TCPNoDelay)",
+                                    WorkerCommand::ToggleNetworkNagle,
+                                    "Envoie immédiatement les petits paquets TCP sans mise en tampon.",
+                                ),
+                                (
+                                    net.disable_network_throttling,
+                                    "MMCSS sans bridage réseau",
+                                    WorkerCommand::ToggleNetworkThrottling,
+                                    "NetworkThrottlingIndex = 0xFFFFFFFF et SystemResponsiveness = 10.",
+                                ),
+                                (
+                                    net.qos_dscp_games,
+                                    "QoS DSCP 46 (jeux UDP)",
+                                    WorkerCommand::ToggleNetworkQos,
+                                    "Priorise les paquets UDP de Valorant, CS2, LoL et watch_processes (EF / DSCP 46).",
+                                ),
+                                (
+                                    net.disable_nic_power_saving,
+                                    "Couper économie d'énergie NIC",
+                                    WorkerCommand::ToggleNetworkNicPower,
+                                    "Empêche la mise en veille de la carte Ethernet/Wi-Fi en jeu.",
+                                ),
+                                (
+                                    net.disable_lso_ipv4,
+                                    "Désactiver LSO IPv4",
+                                    WorkerCommand::ToggleNetworkLso,
+                                    "Réduit les micro-pics de latence sur certaines cartes réseau.",
+                                ),
+                                (
+                                    net.disable_wlan_autoconfig,
+                                    "Couper scan Wi-Fi en arrière-plan",
+                                    WorkerCommand::ToggleNetworkWlanAutoconfig,
+                                    "Évite les pics de ping périodiques causés par WLAN AutoConfig.",
+                                ),
+                                (
+                                    net.optimize_mtu,
+                                    "Ajuster MTU optimal automatiquement",
+                                    WorkerCommand::ToggleNetworkMtu,
+                                    "Découvre le Path MTU sans fragmentation via ICMP DF (store=active).",
+                                ),
+                                (
+                                    net.relay.enabled,
+                                    relay_lbl,
+                                    WorkerCommand::ToggleNetworkRelay,
+                                    "Relais transparent WSS dual Render + Cloudflare (clé DPAPI). UDP jeu/voix direct.",
+                                ),
+                            ];
+                            for (idx, (val, lbl, cmd, desc)) in switches.into_iter().enumerate() {
+                                let mut on = val;
+                                let resp = Toggle::new(&mut on).label(lbl).spread().show(ui);
+                                if resp.changed {
+                                    actions.push(UiAction::Command(cmd));
+                                }
+                                tips.push((resp.rect, format!("net_sw_{idx}"), lbl.to_string(), desc.to_string()));
+                            }
+                        });
+                    });
+
+                    // Colonne droite : cartes Wi-Fi / Eth + latences DNS & serveurs de jeu
+                    ui.column(right_w, |ui| {
+                        let (w_sub, w_stats, e_sub, e_stats, mtu_lbl) = match &snap.net_analysis {
+                            Some(rep) => (
+                                rep.links.wifi_label.as_str(),
+                                rep.links.wifi_stats.as_ref(),
+                                rep.links.eth_label.as_str(),
+                                rep.links.eth_stats.as_ref(),
+                                rep.discovered_mtu
+                                    .map(|m| format!("Path MTU : {m} o"))
+                                    .unwrap_or_else(|| "Path MTU : n/a".to_string()),
+                            ),
+                            None => (
+                                "En attente d'analyse",
+                                None,
+                                "En attente d'analyse",
+                                None,
+                                "Path MTU : non mesuré".to_string(),
+                            ),
+                        };
+                        let half = ((right_w - 10.0) * 0.5).max(110.0);
+                        ui.row(|ui| {
+                            ui.column(half, |ui| draw_link_card(ui, "Wi-Fi", w_sub, w_stats));
+                            ui.column(half, |ui| draw_link_card(ui, "Ethernet / USB", e_sub, e_stats));
+                        });
+
+                        ui.card(|ui| {
+                            ui.row(|ui| {
+                                ui.paragraph(
+                                    "DNS & serveurs de jeu",
+                                    13.5,
+                                    Weight::Semibold,
+                                    theme.text,
+                                    Align::Left,
+                                );
+                                Badge::new(&mtu_lbl).tone(Tone::Accent).show(ui);
+                            });
+                            ui.divider();
+                            if let Some(ref rep) = snap.net_analysis {
+                                for s in rep.dns_results.iter().chain(rep.game_servers.iter()) {
+                                    let (val, tone) = if s.received > 0 {
+                                        let t = if s.avg_ms <= 35.0 && s.loss_percent == 0.0 {
+                                            Tone::Success
+                                        } else if s.avg_ms <= 75.0 && s.loss_percent <= 5.0 {
+                                            Tone::Warning
+                                        } else {
+                                            Tone::Danger
+                                        };
+                                        (format!("{:.1} ms ({:.0}%)", s.avg_ms, s.loss_percent), t)
+                                    } else {
+                                        ("timeout".to_string(), Tone::Neutral)
+                                    };
+                                    let row_r = ui.allocate(vec2(ui.available_width(), 22.0));
+                                    let name_w = (row_r.w - 110.0).max(80.0);
+                                    ui.text_in(
+                                        Rect::new(row_r.x, row_r.y, name_w, row_r.h),
+                                        &ellipsize(
+                                            &format!("{} ({})", s.label, s.target),
+                                            12.0,
+                                            Weight::Regular,
+                                            name_w,
+                                        ),
+                                        12.0,
+                                        Weight::Regular,
+                                        theme.text,
+                                        Align::Left,
+                                    );
+                                    ui.text_in(
+                                        Rect::new(row_r.right() - 108.0, row_r.y, 108.0, row_r.h),
+                                        &val,
+                                        12.0,
+                                        Weight::Semibold,
+                                        theme.tone(tone),
+                                        Align::Right,
+                                    );
+                                }
+                            } else {
+                                ui.caption("Cliquez sur « Analyser » pour tester les liens, DNS, serveurs de jeu et MTU.");
+                            }
+                        });
+                    });
+                });
+            });
+        });
+
+        for (r, k, t, b) in tips {
+            self.note_tip(ui, r, k, t, b);
+        }
+    }
+
+    // ---- Onglet 5 : Whitelist ---------------------------------------------
+
+    fn draw_whitelist_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        snap: &UiSnapshot,
+        panel: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let theme = ui.theme().clone();
+        let inner = panel.shrink(14.0);
+
+        ui.at(Rect::new(inner.x, inner.y, inner.w, 66.0), |ui| {
+            Alert::new(
+                "Protection automatique intégrée",
+                "Windows, Defender, pilotes GPU, Steam, Riot, Vanguard, EAC et BattlEye sont toujours protégés par la denylist intégrée.",
+            )
+            .tone(Tone::Neutral)
+            .show(ui);
+        });
+
+        let add_y = inner.y + 78.0;
+        let tf_w = (inner.w - 116.0).max(160.0);
+        let mut submit = false;
+        ui.at(Rect::new(inner.x, add_y, tf_w, 44.0), |ui| {
+            if TextField::new(&mut self.new_whitelist)
+                .placeholder("Ajouter un processus à protéger (ex: obs64.exe)")
+                .icon(Icon::Plus)
+                .width(tf_w)
+                .show(ui)
+                .clicked
+            {
+                submit = true;
+            }
+        });
+        if ui
+            .at(Rect::new(inner.right() - 106.0, add_y + 2.0, 106.0, 40.0), |ui| {
+                Button::new("Ajouter").pill().full_width().show(ui)
+            })
+            .clicked
+        {
+            submit = true;
+        }
+        if submit && !self.new_whitelist.trim().is_empty() {
+            let name = self.new_whitelist.trim().to_string();
+            self.new_whitelist.clear();
+            actions.push(UiAction::Command(WorkerCommand::AddToWhitelist { name }));
+        }
+
+        let list_r = Rect::new(inner.x, add_y + 56.0, inner.w, (inner.bottom() - (add_y + 56.0)).max(60.0));
+        if snap.config.whitelist_processes.is_empty() {
+            ui.text_in(
+                list_r,
+                "Aucune application dans votre whitelist personnelle.",
+                13.5,
+                Weight::Regular,
+                theme.text_dim,
+                Align::Center,
+            );
+            return;
+        }
+
+        let row_h = 44.0;
+        let view_top = list_r.y;
+        let view_bottom = list_r.bottom();
+        ui.at(list_r, |ui| {
+            ui.scroll(list_r.h, false, |ui| {
+                for name in &snap.config.whitelist_processes {
+                    let slot = ui.allocate(vec2(ui.available_width(), row_h));
+                    if slot.bottom() < view_top - row_h || slot.y > view_bottom + row_h {
+                        continue;
+                    }
+                    let row_r = Rect::new(slot.x, slot.y + 1.0, slot.w, row_h - 4.0);
+                    ui.fill(row_r, 9.0, theme.surface_alt);
+                    ui.stroke(row_r, 9.0, 1.0, theme.accent.alpha(0.45));
+                    ui.icon(
+                        Icon::Check,
+                        Rect::new(row_r.x + 12.0, row_r.center().y - 8.0, 16.0, 16.0),
+                        theme.accent,
+                    );
+                    ui.text_in(
+                        Rect::new(row_r.x + 36.0, row_r.y, (row_r.w - 140.0).max(80.0), row_r.h),
+                        name,
+                        13.0,
+                        Weight::Semibold,
+                        theme.text,
+                        Align::Left,
+                    );
+                    ui.keyed(name, |ui| {
+                        let rm_r = Rect::new(row_r.right() - 96.0, row_r.center().y - 15.0, 86.0, 30.0);
+                        if ui
+                            .at(rm_r, |ui| Button::new("Retirer").small().outline().full_width().show(ui))
+                            .clicked
+                        {
+                            actions.push(UiAction::Command(WorkerCommand::RemoveFromWhitelist {
+                                name: name.clone(),
+                            }));
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    // ---- Onglet 6 : Services & Alimentation -------------------------------
+
+    fn draw_services_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        snap: &UiSnapshot,
+        panel: Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let theme = ui.theme().clone();
+        let inner = panel.shrink(14.0);
+
+        ui.text_in(
+            Rect::new(inner.x, inner.y, inner.w, 20.0),
+            "Services Windows arrêtés temporairement (StartType jamais modifié) et plan d'alimentation.",
+            12.5,
+            Weight::Regular,
+            theme.text_dim,
+            Align::Left,
+        );
+
+        let list_r = Rect::new(inner.x, inner.y + 30.0, inner.w, (inner.bottom() - (inner.y + 30.0)).max(60.0));
+        let mut tips = Vec::new();
+
+        ui.at(list_r, |ui| {
+            ui.scroll(list_r.h, false, |ui| {
+                // Plan d'alimentation Performances élevées
+                ui.card(|ui| {
+                    let mut pwr = snap.config.manage_power_plan;
+                    let r = Toggle::new(&mut pwr)
+                        .label("Plan d'alimentation Performances élevées")
+                        .spread()
+                        .show(ui);
+                    if r.changed {
+                        actions.push(UiAction::Command(WorkerCommand::TogglePowerPlan));
+                    }
+                    ui.caption(&format!(
+                        "Bascule temporairement vers {} pendant le jeu puis restaure votre plan d'origine.",
+                        snap.config.game_power_plan_guid
+                    ));
+                    tips.push((
+                        r.rect,
+                        "svc_pwr".to_string(),
+                        "Plan Performances élevées".to_string(),
+                        format!("GUID cible : {}", snap.config.game_power_plan_guid),
+                    ));
+                });
+
+                for (idx, rule) in snap.config.stop_services.iter().enumerate() {
+                    let denied = safety::is_service_denied(&rule.name);
+                    let row_r = ui.allocate(vec2(ui.available_width(), 44.0));
+                    ui.fill(row_r, 9.0, theme.surface_alt);
+                    ui.stroke(
+                        row_r,
+                        9.0,
+                        1.0,
+                        if denied {
+                            theme.warning.alpha(0.55)
+                        } else {
+                            theme.border
+                        },
+                    );
+                    ui.keyed(&rule.name, |ui| {
+                        let sw_r = Rect::new(row_r.x + 12.0, row_r.center().y - 10.0, 38.0, 20.0);
+                        if spring_switch(ui, sw_r, rule.enabled && !denied, !denied) {
+                            actions.push(UiAction::Command(WorkerCommand::ToggleService(idx)));
+                        }
+                        let text = if rule.note.is_empty() {
+                            rule.name.clone()
+                        } else {
+                            format!("{} — {}", rule.name, rule.note)
+                        };
+                        let tw = (row_r.w - 150.0).max(80.0);
+                        ui.text_in(
+                            Rect::new(sw_r.right() + 12.0, row_r.y, tw, row_r.h),
+                            &ellipsize(&text, 12.5, Weight::Regular, tw),
+                            12.5,
+                            Weight::Regular,
+                            theme.text,
+                            Align::Left,
+                        );
+                        let badge_txt = if denied { "BLOQUÉ" } else { "SVC" };
+                        let bw = measure(badge_txt, 12.0, Weight::Semibold) + 20.0;
+                        ui.at(
+                            Rect::new(row_r.right() - bw - 12.0, row_r.center().y - 12.0, bw, 24.0),
+                            |ui| {
+                                Badge::new(badge_txt)
+                                    .tone(if denied { Tone::Warning } else { Tone::Neutral })
+                                    .show(ui);
+                            },
+                        );
+                    });
+                    tips.push((
+                        row_r,
+                        format!("svc_{idx}"),
+                        format!("Service : {}", rule.name),
+                        if denied {
+                            "Service essentiel Windows / sécurité / anti-cheat : bloqué par la denylist.".to_string()
+                        } else if rule.note.is_empty() {
+                            "Arrêté temporairement pendant le jeu puis relancé automatiquement.".to_string()
+                        } else {
+                            format!("{}\nStartType jamais modifié.", rule.note)
+                        },
+                    ));
+                }
+            });
+        });
+
+        for (r, k, t, b) in tips {
+            self.note_tip(ui, r, k, t, b);
+        }
+    }
+
+    // ---- Journal d'activité -----------------------------------------------
+
+    fn draw_log_dock(&mut self, ui: &mut Ui<'_>, snap: &UiSnapshot, rect: Rect) {
+        let theme = ui.theme().clone();
+        ui.fill(rect, 12.0, theme.surface);
+        ui.stroke(rect, 12.0, 1.0, theme.border);
+
+        let hdr_r = Rect::new(rect.x + 12.0, rect.y + 4.0, rect.w - 24.0, 26.0);
+        ui.text_in(
+            Rect::new(hdr_r.x, hdr_r.y, 260.0, hdr_r.h),
+            &format!("Journal d'activité ({})", snap.logs.len()),
+            12.0,
+            Weight::Semibold,
+            theme.text_dim,
+            Align::Left,
+        );
+
+        let toggle_lbl = if self.logs_expanded { "Replier" } else { "Afficher" };
+        if ui
+            .at(Rect::new(hdr_r.right() - 78.0, hdr_r.y - 2.0, 78.0, 28.0), |ui| {
+                Button::new(toggle_lbl).small().ghost().full_width().show(ui)
+            })
+            .clicked
+        {
+            self.logs_expanded = !self.logs_expanded;
+        }
+        if ui
+            .at(Rect::new(hdr_r.right() - 184.0, hdr_r.y - 2.0, 100.0, 28.0), |ui| {
+                Button::new("Copier")
+                    .small()
+                    .ghost()
+                    .icon(Icon::Copy)
+                    .full_width()
+                    .show(ui)
+            })
+            .clicked
+        {
+            ui.copy_text(snap.formatted_logs_crlf());
+            self.toasts.push("Journal copié dans le presse-papiers", Tone::Success);
+        }
+
+        if !self.logs_expanded || rect.h < 60.0 {
+            return;
+        }
+
+        let body_r = Rect::new(rect.x + 10.0, rect.y + 32.0, rect.w - 20.0, rect.h - 40.0);
+        ui.fill(body_r, 8.0, theme.bg);
+        ui.stroke(body_r, 8.0, 1.0, theme.border);
+        let text_area = body_r.shrink(6.0);
+        let line_h = 18.0;
+
+        ui.at(text_area, |ui| {
+            ui.scroll(text_area.h, true, |ui| {
+                let total_h = (snap.logs.len() as f32 * line_h).max(line_h);
+                let block = ui.allocate(vec2(ui.available_width(), total_h));
+                for (i, line) in snap.logs.iter().enumerate() {
+                    let row = Rect::new(block.x, block.y + i as f32 * line_h, block.w, line_h);
+                    let color = if line.contains("[ERREUR]") || line.contains(" ERR]") {
+                        theme.danger
+                    } else if line.contains("[SECURITE]") || line.contains("[AVERTISSEMENT]") {
+                        theme.warning
+                    } else if line.contains("[RAM]")
+                        || line.contains("[DISQUE]")
+                        || line.contains("[RÉSEAU]")
+                        || line.contains("ACTIF")
+                    {
+                        theme.success
+                    } else {
+                        theme.text_dim
+                    };
+                    ui.text_in(
+                        row,
+                        &ellipsize(line, 11.5, Weight::Regular, row.w - 4.0),
+                        11.5,
+                        Weight::Regular,
+                        color,
+                        Align::Left,
+                    );
+                }
+            });
+        });
+    }
+
+    // ---- Info-bulle multi-lignes ------------------------------------------
+
+    fn render_tooltip_overlay(&mut self, ui: &mut Ui<'_>) {
+        let Some((key, title, body, _anchor_rect)) = self.frame_tip.take() else {
+            self.tip_key = None;
+            self.tip_dwell = 0.0;
+            return;
+        };
+        if self.tip_key.as_deref() != Some(key.as_str()) {
+            self.tip_key = Some(key);
+            self.tip_title = title;
+            self.tip_body = body;
+            self.tip_dwell = 0.0;
+        }
+        if let Some(p) = ui.input().pointer {
+            self.tip_anchor = p;
+        }
+
+        const DELAY: f32 = 0.55;
+        if self.tip_dwell < DELAY {
+            self.tip_dwell += ui.dt();
+            ui.request_animation();
+            return;
+        }
+
+        let theme = ui.theme().clone();
+        let screen = ui.screen();
+        let max_w = 390.0;
+        let pad_x = 12.0;
+        let pad_y = 9.0;
+        let lines = wrap(&self.tip_body, 11.8, Weight::Regular, max_w - pad_x * 2.0);
+        let title_w = measure(&self.tip_title, 12.5, Weight::Semibold);
+        let body_w = lines
+            .iter()
+            .map(|l| measure(l, 11.8, Weight::Regular))
+            .fold(0.0f32, f32::max);
+        let box_w = title_w.max(body_w).min(max_w - pad_x * 2.0) + pad_x * 2.0;
+        let lh = line_height(11.8);
+        let box_h = pad_y + 18.0 + 4.0 + lines.len() as f32 * lh + pad_y;
+
+        let mut x = self.tip_anchor.x + 14.0;
+        let mut y = self.tip_anchor.y + 16.0;
+        if x + box_w > screen.right() - 8.0 {
+            x = (screen.right() - 8.0 - box_w).max(8.0);
+        }
+        if y + box_h > screen.bottom() - 8.0 {
+            y = (self.tip_anchor.y - box_h - 10.0).max(8.0);
+        }
+
+        let rect = Rect::new(x, y, box_w, box_h);
+        let bg = if theme.dark {
+            Color::rgba(14, 19, 29, 246)
+        } else {
+            Color::rgba(15, 23, 42, 242)
+        };
+        ui.push_overlay(Shape::Shadow {
+            rect,
+            radius: 10.0,
+            offset: vec2(0.0, 6.0),
+            blur: 16.0,
+            paint: Color::BLACK.alpha(0.40).into(),
+        });
+        ui.push_overlay(Shape::Rect {
+            rect,
+            radius: 10.0,
+            paint: bg.into(),
+        });
+        ui.push_overlay(Shape::Stroke {
+            rect,
+            radius: 10.0,
+            width: 1.2,
+            paint: theme.accent.alpha(0.75).into(),
+        });
+        ui.push_overlay(Shape::Text {
+            pos: vec2(rect.x + pad_x, rect.y + pad_y + 12.5),
+            text: self.tip_title.clone(),
+            size: 12.5,
+            weight: Weight::Semibold,
+            paint: Color::hex(0xF8FAFC).into(),
+            bounds: rect,
+        });
+        for (i, line) in lines.iter().enumerate() {
+            let ly = rect.y + pad_y + 22.0 + i as f32 * lh + 11.0;
+            ui.push_overlay(Shape::Text {
+                pos: vec2(rect.x + pad_x, ly),
+                text: line.clone(),
+                size: 11.8,
+                weight: Weight::Regular,
+                paint: Color::hex(0xCBD5E1).into(),
+                bounds: rect,
+            });
+        }
+    }
+}
+
+fn draw_link_card(ui: &mut Ui<'_>, title: &str, subtitle: &str, stats: Option<&PingStats>) {
+    let theme = ui.theme().clone();
+    ui.card(|ui| {
+        ui.paragraph(title, 13.5, Weight::Semibold, theme.text, Align::Left);
+        let sub_r = ui.allocate(vec2(ui.available_width(), 16.0));
+        ui.text_in(
+            sub_r,
+            &ellipsize(subtitle, 11.5, Weight::Regular, sub_r.w),
+            11.5,
+            Weight::Regular,
+            theme.text_dim,
+            Align::Left,
+        );
+        let (val, tone) = match stats {
+            Some(s) if s.received > 0 => (
+                format!("{:.0} ms · {:.0}% perte (j {:.0})", s.avg_ms, s.loss_percent, s.jitter_ms),
+                if s.loss_percent == 0.0 && s.avg_ms <= 50.0 {
+                    Tone::Success
+                } else if s.loss_percent <= 5.0 {
+                    Tone::Warning
+                } else {
+                    Tone::Danger
+                },
+            ),
+            Some(_) => ("Hors ligne / timeout".to_string(), Tone::Danger),
+            None => ("Non testé".to_string(), Tone::Neutral),
+        };
+        let vr = ui.allocate(vec2(ui.available_width(), 18.0));
+        ui.text_in(vr, &val, 12.0, Weight::Semibold, theme.tone(tone), Align::Left);
+    });
+}
+
+fn draw_switch_visual(ui: &mut Ui<'_>, rect: Rect, on: bool, enabled: bool) {
+    let theme = ui.theme().clone();
+    let dim = if enabled { 1.0 } else { 0.42 };
+    let track = if on { theme.accent } else { theme.surface_hover };
+    ui.fill(rect, rect.h * 0.5, track.fade(dim));
+    ui.stroke(rect, rect.h * 0.5, 1.0, theme.border);
+    let d = rect.h - 6.0;
+    let kx = if on { rect.right() - d - 3.0 } else { rect.x + 3.0 };
+    let knob = Rect::new(kx, rect.y + 3.0, d, d);
+    let kcol = if on { theme.on_accent } else { Color::WHITE };
+    ui.fill(knob, d * 0.5, kcol.fade(dim));
+}
+
+#[track_caller]
+fn spring_switch(ui: &mut Ui<'_>, rect: Rect, on: bool, enabled: bool) -> bool {
+    let id = ui.id();
+    let clicked = if enabled {
+        ui.interact(id, rect.expand(4.0)).clicked
+    } else {
+        false
+    };
+    let t = ui
+        .animate(id, 0, if on { 1.0 } else { 0.0 }, SpringKind::Bouncy)
+        .clamp(0.0, 1.0);
+    let theme = ui.theme().clone();
+    let dim = if enabled { 1.0 } else { 0.42 };
+    ui.fill(
+        rect,
+        rect.h * 0.5,
+        theme.surface_hover.mix(theme.accent, t).fade(dim),
+    );
+    ui.stroke(rect, rect.h * 0.5, 1.0, theme.border);
+    let d = rect.h - 6.0;
+    let travel = rect.w - 6.0 - d;
+    let knob = Rect::new(rect.x + 3.0 + travel * t, rect.y + 3.0, d, d);
+    let kcol = Color::WHITE.mix(theme.on_accent, t);
+    ui.fill(knob, d * 0.5, kcol.fade(dim));
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, ResourceCategory};
+    use crate::memory_cleaner::{AreaCleanOutcome, MemoryCleanReport};
+    use crate::network::{LinkBenchmarkReport, NetworkAnalysisReport};
+
+    fn sample_snapshot() -> UiSnapshot {
+        let cfg = Config::default();
+        let mut snap = UiSnapshot {
+            elevated: true,
+            watching: true,
+            active: false,
+            debounce_state: "idle",
+            detected_game: "Aucun jeu détecté".to_string(),
+            metrics: crate::metrics::SystemMetrics {
+                ram_used_mb: 10240,
+                ram_free_mb: 6036,
+                ram_total_mb: 16276,
+                ram_load_percent: 63,
+                virtual_used_mb: 12100,
+                virtual_free_mb: 10400,
+                virtual_total_mb: 22500,
+                cpu_percent: 12.4,
+                vram_used_mb: Some(1840),
+                vram_source: "PDH",
+            },
+            baseline_ram_used_mb: Some(11520),
+            last_counts: crate::metrics::ActionCounts::default(),
+            last_power_plan: None,
+            config: cfg,
+            blocked_warnings: Vec::new(),
+            analyzed_apps: vec![
+                AnalyzedApp {
+                    name: "chrome.exe".to_string(),
+                    normalized_name: "chrome".to_string(),
+                    display_name: "Google Chrome".to_string(),
+                    app_role: "Navigateur Web".to_string(),
+                    window_title: Some("GitHub — DFWOptimizer".to_string()),
+                    has_visible_window: true,
+                    instance_count: 14,
+                    ram_mb: 1842,
+                    cpu_percent: 3.4,
+                    gpu_percent: 1.5,
+                    vram_mb: 240,
+                    impact_score: 2100.0,
+                    stoppable: true,
+                    suggested_category: ResourceCategory::Ram,
+                    status: AppStopStatus::KillEnabled,
+                },
+                AnalyzedApp {
+                    name: "Spotify.exe".to_string(),
+                    normalized_name: "spotify".to_string(),
+                    display_name: "Spotify".to_string(),
+                    app_role: "Lecteur audio".to_string(),
+                    window_title: None,
+                    has_visible_window: false,
+                    instance_count: 6,
+                    ram_mb: 512,
+                    cpu_percent: 0.8,
+                    gpu_percent: 0.0,
+                    vram_mb: 48,
+                    impact_score: 560.0,
+                    stoppable: true,
+                    suggested_category: ResourceCategory::Ram,
+                    status: AppStopStatus::StoppableCandidate,
+                },
+                AnalyzedApp {
+                    name: "MsMpEng.exe".to_string(),
+                    normalized_name: "msmpeng".to_string(),
+                    display_name: "Windows Defender".to_string(),
+                    app_role: "Antivirus système".to_string(),
+                    window_title: None,
+                    has_visible_window: false,
+                    instance_count: 1,
+                    ram_mb: 280,
+                    cpu_percent: 0.4,
+                    gpu_percent: 0.0,
+                    vram_mb: 0,
+                    impact_score: 280.0,
+                    stoppable: false,
+                    suggested_category: ResourceCategory::Cpu,
+                    status: AppStopStatus::Protected("Sécurité Windows"),
+                },
+            ],
+            last_memory_clean: Some(MemoryCleanReport {
+                reason: "manuel (GUI)".to_string(),
+                physical_free_before_mb: 4510,
+                physical_free_after_mb: 6036,
+                virtual_free_before_mb: 9100,
+                virtual_free_after_mb: 10400,
+                total_duration_ms: 142,
+                outcomes: vec![AreaCleanOutcome {
+                    area: MemoryArea::StandbyList,
+                    duration_ms: 110,
+                    error: None,
+                    detail: None,
+                }],
+            }),
+            memory_clean_in_progress: false,
+            disk_entries: vec![
+                DiskEntryView {
+                    name: "Windows Temp Files".to_string(),
+                    category: "Windows".to_string(),
+                    category_order: 1,
+                    warning: None,
+                    source_label: "Winapp2.ini".to_string(),
+                    is_volume_cache: false,
+                    default_checked: true,
+                    safe_default: true,
+                    summary_fr: "fichiers temporaires Windows (%TEMP%)".to_string(),
+                    caution_reason: None,
+                    target_preview: vec!["%TEMP%\\*".to_string()],
+                    selected: true,
+                    scanned: true,
+                    file_count: 142,
+                    reg_count: 0,
+                    bytes: 482_344_960,
+                },
+                DiskEntryView {
+                    name: "Steam Shader Cache".to_string(),
+                    category: "Games".to_string(),
+                    category_order: 3,
+                    warning: Some("Peut causer une recompilation des shaders en jeu.".to_string()),
+                    source_label: "Winapp2.ini".to_string(),
+                    is_volume_cache: false,
+                    default_checked: false,
+                    safe_default: false,
+                    summary_fr: "cache de shaders compilés Steam".to_string(),
+                    caution_reason: Some("Allonge le premier lancement des jeux.".to_string()),
+                    target_preview: vec!["steamapps\\shadercache\\*".to_string()],
+                    selected: false,
+                    scanned: true,
+                    file_count: 38,
+                    reg_count: 0,
+                    bytes: 1_240_000_000,
+                },
+            ],
+            disk_loaded: true,
+            disk_busy: false,
+            disk_status: "Analyse terminée (2 règles). Récupérable : 460.0 Mo.".to_string(),
+            disk_source_summary: "Winapp2.ini (4128) · Winsys2.ini (11)".to_string(),
+            disk_reclaimable_bytes: 482_344_960,
+            disk_last_freed_bytes: None,
+            net_busy: false,
+            net_active: false,
+            net_status: "Score 96/100 (Excellent) • Ethernet recommandé • MTU : 1500 o".to_string(),
+            net_analysis: Some(NetworkAnalysisReport {
+                links: LinkBenchmarkReport {
+                    wifi_label: "Intel Wi-Fi 6 AX201".to_string(),
+                    wifi_stats: Some(PingStats {
+                        label: "Wi-Fi".to_string(),
+                        target: "1.1.1.1".to_string(),
+                        sent: 4,
+                        received: 4,
+                        loss_percent: 0.0,
+                        min_ms: 9.0,
+                        avg_ms: 14.2,
+                        max_ms: 24.0,
+                        jitter_ms: 3.1,
+                    }),
+                    eth_label: "Realtek PCIe GbE".to_string(),
+                    eth_stats: Some(PingStats {
+                        label: "Ethernet".to_string(),
+                        target: "1.1.1.1".to_string(),
+                        sent: 4,
+                        received: 4,
+                        loss_percent: 0.0,
+                        min_ms: 3.8,
+                        avg_ms: 4.3,
+                        max_ms: 5.1,
+                        jitter_ms: 0.6,
+                    }),
+                    recommended_mode: NetworkRoutingMode::EthernetOnly,
+                    recommendation_fr: "Ethernet recommandé".to_string(),
+                },
+                fastest_dns: Some(DnsPreset::Cloudflare),
+                dns_results: vec![
+                    PingStats {
+                        label: "Cloudflare".to_string(),
+                        target: "1.1.1.1".to_string(),
+                        sent: 3,
+                        received: 3,
+                        loss_percent: 0.0,
+                        min_ms: 4.2,
+                        avg_ms: 4.8,
+                        max_ms: 5.4,
+                        jitter_ms: 0.5,
+                    },
+                    PingStats {
+                        label: "Google".to_string(),
+                        target: "8.8.8.8".to_string(),
+                        sent: 3,
+                        received: 3,
+                        loss_percent: 0.0,
+                        min_ms: 10.1,
+                        avg_ms: 10.9,
+                        max_ms: 12.0,
+                        jitter_ms: 0.8,
+                    },
+                ],
+                game_servers: vec![PingStats {
+                    label: "CS2 EU West".to_string(),
+                    target: "162.254.196.65".to_string(),
+                    sent: 3,
+                    received: 3,
+                    loss_percent: 0.0,
+                    min_ms: 6.8,
+                    avg_ms: 7.4,
+                    max_ms: 8.2,
+                    jitter_ms: 0.6,
+                }],
+                discovered_mtu: Some(1500),
+                quality_score: 96,
+                quality_label_fr: "Excellent".to_string(),
+            }),
+            notification_seq: 0,
+            last_notification: None,
+            logs: Default::default(),
+        };
+        snap.push_log("Configuration chargée : config.json");
+        snap.push_log("[RAM] Nettoyage terminé : +1526 Mo libérés (Standby List, 142 ms).");
+        snap.push_log("[RÉSEAU] Score 96/100 (Excellent) • Ethernet recommandé • MTU : 1500 o");
+        snap
+    }
+
+    #[test]
+    fn renders_all_seven_tabs_dark_and_light_without_panic() {
+        let snap = sample_snapshot();
+        for dark in [true, false] {
+            let mut app = PeakApp::new();
+            app.dark = dark;
+            let mut rt = Runtime::new(dfw_theme(dark, false));
+            for tab in 0..7 {
+                app.active_tab = tab;
+                let out = rt.frame(1180.0, 800.0, 1.0, 0.016, |ui| {
+                    let _ = app.build(ui, &snap);
+                });
+                assert!(out.redrawn, "tab {tab} (dark={dark}) should draw");
+                let px = rt.canvas().pixels();
+                assert!(px.len() == 1180 * 800 * 4);
+                // Vérifie que la canvas n'est pas monochrome
+                let first = &px[0..4];
+                assert!(
+                    px.chunks_exact(4).any(|p| p != first),
+                    "tab {tab} (dark={dark}) should render visible content"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Génère les captures PNG des onglets peak-rust dans scratch/ pour inspection visuelle"]
+    fn render_ui_preview_pngs() {
+        let out_dir = r"C:\Users\noah\.gemini\antigravity\brain\429c2797-72b4-42df-a422-2fab34e3c33d\scratch";
+        std::fs::create_dir_all(out_dir).expect("create scratch dir");
+        let snap = sample_snapshot();
+
+        let cases = [
+            (true, 0, "ui_dark_analyzer.png"),
+            (true, 2, "ui_dark_ram.png"),
+            (true, 3, "ui_dark_disk.png"),
+            (true, 4, "ui_dark_network.png"),
+            (false, 0, "ui_light_analyzer.png"),
+        ];
+        for (dark, tab, filename) in cases {
+            let mut app = PeakApp::new();
+            app.dark = dark;
+            app.active_tab = tab;
+            let mut rt = Runtime::new(dfw_theme(dark, false));
+            // 2 frames pour stabiliser les ressorts / thème
+            for _ in 0..2 {
+                rt.frame(1180.0, 800.0, 1.0, 0.05, |ui| {
+                    let _ = app.build(ui, &snap);
+                });
+            }
+            let c = rt.canvas();
+            let png = icon::encode_rgba_png(c.width(), c.height(), c.pixels());
+            std::fs::write(format!(r"{out_dir}\{filename}"), &png).expect("write ui png");
+        }
+    }
+}
