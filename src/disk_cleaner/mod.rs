@@ -23,6 +23,141 @@ const EMBEDDED_CORE_INI: &str = include_str!("../../rules/builtin_core.ini");
 const EMBEDDED_WINSYS_INI: &str = include_str!("../../rules/Winsys.ini");
 const EMBEDDED_WINSYS2_INI: &str = include_str!("../../rules/Winsys2.ini");
 
+/// Préréglages de sélection des règles du nettoyeur disque, du plus prudent au plus large.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskCleanPreset {
+    /// Défauts intégrés (règles strictement sûres de Winapp2 / description).
+    Default,
+    /// Le plus strict : temporaires, journaux et rapports de crash, sans aucun cache.
+    Safe,
+    /// Défaut + cookies/sessions/identifiants (peut nécessiter de se reconnecter).
+    LogoffRisk,
+    /// Tout sauf les règles avec avertissement explicite, volumes Windows et anti-cheat.
+    Aggressive,
+    /// Toutes les règles, y compris celles avec avertissement.
+    All,
+}
+
+impl DiskCleanPreset {
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Default,
+            Self::Safe,
+            Self::LogoffRisk,
+            Self::Aggressive,
+            Self::All,
+        ]
+    }
+
+    pub fn label_fr(self) -> &'static str {
+        match self {
+            Self::Default => "Défaut",
+            Self::Safe => "Safe",
+            Self::LogoffRisk => "Logoff risk",
+            Self::Aggressive => "Agressif",
+            Self::All => "Tout",
+        }
+    }
+
+    pub fn hint_fr(self) -> &'static str {
+        match self {
+            Self::Default => {
+                "Défauts intégrés : déchets sans risque (temp, logs, crashs, caches web purs)."
+            }
+            Self::Safe => {
+                "Le plus strict : uniquement fichiers temporaires, journaux et rapports de crash (aucun cache)."
+            }
+            Self::LogoffRisk => {
+                "Défaut + cookies, sessions et identifiants : peut vous déconnecter de sites/apps."
+            }
+            Self::Aggressive => {
+                "Tout sauf les règles avec avertissement explicite, volumes Windows Disk Cleanup et anti-cheat (inclut shaders, historiques, caches dev et registre)."
+            }
+            Self::All => {
+                "Toutes les règles, y compris celles avec avertissement (Corbeille, anciennes versions de Windows, etc.). À utiliser en connaissance de cause."
+            }
+        }
+    }
+}
+
+fn is_logoff_risk_entry(entry: &CleanerEntry, desc: &EntryDescription) -> bool {
+    if desc
+        .caution_reason
+        .as_deref()
+        .is_some_and(|c| c.to_ascii_lowercase().contains("déconnecter"))
+    {
+        return true;
+    }
+    // Règles décochées par défaut (donc avec un autre motif de prudence prioritaire)
+    // qui ciblent malgré tout cookies, sessions ou identifiants.
+    let name_low = entry.name.to_ascii_lowercase();
+    if ["cookie", "password", "credential", "autofill", "login", "session"]
+        .iter()
+        .any(|needle| name_low.contains(needle))
+    {
+        return true;
+    }
+    entry.file_keys.iter().any(|fk| {
+        let path_low = fk.path.to_ascii_lowercase();
+        path_low.contains("\\cookies")
+            || path_low.contains("login data")
+            || path_low.contains("\\sessions")
+            || path_low.contains("sessionstore")
+    })
+}
+
+fn is_anticheat_entry(entry: &CleanerEntry) -> bool {
+    const MARKERS: [&str; 6] = [
+        "vanguard",
+        "easyanticheat",
+        "battleye",
+        "faceit",
+        "ricochet",
+        "gameguard",
+    ];
+    let name_low = entry.name.to_ascii_lowercase();
+    if MARKERS.iter().any(|n| name_low.contains(n)) {
+        return true;
+    }
+    entry.file_keys.iter().any(|fk| {
+        let path_low = fk.path.to_ascii_lowercase();
+        MARKERS.iter().any(|n| path_low.contains(n))
+    })
+}
+
+fn preset_selects(entry: &CleanerEntry, preset: DiskCleanPreset) -> bool {
+    let desc = describe_entry(entry);
+    match preset {
+        DiskCleanPreset::Safe => {
+            if !desc.safe_default {
+                return false;
+            }
+            let mut combined = entry.name.to_ascii_lowercase();
+            combined.push(' ');
+            combined.push_str(&desc.summary_fr.to_ascii_lowercase());
+            for target in &desc.target_preview {
+                combined.push(' ');
+                combined.push_str(&target.to_ascii_lowercase());
+            }
+            !(combined.contains("cache")
+                || combined.contains("cookie")
+                || combined.contains("historique")
+                || combined.contains("shader"))
+        }
+        DiskCleanPreset::Default => desc.safe_default,
+        DiskCleanPreset::LogoffRisk => {
+            desc.safe_default || is_logoff_risk_entry(entry, &desc)
+        }
+        DiskCleanPreset::Aggressive => {
+            entry.warning.is_none()
+                && entry.volume_cache.is_none()
+                && !is_anticheat_entry(entry)
+        }
+        DiskCleanPreset::All => true,
+    }
+}
+
 /// Configuration persistée du nettoyeur disque dans `config.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskCleanerConfig {
@@ -89,6 +224,20 @@ impl DiskCleanerConfig {
     pub fn reset_to_defaults(&mut self) {
         self.enabled_entries.clear();
         self.disabled_entries.clear();
+    }
+
+    /// Applique un préréglage de sélection sur l'ensemble des règles chargées.
+    /// Seuls les écarts par rapport au défaut intégré sont stockés dans `enabled_entries`
+    /// et `disabled_entries`.
+    pub fn apply_preset(&mut self, entries: &[CleanerEntry], preset: DiskCleanPreset) {
+        self.reset_to_defaults();
+        for entry in entries {
+            let want = preset_selects(entry, preset);
+            let default_on = describe_entry(entry).safe_default;
+            if want != default_on {
+                self.set_entry_selected(entry, want);
+            }
+        }
     }
 }
 
@@ -278,6 +427,71 @@ mod tests {
         cfg.reset_to_defaults();
         assert!(cfg.is_selected(&entry_default_on));
         assert!(!cfg.is_selected(&entry_default_off));
+    }
+
+    #[test]
+    fn disk_presets_are_nested_and_respect_risk_levels() {
+        let entries = parse_winapp2(
+            "[Temp *]\nDetect=HKLM\\SOFTWARE\nFileKey1=%Temp%|*.tmp\n\n\
+             [WebCache *]\nDetect=HKLM\\SOFTWARE\nFileKey1=%LocalAppData%\\App\\Cache|*\n\n\
+             [Cookies *]\nDetect=HKLM\\SOFTWARE\nDefault=False\nFileKey1=%LocalAppData%\\App\\Cookies|*\n\n\
+             [Shaders *]\nDetect=HKLM\\SOFTWARE\nDefault=False\nFileKey1=%LocalAppData%\\App\\ShaderCache|*\n\n\
+             [Danger *]\nDetect=HKLM\\SOFTWARE\nDefault=False\nWarning=Danger\nFileKey1=%SystemRoot%\\Old|*\n\n\
+             [Vanguard Cache *]\nDetect=HKLM\\SOFTWARE\nFileKey1=%ProgramData%\\Riot Games\\Vanguard|*\n",
+            "test",
+            false,
+        );
+        let find = |n: &str| entries.iter().find(|e| e.name.starts_with(n)).unwrap();
+        let temp = find("Temp");
+        let cache = find("WebCache");
+        let cookies = find("Cookies");
+        let shaders = find("Shaders");
+        let danger = find("Danger");
+        let anticheat = find("Vanguard");
+
+        let mut cfg = DiskCleanerConfig::default();
+        cfg.apply_preset(&entries, DiskCleanPreset::Safe);
+        assert!(cfg.is_selected(temp));
+        assert!(!cfg.is_selected(cache));
+        assert!(!cfg.is_selected(cookies));
+        assert!(!cfg.is_selected(shaders));
+        assert!(!cfg.is_selected(danger));
+
+        cfg.apply_preset(&entries, DiskCleanPreset::Default);
+        assert!(cfg.is_selected(temp));
+        assert!(cfg.is_selected(cache));
+        assert!(!cfg.is_selected(cookies));
+        assert!(!cfg.is_selected(shaders));
+        assert!(!cfg.is_selected(danger));
+
+        cfg.apply_preset(&entries, DiskCleanPreset::LogoffRisk);
+        assert!(cfg.is_selected(temp));
+        assert!(cfg.is_selected(cache));
+        assert!(cfg.is_selected(cookies));
+        assert!(!cfg.is_selected(shaders));
+        assert!(!cfg.is_selected(danger));
+
+        cfg.apply_preset(&entries, DiskCleanPreset::Aggressive);
+        assert!(cfg.is_selected(safe_all(&entries)));
+        assert!(cfg.is_selected(cache));
+        assert!(cfg.is_selected(cookies));
+        assert!(cfg.is_selected(shaders));
+        assert!(!cfg.is_selected(danger));
+        assert!(!cfg.is_selected(anticheat));
+
+        cfg.apply_preset(&entries, DiskCleanPreset::All);
+        for e in &entries {
+            assert!(cfg.is_selected(e), "{}", e.name);
+        }
+
+        // « Défaut » ne doit stocker aucun override.
+        cfg.apply_preset(&entries, DiskCleanPreset::Default);
+        assert!(cfg.enabled_entries.is_empty());
+        assert!(cfg.disabled_entries.is_empty());
+    }
+
+    fn safe_all(entries: &[CleanerEntry]) -> &CleanerEntry {
+        entries.iter().find(|e| e.name.starts_with("Temp")).unwrap()
     }
 
     #[test]

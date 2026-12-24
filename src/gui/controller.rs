@@ -81,7 +81,7 @@ pub enum WorkerCommand {
     CleanDiskNow,
     CancelDiskOp,
     ToggleDiskEntry(String),
-    SelectSafeDiskDefaults,
+    ApplyDiskPreset(disk_cleaner::DiskCleanPreset),
     DeselectAllDiskEntries,
     AnalyzeNetworkNow,
     ApplyNetworkNow,
@@ -134,8 +134,11 @@ pub struct UiSnapshot {
     pub elevated: bool,
     pub watching: bool,
     pub active: bool,
+    pub optimize_in_progress: bool,
     pub debounce_state: &'static str,
     pub detected_game: String,
+    /// Nom du processus du jeu actuellement détecté (s'il est connu), pour les suggestions.
+    pub detected_game_process: Option<String>,
     pub metrics: SystemMetrics,
     pub baseline_ram_used_mb: Option<u64>,
     pub last_counts: ActionCounts,
@@ -168,8 +171,10 @@ impl UiSnapshot {
             elevated,
             watching: true,
             active: false,
+            optimize_in_progress: false,
             debounce_state: "idle",
             detected_game: "Aucun jeu détecté".to_string(),
+            detected_game_process: None,
             metrics: SystemMetrics::default(),
             baseline_ram_used_mb: None,
             last_counts: ActionCounts::default(),
@@ -1020,6 +1025,7 @@ fn run_activation_with(
 ) {
     let before = metrics::capture_metrics();
     update_and_notify(shared, notify, |s| {
+        s.optimize_in_progress = true;
         s.metrics = before.clone();
         s.baseline_ram_used_mb = Some(before.ram_used_mb);
         s.push_log(format!("Activation en cours ({reason})..."));
@@ -1048,7 +1054,12 @@ fn run_activation_with(
                 "Optimisation terminée"
             };
             update_and_notify(shared, notify, |s| {
-                s.active = true;
+                // Seul le mode jeu (fermeture des apps + optimisations) active cet état.
+                // « Optimiser » ne doit jamais afficher « Mode jeu actif ».
+                if close_apps {
+                    s.active = true;
+                }
+                s.optimize_in_progress = false;
                 s.metrics = after;
                 s.last_counts = summary.counts;
                 s.last_power_plan = summary.power_plan_summary;
@@ -1085,6 +1096,7 @@ fn run_activation_with(
         }
         Err(err) => {
             update_and_notify(shared, notify, |s| {
+                s.optimize_in_progress = false;
                 s.push_log(format!("[ERREUR] Activation : {err}"));
             });
         }
@@ -1879,19 +1891,34 @@ fn worker_loop(
                         });
                     }
                 }
-                WorkerCommand::SelectSafeDiskDefaults => {
-                    active_config.disk_cleaner.reset_to_defaults();
-                    let _ = active_config.save_to_path(&opts.config_path);
-                    let (views, total) = {
+                WorkerCommand::ApplyDiskPreset(preset) => {
+                    let entries = {
                         let c = disk_cache.lock().unwrap();
-                        build_disk_views(&c, &active_config)
+                        c.entries.clone()
                     };
-                    update_and_notify(&shared, notify.as_ref(), |s| {
-                        s.config = active_config.clone();
-                        s.disk_entries = views;
-                        s.disk_reclaimable_bytes = total;
-                        s.push_log("[DISQUE] Sélection réinitialisée aux défauts sûrs.");
-                    });
+                    if entries.is_empty() {
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            s.push_log("[DISQUE] Base non chargée : ouvrez l'onglet Disque d'abord.");
+                        });
+                    } else {
+                        active_config.disk_cleaner.apply_preset(&entries, preset);
+                        let _ = active_config.save_to_path(&opts.config_path);
+                        let (views, total) = {
+                            let c = disk_cache.lock().unwrap();
+                            build_disk_views(&c, &active_config)
+                        };
+                        let selected = views.iter().filter(|v| v.selected).count();
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            s.config = active_config.clone();
+                            s.disk_entries = views;
+                            s.disk_reclaimable_bytes = total;
+                            s.push_log(format!(
+                                "[DISQUE] Préréglage « {} » appliqué ({selected}/{} règles cochées).",
+                                preset.label_fr(),
+                                s.disk_entries.len()
+                            ));
+                        });
+                    }
                 }
                 WorkerCommand::DeselectAllDiskEntries => {
                     let entries = {
@@ -2125,6 +2152,10 @@ fn worker_loop(
                 } else {
                     "Aucun jeu détecté".to_string()
                 };
+                let detected_process = detection
+                    .matched_process
+                    .clone()
+                    .or_else(|| detection.fullscreen_game.clone());
                 let signal = if detection.is_detected() {
                     Some(detection)
                 } else {
@@ -2276,6 +2307,7 @@ fn worker_loop(
                 let live_apps = analyzer.sample(&active_config);
                 update_and_notify(&shared, notify.as_ref(), |s| {
                     s.detected_game = detected_label;
+                    s.detected_game_process = detected_process;
                     s.debounce_state = if manual_active {
                         "manual"
                     } else if watching {

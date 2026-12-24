@@ -28,31 +28,34 @@ pub enum UiAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Dashboard = 0,
-    Analyzer = 1,
-    KillList = 2,
-    MemoryCleaner = 3,
-    DiskCleaner = 4,
-    Network = 5,
-    Whitelist = 6,
-    Services = 7,
-    Settings = 8,
+    Applications = 1,
+    Cleaning = 2,
+    System = 3,
+    Settings = 4,
 }
 
 impl Tab {
     fn from_index(i: usize) -> Self {
         match i {
-            1 => Tab::Analyzer,
-            2 => Tab::KillList,
-            3 => Tab::MemoryCleaner,
-            4 => Tab::DiskCleaner,
-            5 => Tab::Network,
-            6 => Tab::Whitelist,
-            7 => Tab::Services,
-            8 => Tab::Settings,
+            1 => Tab::Applications,
+            2 => Tab::Cleaning,
+            3 => Tab::System,
+            4 => Tab::Settings,
             _ => Tab::Dashboard,
         }
     }
 }
+
+/// Sous-onglet de la page « Applications ».
+pub const SUB_APPS_ANALYZE: usize = 0;
+pub const SUB_APPS_KILL: usize = 1;
+pub const SUB_APPS_WHITELIST: usize = 2;
+/// Sous-onglet de la page « Nettoyage ».
+pub const SUB_CLEAN_RAM: usize = 0;
+pub const SUB_CLEAN_DISK: usize = 1;
+/// Sous-onglet de la page « Système ».
+pub const SUB_SYSTEM_SERVICES: usize = 0;
+pub const SUB_SYSTEM_NETWORK: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiskFilter {
@@ -142,6 +145,10 @@ pub fn dfw_theme(dark: bool, game_active: bool) -> Theme {
 pub struct PeakApp {
     pub dark: bool,
     pub active_tab: usize,
+    sub_apps: usize,
+    sub_clean: usize,
+    sub_system: usize,
+    selected_game_wl: Option<String>,
     filter_idx: usize,
     sort_idx: usize,
     disk_filter_idx: usize,
@@ -181,6 +188,10 @@ impl PeakApp {
         Self {
             dark: true,
             active_tab: 0,
+            sub_apps: SUB_APPS_ANALYZE,
+            sub_clean: SUB_CLEAN_RAM,
+            sub_system: SUB_SYSTEM_SERVICES,
+            selected_game_wl: None,
             filter_idx: 0,
             sort_idx: 0,
             disk_filter_idx: 0,
@@ -280,32 +291,19 @@ impl PeakApp {
         let cards_h = 88.0;
         self.draw_telemetry_cards(ui, snap, Rect::new(pad, cards_y, inner_w, cards_h));
 
-        // Bande 3 : Navigation 9 onglets (les actions rapides sont dans Paramètres)
+        // Bande 3 : Navigation 5 onglets regroupés (sous-onglets dans chaque page)
         let tabs_y = cards_y + cards_h + gap;
         let tabs_h = 38.0;
-        let tab_labels = [
-            "Accueil".to_string(),
-            "Analyse".to_string(),
-            format!("Fermeture ({})", snap.config.kill_processes.len()),
-            "RAM".to_string(),
-            "Disque".to_string(),
-            "Réseau".to_string(),
-            format!("Whitelist ({})", snap.config.whitelist_processes.len()),
-            "Services".to_string(),
-            "Paramètres".to_string(),
-        ];
-        let tab_refs: Vec<&str> = tab_labels.iter().map(String::as_str).collect();
+        let tab_labels = ["Accueil", "Applications", "Nettoyage", "Système", "Paramètres"];
         let prev_tab = self.active_tab;
+        let prev_sub_clean = self.sub_clean;
+        let prev_disk_visible =
+            prev_tab == Tab::Cleaning as usize && prev_sub_clean == SUB_CLEAN_DISK;
         ui.at(Rect::new(pad, tabs_y, inner_w, tabs_h), |ui| {
-            Segmented::new(&mut self.active_tab, &tab_refs)
+            Segmented::new(&mut self.active_tab, &tab_labels)
                 .full_width()
                 .show(ui);
         });
-        if self.active_tab != prev_tab && Tab::from_index(self.active_tab) == Tab::DiskCleaner {
-            if !snap.disk_loaded && !snap.disk_busy {
-                actions.push(UiAction::Command(WorkerCommand::LoadDiskEntries));
-            }
-        }
 
         // Bande 6 : Journal d'activité repliable (ancré en bas)
         let log_h = if self.logs_expanded { 126.0 } else { 34.0 };
@@ -320,13 +318,52 @@ impl PeakApp {
 
         match Tab::from_index(self.active_tab) {
             Tab::Dashboard => self.draw_dashboard_tab(ui, snap, panel_r, &mut actions),
-            Tab::Analyzer => self.draw_analyzer_tab(ui, snap, panel_r, &mut actions),
-            Tab::KillList => self.draw_kill_list_tab(ui, snap, panel_r, &mut actions),
-            Tab::MemoryCleaner => self.draw_memory_tab(ui, snap, panel_r, &mut actions),
-            Tab::DiskCleaner => self.draw_disk_tab(ui, snap, panel_r, &mut actions),
-            Tab::Network => self.draw_network_tab(ui, snap, panel_r, &mut actions),
-            Tab::Whitelist => self.draw_whitelist_tab(ui, snap, panel_r, &mut actions),
-            Tab::Services => self.draw_services_tab(ui, snap, panel_r, &mut actions),
+            Tab::Applications => {
+                let wl_label = format!("Whitelist ({})", snap.config.whitelist_processes.len());
+                let body = Self::draw_subtab_bar(
+                    ui,
+                    panel_r,
+                    &mut self.sub_apps,
+                    &["Analyse", "À fermer", &wl_label],
+                );
+                match self.sub_apps {
+                    SUB_APPS_KILL => self.draw_kill_list_tab(ui, snap, body, &mut actions),
+                    SUB_APPS_WHITELIST => {
+                        self.draw_whitelist_tab(ui, snap, body, &mut actions)
+                    }
+                    _ => self.draw_analyzer_tab(ui, snap, body, &mut actions),
+                }
+            }
+            Tab::Cleaning => {
+                let body = Self::draw_subtab_bar(
+                    ui,
+                    panel_r,
+                    &mut self.sub_clean,
+                    &["RAM", "Disque"],
+                );
+                let disk_visible = self.sub_clean == SUB_CLEAN_DISK;
+                if disk_visible && !prev_disk_visible && !snap.disk_loaded && !snap.disk_busy {
+                    actions.push(UiAction::Command(WorkerCommand::LoadDiskEntries));
+                }
+                if disk_visible {
+                    self.draw_disk_tab(ui, snap, body, &mut actions);
+                } else {
+                    self.draw_memory_tab(ui, snap, body, &mut actions);
+                }
+            }
+            Tab::System => {
+                let body = Self::draw_subtab_bar(
+                    ui,
+                    panel_r,
+                    &mut self.sub_system,
+                    &["Services", "Réseau & Ping"],
+                );
+                if self.sub_system == SUB_SYSTEM_NETWORK {
+                    self.draw_network_tab(ui, snap, body, &mut actions);
+                } else {
+                    self.draw_services_tab(ui, snap, body, &mut actions);
+                }
+            }
             Tab::Settings => self.draw_settings_tab(ui, snap, panel_r, &mut actions),
         }
 
@@ -352,12 +389,33 @@ impl PeakApp {
         ui.stroke(rect, theme.radius_lg, 1.0, theme.border);
     }
 
+    /// Dessine une barre de sous-onglets (`Segmented`) en haut du panneau et renvoie
+    /// la zone restante pour le contenu de la page.
+    fn draw_subtab_bar(
+        ui: &mut Ui<'_>,
+        panel: Rect,
+        idx: &mut usize,
+        labels: &[&str],
+    ) -> Rect {
+        let theme = ui.theme().clone();
+        let inner = panel.shrink(14.0);
+        let bar_w = inner.w.min(labels.len() as f32 * 190.0 + 8.0);
+        let bar_h = 38.0;
+        ui.at(Rect::new(inner.x, inner.y, bar_w, bar_h), |ui| {
+            Segmented::new(idx, labels).full_width().show(ui);
+        });
+        let sep_y = inner.y + bar_h + 6.0;
+        ui.fill(Rect::new(inner.x, sep_y, inner.w, 1.0), 0.0, theme.border);
+        let top = sep_y + 7.0;
+        Rect::new(panel.x, top, panel.w, (panel.bottom() - top).max(60.0))
+    }
+
     fn draw_header(
         &mut self,
         ui: &mut Ui<'_>,
         snap: &UiSnapshot,
         rect: Rect,
-        actions: &mut Vec<UiAction>,
+        _actions: &mut Vec<UiAction>,
     ) {
         let theme = ui.theme().clone();
 
@@ -405,13 +463,42 @@ impl PeakApp {
         );
         ui.stroke(rect, theme.radius_lg, 1.0, theme.border);
 
+        // Statut unique de l'application (calculé avant le titre pour réserver sa largeur)
+        let (st_label, st_tone) = if snap.optimize_in_progress
+            || snap.disk_busy
+            || snap.net_busy
+            || snap.memory_clean_in_progress
+        {
+            ("Optimisation en cours", Tone::Warning)
+        } else if snap.active {
+            ("Mode jeu activé", Tone::Success)
+        } else {
+            ("Mode jeu désactivé", Tone::Neutral)
+        };
+        let sw = measure(st_label, 12.0, Weight::Semibold) + 32.0;
+        let sr = Rect::new(
+            rect.right() - 14.0 - sw,
+            rect.center().y - 12.0,
+            sw,
+            24.0,
+        );
+        ui.at(sr, |ui| {
+            Badge::new(st_label).tone(st_tone).dot().show(ui);
+        });
+        self.note_tip(
+            ui,
+            sr,
+            "hdr_status",
+            "État de DFWOptimizer",
+            "Jaune : optimisation en cours. Vert : mode jeu activé (bouton « Activer le mode jeu » ou lancement automatique d'un jeu). Gris : mode jeu désactivé.",
+        );
+
         // Logo vectoriel + titre + détection passive
         let logo_rect = Rect::new(rect.x + 14.0, rect.y + 12.0, 42.0, 42.0);
         icon::paint_logo_peak(ui, logo_rect, snap.active);
 
         let title_x = logo_rect.right() + 12.0;
-        let right_reserve = if snap.elevated { 390.0 } else { 490.0 };
-        let title_w = (rect.right() - right_reserve - title_x).max(160.0);
+        let title_w = (sr.x - 14.0 - title_x).max(160.0);
         ui.text_in(
             Rect::new(title_x, rect.y + 11.0, title_w, 24.0),
             "DFWOptimizer",
@@ -429,117 +516,6 @@ impl PeakApp {
             Weight::Regular,
             theme.text_dim,
             Align::Left,
-        );
-
-        // Contrôles alignés à droite
-        let mut rx = rect.right() - 12.0;
-        let cy = rect.center().y;
-
-        // Bouton replier/afficher le journal
-        let log_btn_r = Rect::new(rx - 32.0, cy - 16.0, 32.0, 32.0);
-        let log_resp = ui.at(log_btn_r, |ui| {
-            IconButton::new(Icon::Terminal)
-                .style(if self.logs_expanded {
-                    ButtonStyle::Secondary
-                } else {
-                    ButtonStyle::Ghost
-                })
-                .size(32.0)
-                .show(ui)
-        });
-        if log_resp.clicked {
-            self.logs_expanded = !self.logs_expanded;
-        }
-        self.note_tip(
-            ui,
-            log_btn_r,
-            "hdr_logs",
-            "Journal d'activité",
-            "Afficher ou replier le tiroir du journal d'activité en bas de la fenêtre.",
-        );
-        rx -= 40.0;
-
-        // Bouton thème clair / sombre
-        let theme_btn_r = Rect::new(rx - 32.0, cy - 16.0, 32.0, 32.0);
-        let theme_icon = if self.dark { Icon::Sun } else { Icon::Moon };
-        let theme_resp = ui.at(theme_btn_r, |ui| {
-            IconButton::new(theme_icon)
-                .style(ButtonStyle::Secondary)
-                .size(32.0)
-                .show(ui)
-        });
-        if theme_resp.clicked {
-            self.dark = !self.dark;
-            ui.set_theme(dfw_theme(self.dark, snap.active));
-            actions.push(UiAction::ThemeChanged(self.dark));
-        }
-        self.note_tip(
-            ui,
-            theme_btn_r,
-            "hdr_theme",
-            if self.dark { "Passer en thème clair" } else { "Passer en thème sombre" },
-            "Bascule instantanément toute l'interface entre le mode sombre et le mode clair.",
-        );
-        rx -= 42.0;
-
-        // Badge Admin ou bouton Relancer en Admin
-        if snap.elevated {
-            let bw = measure("Admin", 12.0, Weight::Semibold) + 32.0;
-            let br = Rect::new(rx - bw, cy - 12.0, bw, 24.0);
-            ui.at(br, |ui| {
-                Badge::new("Admin").tone(Tone::Success).dot().show(ui);
-            });
-            self.note_tip(
-                ui,
-                br,
-                "hdr_admin",
-                "Privilèges Administrateur",
-                "Requis pour le nettoyeur RAM noyau, l'arrêt temporaire des services, le plan d'alimentation et l'optimisation réseau.",
-            );
-            rx -= bw + 10.0;
-        } else {
-            let bw = measure("Relancer Admin", 12.5, Weight::Semibold) + 46.0;
-            let br = Rect::new(rx - bw, cy - 16.0, bw, 32.0);
-            let resp = ui.at(br, |ui| {
-                Button::new("Relancer Admin")
-                    .small()
-                    .pill()
-                    .outline()
-                    .icon(Icon::Bolt)
-                    .show(ui)
-            });
-            if resp.clicked {
-                actions.push(UiAction::RelaunchAdmin);
-            }
-            self.note_tip(
-                ui,
-                br,
-                "hdr_elevate",
-                "Mode Non-Administrateur",
-                "Cliquez pour relancer DFWOptimizer avec élévation UAC afin d'activer le nettoyeur RAM, les services et le module réseau.",
-            );
-            rx -= bw + 10.0;
-        }
-
-        // Badge statut principal
-        let (st_label, st_tone) = if snap.active {
-            ("Mode Jeu ACTIF", Tone::Success)
-        } else if snap.watching {
-            ("Surveillance active", Tone::Accent)
-        } else {
-            ("En pause", Tone::Neutral)
-        };
-        let sw = measure(st_label, 12.0, Weight::Semibold) + 32.0;
-        let sr = Rect::new(rx - sw, cy - 12.0, sw, 24.0);
-        ui.at(sr, |ui| {
-            Badge::new(st_label).tone(st_tone).dot().show(ui);
-        });
-        self.note_tip(
-            ui,
-            sr,
-            "hdr_status",
-            "État de DFWOptimizer",
-            "Vert : mode jeu actif. Cyan : détection passive Steam + watch_processes active. Gris : surveillance en pause.",
         );
     }
 
@@ -705,10 +681,11 @@ impl PeakApp {
             metrics::format_rate_fr(net.tx_bytes_per_sec)
         );
         self.paint_metric_card(ui, net_r, &net_title, &net_val, &net_sub, net_bar, net_tone);
-        // Clic sur la carte Réseau ouvre directement l'onglet Réseau
+        // Clic sur la carte Réseau ouvre directement Système > Réseau & Ping
         let net_id = ui.id();
         if ui.interact(net_id, net_r).clicked {
-            self.active_tab = Tab::Network as usize;
+            self.active_tab = Tab::System as usize;
+            self.sub_system = SUB_SYSTEM_NETWORK;
         }
         let mut net_tip = format!(
             "Lien : {} ({})\nDébit : ↓ {}  •  ↑ {}",
@@ -1026,12 +1003,16 @@ impl PeakApp {
         );
 
         let text_w = (btn_x - hero_r.x - 36.0).max(150.0);
-        let (st_label, st_tone) = if snap.active {
-            ("Mode Jeu actif", Tone::Success)
-        } else if snap.watching {
-            ("Surveillance active", Tone::Accent)
+        let (st_label, st_tone) = if snap.optimize_in_progress
+            || snap.disk_busy
+            || snap.net_busy
+            || snap.memory_clean_in_progress
+        {
+            ("Optimisation en cours", Tone::Warning)
+        } else if snap.active {
+            ("Mode jeu activé", Tone::Success)
         } else {
-            ("En pause", Tone::Neutral)
+            ("Mode jeu désactivé", Tone::Neutral)
         };
         let badge_w = measure(st_label, 12.0, Weight::Semibold) + 36.0;
         ui.at(
@@ -2245,12 +2226,68 @@ impl PeakApp {
             });
         }
 
-        // Barre de filtres + recherche + défauts sûrs
-        let bar_y = banner_r.bottom() + 10.0;
+        // Rangée des 5 préréglages de sélection + compteur de règles cochées
+        let presets_y = banner_r.bottom() + 10.0;
+        ui.text_in(
+            Rect::new(inner.x, presets_y + 6.0, 86.0, 20.0),
+            "Préréglages",
+            12.0,
+            Weight::Semibold,
+            theme.text_dim,
+            Align::Left,
+        );
+        let count_w = 170.0;
+        let count_r = Rect::new(inner.right() - count_w, presets_y + 6.0, count_w, 20.0);
+        let selected_total = snap.disk_entries.iter().filter(|e| e.selected).count();
+        ui.text_in(
+            count_r,
+            &format!("{selected_total} / {} règles cochées", snap.disk_entries.len()),
+            12.0,
+            Weight::Medium,
+            if selected_total > 0 {
+                theme.text_dim
+            } else {
+                theme.text_faint
+            },
+            Align::Right,
+        );
+        let mut px = inner.x + 90.0;
+        let mut preset_tips: Vec<(Rect, String, String, String)> = Vec::new();
+        for preset in disk_cleaner::DiskCleanPreset::all() {
+            let label = preset.label_fr();
+            let w = (measure(label, 12.0, Weight::Semibold) + 28.0).max(54.0);
+            if px + w > count_r.x - 8.0 {
+                break;
+            }
+            let pr = Rect::new(px, presets_y, w, 32.0);
+            let resp = ui.at(pr, |ui| {
+                Button::new(label)
+                    .small()
+                    .pill()
+                    .secondary()
+                    .full_width()
+                    .show(ui)
+            });
+            if resp.clicked {
+                actions.push(UiAction::Command(WorkerCommand::ApplyDiskPreset(preset)));
+            }
+            preset_tips.push((
+                pr,
+                format!("dc_preset_{}", label),
+                format!("Préréglage « {} »", label),
+                preset.hint_fr().to_string(),
+            ));
+            px += w + 6.0;
+        }
+        for (r, k, t, b) in preset_tips {
+            self.note_tip(ui, r, k, t, b);
+        }
+
+        // Barre de filtres + recherche + tout décocher
+        let bar_y = presets_y + 42.0;
         let seg_w = 500.0;
         let clr_w = 104.0;
-        let def_w = 100.0;
-        let search_w = (inner.w - seg_w - clr_w - def_w - 24.0).max(90.0);
+        let search_w = (inner.w - seg_w - clr_w - 24.0).max(90.0);
 
         ui.at(Rect::new(inner.x, bar_y, seg_w, 38.0), |ui| {
             Segmented::new(
@@ -2261,7 +2298,7 @@ impl PeakApp {
             .show(ui);
         });
         let search_x = inner.x + seg_w + 8.0;
-        if inner.right() - (clr_w + def_w + 16.0) - search_x >= 80.0 {
+        if inner.right() - (clr_w + 16.0) - search_x >= 80.0 {
             ui.at(Rect::new(search_x, bar_y - 3.0, search_w, 44.0), |ui| {
                 TextField::new(&mut self.search_disk)
                     .placeholder("Rechercher...")
@@ -2277,20 +2314,6 @@ impl PeakApp {
         {
             actions.push(UiAction::Command(WorkerCommand::DeselectAllDiskEntries));
         }
-        let def_r = Rect::new(clr_r.x - def_w - 6.0, bar_y + 3.0, def_w, 32.0);
-        let def_resp = ui.at(def_r, |ui| {
-            Button::new("Défauts sûrs").small().secondary().full_width().show(ui)
-        });
-        if def_resp.clicked {
-            actions.push(UiAction::Command(WorkerCommand::SelectSafeDiskDefaults));
-        }
-        self.note_tip(
-            ui,
-            def_r,
-            "dc_defaults",
-            "Réinitialiser aux défauts sûrs",
-            "Coche uniquement les déchets sans risque (temp, logs, crashs, caches web). Shaders, cookies, historiques, registre et caches dev restent décochés.",
-        );
 
         let is_browser = |cat: &str| {
             let l = cat.to_ascii_lowercase();
@@ -3088,6 +3111,59 @@ impl PeakApp {
 
         ui.at(inner, |ui| {
             ui.scroll(inner.h, false, |ui| {
+                // Apparence & privilèges (ex-en-tête)
+                ui.card(|ui| {
+                    ui.paragraph(
+                        "Apparence & privilèges",
+                        14.0,
+                        Weight::Semibold,
+                        theme.text,
+                        Align::Left,
+                    );
+                    let mut dark = self.dark;
+                    let r = Toggle::new(&mut dark)
+                        .label("Thème sombre")
+                        .spread()
+                        .show(ui);
+                    if r.changed {
+                        self.dark = dark;
+                        ui.set_theme(dfw_theme(self.dark, snap.active));
+                        actions.push(UiAction::ThemeChanged(self.dark));
+                    }
+                    ui.divider();
+                    if snap.elevated {
+                        let br = ui.allocate(vec2(ui.available_width(), 26.0));
+                        ui.at(Rect::new(br.x, br.y, 186.0, 24.0), |ui| {
+                            Badge::new("Administrateur")
+                                .tone(Tone::Success)
+                                .dot()
+                                .show(ui);
+                        });
+                        ui.caption(
+                            "Privilèges administrateur actifs : nettoyeur RAM noyau, services, plan d'alimentation et optimisation réseau disponibles.",
+                        );
+                    } else {
+                        ui.caption(
+                            "Mode non-administrateur : le nettoyeur RAM noyau, l'arrêt des services, le plan d'alimentation et le réseau sont limités.",
+                        );
+                        let area = ui.allocate(vec2(ui.available_width(), 36.0));
+                        if ui
+                            .at(Rect::new(area.x, area.y, 246.0, 32.0), |ui| {
+                                Button::new("Relancer en administrateur")
+                                    .small()
+                                    .pill()
+                                    .outline()
+                                    .icon(Icon::Bolt)
+                                    .full_width()
+                                    .show(ui)
+                            })
+                            .clicked
+                        {
+                            actions.push(UiAction::RelaunchAdmin);
+                        }
+                    }
+                });
+
                 // Actions rapides (ex-barre de commandes)
                 ui.card(|ui| {
                     ui.paragraph(
@@ -3128,7 +3204,7 @@ impl PeakApp {
                     );
                 });
 
-                // Whitelist d'applications par jeu
+                // Whitelist d'applications par jeu (sélection assistée par badges)
                 ui.card(|ui| {
                     ui.paragraph(
                         "Whitelist par jeu",
@@ -3138,13 +3214,231 @@ impl PeakApp {
                         Align::Left,
                     );
                     ui.caption(
-                        "Applications à ne pas fermer uniquement quand le jeu indiqué est détecté (ex. Blitz + Spotify pour League of Legends.exe ; Medal, Overwolf et Valorant Tracker pour VALORANT-Win64-Shipping.exe). Hors de ce jeu, ces apps rejoignent les règles normales.",
+                        "Applications à ne pas fermer uniquement quand le jeu sélectionné est détecté. Cliquez un jeu puis les apps à protéger (surlignées = protégées) ; hors de ce jeu, ces apps suivent les règles normales.",
+                    );
+
+                    // 1) Jeux suggérés : jeu détecté, jeux déjà configurés puis jeux courants.
+                    let mut games: Vec<(String, String)> = Vec::new();
+                    {
+                        let mut seen: Vec<String> = Vec::new();
+                        let mut add_game = |proc_name: &str, label: Option<&str>| {
+                            let norm = safety::normalize_process_name(proc_name);
+                            if norm.is_empty() || seen.iter().any(|s| s == &norm) {
+                                return;
+                            }
+                            seen.push(norm);
+                            let lbl = match label {
+                                Some(l) if !l.trim().is_empty() => l.trim().to_string(),
+                                _ => pretty_app_name(proc_name),
+                            };
+                            games.push((proc_name.trim().to_string(), lbl));
+                        };
+                        if let Some(ref p) = snap.detected_game_process {
+                            add_game(p, None);
+                        }
+                        for entry in &snap.config.game_whitelists {
+                            add_game(&entry.game, None);
+                        }
+                        for (proc_name, label) in COMMON_GAMES {
+                            add_game(proc_name, Some(label));
+                        }
+                    }
+
+                    let detected_norm = snap
+                        .detected_game_process
+                        .as_deref()
+                        .map(safety::normalize_process_name);
+                    let is_known_game = |sel: &str| -> bool {
+                        let n = safety::normalize_process_name(sel);
+                        games
+                            .iter()
+                            .any(|(p, _)| safety::normalize_process_name(p) == n)
+                    };
+                    let mut selected_norm = self
+                        .selected_game_wl
+                        .as_deref()
+                        .filter(|s| is_known_game(s))
+                        .map(safety::normalize_process_name)
+                        .or_else(|| {
+                            snap.detected_game_process
+                                .as_deref()
+                                .filter(|s| is_known_game(s))
+                                .map(safety::normalize_process_name)
+                        })
+                        .or_else(|| {
+                            snap.config
+                                .game_whitelists
+                                .first()
+                                .map(|e| safety::normalize_process_name(&e.game))
+                        })
+                        .or_else(|| {
+                            games
+                                .first()
+                                .map(|(p, _)| safety::normalize_process_name(p))
+                        })
+                        .unwrap_or_default();
+
+                    ui.paragraph(
+                        "1. Jeu concerné",
+                        13.0,
+                        Weight::Semibold,
+                        theme.text_dim,
+                        Align::Left,
+                    );
+                    let mut chip_tips: Vec<(Rect, String, String, String)> = Vec::new();
+                    ui.wrap(|ui| {
+                        for (proc_name, label) in &games {
+                            let norm = safety::normalize_process_name(proc_name);
+                            let selected = norm == selected_norm;
+                            let is_detected = detected_norm.as_deref() == Some(norm.as_str());
+                            let mut chip_label = label.clone();
+                            if is_detected {
+                                chip_label.push_str(" · détecté");
+                            }
+                            let key = format!("wlgame:{norm}");
+                            let (clicked, slot) = ui.keyed(&key, |ui| {
+                                draw_wl_chip(ui, proc_name, &chip_label, selected, is_detected)
+                            });
+                            if clicked {
+                                selected_norm = norm.clone();
+                                self.selected_game_wl = Some(proc_name.clone());
+                            }
+                            let mut tip = format!("Processus : {proc_name}");
+                            if is_detected {
+                                tip.push_str("\nJeu actuellement détecté par la surveillance.");
+                            }
+                            tip.push_str(
+                                "\nCliquez pour choisir les applications à protéger pendant ce jeu.",
+                            );
+                            chip_tips.push((
+                                slot,
+                                format!("wlgtip:{norm}"),
+                                label.clone(),
+                                tip,
+                            ));
+                        }
+                    });
+                    for (r, k, t, b) in chip_tips {
+                        self.note_tip(ui, r, k, t, b);
+                    }
+
+                    let (sel_game_raw, sel_game_label) = games
+                        .iter()
+                        .find(|(p, _)| safety::normalize_process_name(p) == selected_norm)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            (selected_norm.clone(), pretty_app_name(&selected_norm))
+                        });
+
+                    // 2) Applications suggérées pour le jeu sélectionné.
+                    ui.paragraph(
+                        &format!("2. Applications protégées pendant « {sel_game_label} »"),
+                        13.0,
+                        Weight::Semibold,
+                        theme.text_dim,
+                        Align::Left,
+                    );
+                    let existing_procs: Vec<String> = snap
+                        .config
+                        .game_whitelists
+                        .iter()
+                        .find(|e| safety::normalize_process_name(&e.game) == selected_norm)
+                        .map(|e| e.processes.clone())
+                        .unwrap_or_default();
+                    let mut apps: Vec<(String, String)> = Vec::new();
+                    {
+                        let mut seen: Vec<String> = Vec::new();
+                        let mut add_app = |proc_name: &str, label: Option<&str>| {
+                            let norm = safety::normalize_process_name(proc_name);
+                            if norm.is_empty() || seen.iter().any(|s| s == &norm) {
+                                return;
+                            }
+                            seen.push(norm);
+                            let lbl = match label {
+                                Some(l) if !l.trim().is_empty() => l.trim().to_string(),
+                                _ => pretty_app_name(proc_name),
+                            };
+                            apps.push((proc_name.trim().to_string(), lbl));
+                        };
+                        for p in &existing_procs {
+                            add_app(p, None);
+                        }
+                        for (proc_name, label) in suggested_apps_for_game(&sel_game_raw) {
+                            add_app(proc_name, Some(label));
+                        }
+                        for app in snap.analyzed_apps.iter().filter(|a| a.stoppable).take(10) {
+                            add_app(&app.name, Some(&app.display_name));
+                        }
+                    }
+                    if selected_norm.is_empty() {
+                        ui.caption("Aucun jeu sélectionné : ajoutez un jeu ci-dessous.");
+                    } else {
+                        let mut app_tips: Vec<(Rect, String, String, String)> = Vec::new();
+                        ui.wrap(|ui| {
+                            for (proc_name, label) in &apps {
+                                let norm = safety::normalize_process_name(proc_name);
+                                let selected = existing_procs
+                                    .iter()
+                                    .any(|p| safety::normalize_process_name(p) == norm);
+                                let key = format!("wlapp:{}:{norm}", selected_norm);
+                                let (clicked, slot) = ui.keyed(&key, |ui| {
+                                    draw_wl_chip(ui, proc_name, label, selected, selected)
+                                });
+                                if clicked {
+                                    if selected {
+                                        actions.push(UiAction::Command(
+                                            WorkerCommand::RemoveGameWhitelist {
+                                                game: sel_game_raw.clone(),
+                                                process: proc_name.clone(),
+                                            },
+                                        ));
+                                    } else {
+                                        actions.push(UiAction::Command(
+                                            WorkerCommand::AddGameWhitelist {
+                                                game: sel_game_raw.clone(),
+                                                process: proc_name.clone(),
+                                            },
+                                        ));
+                                    }
+                                }
+                                let tip = format!(
+                                    "Processus : {proc_name}\n{}\nJeu : {sel_game_raw}",
+                                    if selected {
+                                        "Protégée pendant ce jeu — cliquez pour retirer."
+                                    } else {
+                                        "Cliquez pour protéger cette app pendant ce jeu."
+                                    }
+                                );
+                                app_tips.push((
+                                    slot,
+                                    format!("wlaptip:{}:{norm}", selected_norm),
+                                    label.clone(),
+                                    tip,
+                                ));
+                            }
+                        });
+                        for (r, k, t, b) in app_tips {
+                            self.note_tip(ui, r, k, t, b);
+                        }
+                        ui.caption(
+                            "Astuce : les apps actuellement ouvertes et stoppables sont proposées automatiquement.",
+                        );
+                    }
+
+                    // 3) Ajout manuel (le champ Jeu vide utilise le jeu sélectionné).
+                    ui.divider();
+                    ui.paragraph(
+                        "Ajout manuel",
+                        13.0,
+                        Weight::Semibold,
+                        theme.text_dim,
+                        Align::Left,
                     );
                     let input_w = ((ui.available_width() - 104.0) / 2.0).max(90.0);
                     let mut add_submitted = false;
                     ui.row(|ui| {
                         let tf_game = TextField::new(&mut self.new_game_wl_game)
-                            .placeholder("Jeu (ex: League of Legends.exe)")
+                            .placeholder("Jeu (vide = jeu sélectionné)")
                             .width(input_w)
                             .show(ui);
                         add_submitted |= tf_game.clicked;
@@ -3157,54 +3451,99 @@ impl PeakApp {
                             add_submitted = true;
                         }
                     });
-                    if add_submitted
-                        && !self.new_game_wl_game.trim().is_empty()
-                        && !self.new_game_wl_process.trim().is_empty()
-                    {
-                        let game = self.new_game_wl_game.trim().to_string();
+                    if add_submitted && !self.new_game_wl_process.trim().is_empty() {
+                        let game = if self.new_game_wl_game.trim().is_empty() {
+                            sel_game_raw.clone()
+                        } else {
+                            self.new_game_wl_game.trim().to_string()
+                        };
                         let process = self.new_game_wl_process.trim().to_string();
-                        self.new_game_wl_game.clear();
-                        self.new_game_wl_process.clear();
-                        actions.push(UiAction::Command(WorkerCommand::AddGameWhitelist {
-                            game,
-                            process,
-                        }));
+                        if !game.trim().is_empty() {
+                            self.new_game_wl_game.clear();
+                            self.new_game_wl_process.clear();
+                            actions.push(UiAction::Command(WorkerCommand::AddGameWhitelist {
+                                game,
+                                process,
+                            }));
+                        }
                     }
 
+                    ui.divider();
+                    ui.paragraph(
+                        &format!(
+                            "3. Whitelists configurées ({})",
+                            snap.config.game_whitelists.len()
+                        ),
+                        13.0,
+                        Weight::Semibold,
+                        theme.text_dim,
+                        Align::Left,
+                    );
                     if snap.config.game_whitelists.is_empty() {
                         ui.caption(
                             "Aucune whitelist par jeu : toutes les apps suivent les règles générales.",
                         );
                     } else {
                         for entry in &snap.config.game_whitelists {
-                            ui.paragraph(
-                                &entry.game,
-                                13.0,
-                                Weight::Semibold,
-                                theme.text_dim,
-                                Align::Left,
-                            );
+                            let game_label = pretty_app_name(&entry.game);
+                            let game_norm = safety::normalize_process_name(&entry.game);
+                            ui.keyed(format!("gamewlgrp:{game_norm}"), |ui| {
+                                let hdr = ui.allocate(vec2(ui.available_width(), 28.0));
+                                let badge = Rect::new(hdr.x, hdr.y + 2.0, 24.0, 24.0);
+                                draw_app_badge(ui, badge, &entry.game, &game_label);
+                                let txt = format!("{game_label}  ({})", entry.game);
+                                ui.text_in(
+                                    Rect::new(badge.right() + 8.0, hdr.y, hdr.w - 40.0, hdr.h),
+                                    &ellipsize(&txt, 13.0, Weight::Semibold, hdr.w - 40.0),
+                                    13.0,
+                                    Weight::Semibold,
+                                    theme.text,
+                                    Align::Left,
+                                );
+                            });
+                            if entry.processes.is_empty() {
+                                ui.caption(
+                                    "Aucune app protégée pour ce jeu — cliquez une app à l'étape 2.",
+                                );
+                            }
                             for proc_name in &entry.processes {
+                                let label = pretty_app_name(proc_name);
                                 ui.keyed(format!("gamewl:{}:{}", entry.game, proc_name), |ui| {
-                                    let label_w = (ui.available_width() - 40.0).max(80.0);
-                                    ui.row(|ui| {
-                                        ui.column(label_w, |ui| {
-                                            ui.label(proc_name);
-                                        });
-                                        if IconButton::new(Icon::Close)
-                                            .style(ButtonStyle::Danger)
-                                            .size(28.0)
-                                            .show(ui)
-                                            .clicked
-                                        {
-                                            actions.push(UiAction::Command(
-                                                WorkerCommand::RemoveGameWhitelist {
-                                                    game: entry.game.clone(),
-                                                    process: proc_name.clone(),
-                                                },
-                                            ));
-                                        }
-                                    });
+                                    let row_r = ui.allocate(vec2(ui.available_width(), 30.0));
+                                    let badge = Rect::new(row_r.x + 4.0, row_r.y + 4.0, 22.0, 22.0);
+                                    draw_app_badge(ui, badge, proc_name, &label);
+                                    let txt = format!("{label}  ({proc_name})");
+                                    let tw = (row_r.w - 48.0).max(40.0);
+                                    ui.text_in(
+                                        Rect::new(badge.right() + 8.0, row_r.y, tw, row_r.h),
+                                        &ellipsize(&txt, 12.0, Weight::Regular, tw),
+                                        12.0,
+                                        Weight::Regular,
+                                        theme.text_dim,
+                                        Align::Left,
+                                    );
+                                    let close_r = Rect::new(
+                                        row_r.right() - 32.0,
+                                        row_r.y + 1.0,
+                                        28.0,
+                                        28.0,
+                                    );
+                                    if ui
+                                        .at(close_r, |ui| {
+                                            IconButton::new(Icon::Close)
+                                                .style(ButtonStyle::Danger)
+                                                .size(28.0)
+                                                .show(ui)
+                                        })
+                                        .clicked
+                                    {
+                                        actions.push(UiAction::Command(
+                                            WorkerCommand::RemoveGameWhitelist {
+                                                game: entry.game.clone(),
+                                                process: proc_name.clone(),
+                                            },
+                                        ));
+                                    }
                                 });
                             }
                         }
@@ -3471,6 +3810,324 @@ impl PeakApp {
     }
 }
 
+/// Jeux courants proposés dans la whitelist par jeu (processus, libellé lisible).
+const COMMON_GAMES: &[(&str, &str)] = &[
+    ("League of Legends.exe", "League of Legends"),
+    ("VALORANT-Win64-Shipping.exe", "VALORANT"),
+    ("cs2.exe", "Counter-Strike 2"),
+    ("FortniteClient-Win64-Shipping.exe", "Fortnite"),
+    ("r5apex.exe", "Apex Legends"),
+    ("GTA5.exe", "GTA V"),
+    ("RocketLeague.exe", "Rocket League"),
+    ("Overwatch.exe", "Overwatch 2"),
+    ("Dota2.exe", "Dota 2"),
+    ("RobloxPlayerBeta.exe", "Roblox"),
+    ("Minecraft.Windows.exe", "Minecraft"),
+    ("marvelrivals-Win64-Shipping.exe", "Marvel Rivals"),
+    ("helldivers2.exe", "Helldivers 2"),
+    ("EscapeFromTarkov.exe", "Escape from Tarkov"),
+    ("RainbowSix.exe", "Rainbow Six Siege"),
+    ("tslgame.exe", "PUBG"),
+    ("BaldursGate3.exe", "Baldur's Gate 3"),
+    ("eldenring.exe", "Elden Ring"),
+    ("Cyberpunk2077.exe", "Cyberpunk 2077"),
+    ("PathOfExile.exe", "Path of Exile"),
+    ("Warframe.x64.exe", "Warframe"),
+    ("destiny2.exe", "Destiny 2"),
+    ("wow.exe", "World of Warcraft"),
+];
+
+/// Applications courantes (libellé lisible + couleur de marque).
+const COMMON_APPS: &[(&str, &str)] = &[
+    ("Discord.exe", "Discord"),
+    ("Spotify.exe", "Spotify"),
+    ("Medal.exe", "Medal.tv"),
+    ("Overwolf.exe", "Overwolf"),
+    ("obs64.exe", "OBS Studio"),
+    ("Blitz.exe", "Blitz"),
+    ("RiotClientServices.exe", "Riot Client"),
+    ("ValoTracker.exe", "Valo Tracker"),
+    ("CurseForge.exe", "CurseForge"),
+    ("chrome.exe", "Google Chrome"),
+    ("firefox.exe", "Mozilla Firefox"),
+    ("msedge.exe", "Microsoft Edge"),
+    ("opera.exe", "Opera"),
+    ("brave.exe", "Brave"),
+    ("steam.exe", "Steam"),
+    ("EpicGamesLauncher.exe", "Epic Games"),
+];
+
+/// Apps couramment utiles à garder ouvertes selon le jeu (processus, libellé).
+fn suggested_apps_for_game(game: &str) -> &'static [(&'static str, &'static str)] {
+    let g = safety::normalize_process_name(game);
+    if g.contains("league") {
+        &[
+            ("Blitz.exe", "Blitz"),
+            ("Spotify.exe", "Spotify"),
+            ("Discord.exe", "Discord"),
+            ("Medal.exe", "Medal.tv"),
+            ("obs64.exe", "OBS Studio"),
+        ]
+    } else if g.contains("valorant") {
+        &[
+            ("Medal.exe", "Medal.tv"),
+            ("Overwolf.exe", "Overwolf"),
+            ("ValoTracker.exe", "Valo Tracker"),
+            ("Discord.exe", "Discord"),
+            ("Spotify.exe", "Spotify"),
+        ]
+    } else if g.contains("cs2") {
+        &[
+            ("Medal.exe", "Medal.tv"),
+            ("Overwolf.exe", "Overwolf"),
+            ("Discord.exe", "Discord"),
+            ("Spotify.exe", "Spotify"),
+            ("obs64.exe", "OBS Studio"),
+        ]
+    } else if g.contains("minecraft") {
+        &[
+            ("Discord.exe", "Discord"),
+            ("Spotify.exe", "Spotify"),
+            ("obs64.exe", "OBS Studio"),
+            ("CurseForge.exe", "CurseForge"),
+        ]
+    } else if g.contains("wow") {
+        &[
+            ("Discord.exe", "Discord"),
+            ("Spotify.exe", "Spotify"),
+            ("CurseForge.exe", "CurseForge"),
+            ("Overwolf.exe", "Overwolf"),
+        ]
+    } else {
+        &[
+            ("Discord.exe", "Discord"),
+            ("Spotify.exe", "Spotify"),
+            ("Medal.exe", "Medal.tv"),
+            ("Overwolf.exe", "Overwolf"),
+            ("obs64.exe", "OBS Studio"),
+        ]
+    }
+}
+
+/// Couleur du badge d'une app/jeu : couleur de marque connue, sinon palette dérivée du nom.
+fn app_color(process: &str) -> Color {
+    let norm = safety::normalize_process_name(process);
+    let contains_any = |needles: &[&str]| needles.iter().any(|n| norm.contains(n));
+    let brand: Option<u32> = if contains_any(&["league of legends"]) {
+        Some(0xD13639)
+    } else if contains_any(&["valorant"]) {
+        Some(0xFF4655)
+    } else if contains_any(&["cs2"]) {
+        Some(0xDE9B35)
+    } else if contains_any(&["fortnite"]) {
+        Some(0x8B5CF6)
+    } else if contains_any(&["discord"]) {
+        Some(0x5865F2)
+    } else if contains_any(&["spotify"]) {
+        Some(0x1DB954)
+    } else if contains_any(&["chrome"]) {
+        Some(0x4285F4)
+    } else if contains_any(&["firefox"]) {
+        Some(0xFF7139)
+    } else if contains_any(&["msedge"]) {
+        Some(0x0F9BD7)
+    } else if contains_any(&["opera"]) {
+        Some(0xFF1B2D)
+    } else if contains_any(&["brave"]) {
+        Some(0xFB542B)
+    } else if contains_any(&["steam"]) {
+        Some(0x1B77D4)
+    } else if contains_any(&["epicgames"]) {
+        Some(0x6B7280)
+    } else if contains_any(&["blitz"]) {
+        Some(0x7C3AED)
+    } else if contains_any(&["medal"]) {
+        Some(0xE11D48)
+    } else if contains_any(&["overwolf"]) {
+        Some(0xF59E0B)
+    } else if contains_any(&["obs"]) {
+        Some(0x5B5BD6)
+    } else if contains_any(&["tracker"]) {
+        Some(0xFF4655)
+    } else if contains_any(&["riot"]) {
+        Some(0xD13639)
+    } else if contains_any(&["overwatch"]) {
+        Some(0xF99E1A)
+    } else if contains_any(&["gta"]) {
+        Some(0xE8A33D)
+    } else if contains_any(&["rocketleague"]) {
+        Some(0x2563EB)
+    } else if contains_any(&["dota"]) {
+        Some(0xC23C2A)
+    } else if contains_any(&["roblox"]) {
+        Some(0xE2231A)
+    } else if contains_any(&["minecraft"]) {
+        Some(0x5B8731)
+    } else if contains_any(&["apex"]) {
+        Some(0xDA292A)
+    } else if contains_any(&["rainbow"]) {
+        Some(0x3B82F6)
+    } else if contains_any(&["tarkov"]) {
+        Some(0x6B7280)
+    } else if contains_any(&["tslgame"]) {
+        Some(0xF2A900)
+    } else if contains_any(&["curseforge"]) {
+        Some(0xF97316)
+    } else {
+        None
+    };
+    if let Some(hex) = brand {
+        return Color::hex(hex);
+    }
+    const PALETTE: [u32; 10] = [
+        0x3B82F6, 0x8B5CF6, 0xEC4899, 0xF97316, 0x10B981, 0x06B6D4, 0xEAB308, 0xEF4444, 0x6366F1,
+        0x14B8A6,
+    ];
+    let mut h: u64 = 1469598103934665603;
+    for b in norm.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    Color::hex(PALETTE[(h % PALETTE.len() as u64) as usize])
+}
+
+/// Nom lisible d'un processus (sans `.exe`, libellés connus, suffixes techniques retirés).
+fn pretty_app_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let norm = safety::normalize_process_name(trimmed);
+    for (proc_name, label) in COMMON_GAMES.iter().chain(COMMON_APPS.iter()) {
+        if safety::normalize_process_name(proc_name) == norm {
+            return (*label).to_string();
+        }
+    }
+    let base = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    let mut name = base.to_string();
+    for suffix in ["-win64-shipping", "_x64", ".x64"] {
+        if name.to_ascii_lowercase().ends_with(suffix) {
+            let cut = name.len() - suffix.len();
+            name.truncate(cut);
+        }
+    }
+    if name.is_empty() {
+        trimmed.to_string()
+    } else {
+        name
+    }
+}
+
+/// Initiales courtes affichées dans le badge vectoriel.
+fn app_initial(process: &str, label: &str) -> String {
+    let norm = safety::normalize_process_name(process);
+    let alias: &[(&str, &str)] = &[
+        ("league of legends", "LoL"),
+        ("rocketleague", "RL"),
+        ("dota2", "D2"),
+        ("cs2", "CS"),
+    ];
+    for (needle, short) in alias {
+        if norm.contains(needle) {
+            return (*short).to_string();
+        }
+    }
+    let src = if !label.trim().is_empty() {
+        label
+    } else {
+        process
+    };
+    let cleaned = src.trim();
+    let cleaned = cleaned
+        .strip_suffix(".exe")
+        .or_else(|| cleaned.strip_suffix(".EXE"))
+        .unwrap_or(cleaned);
+    for ch in cleaned.chars() {
+        if ch.is_alphanumeric() {
+            return ch.to_uppercase().collect();
+        }
+    }
+    "?".to_string()
+}
+
+/// Badge vectoriel (tuile arrondie colorée + initiale), sans extraction d'image bitmap.
+fn draw_app_badge(ui: &mut Ui<'_>, rect: Rect, process: &str, label: &str) {
+    let color = app_color(process);
+    ui.fill(rect, rect.w.min(rect.h) * 0.28, color);
+    let initial = app_initial(process, label);
+    let size = if measure(&initial, 10.5, Weight::Semibold) <= rect.w - 4.0 {
+        10.5
+    } else {
+        8.8
+    };
+    let text_col = if color.luminance() > 0.55 {
+        Color::hex(0x0B1220)
+    } else {
+        Color::WHITE
+    };
+    ui.text_in(
+        rect,
+        &ellipsize(&initial, size, Weight::Semibold, rect.w - 4.0),
+        size,
+        Weight::Semibold,
+        text_col,
+        Align::Center,
+    );
+}
+
+/// Chip cliquable avec badge pour la whitelist par jeu. Renvoie `(cliqué, rect)`.
+fn draw_wl_chip(
+    ui: &mut Ui<'_>,
+    process: &str,
+    label: &str,
+    selected: bool,
+    show_check: bool,
+) -> (bool, Rect) {
+    let theme = ui.theme().clone();
+    let label_w = measure(label, 11.5, Weight::Semibold);
+    let extra = if show_check { 18.0 } else { 0.0 };
+    let w = 10.0 + 20.0 + 6.0 + label_w + extra + 10.0;
+    let slot = ui.allocate(vec2(w, 28.0));
+    let id = ui.id();
+    let resp = ui.interact(id, slot);
+    let bg = if selected {
+        theme.accent.alpha(if resp.hovered { 0.28 } else { 0.18 })
+    } else if resp.hovered {
+        theme.surface_hover
+    } else {
+        theme.surface
+    };
+    ui.fill(slot, 14.0, bg);
+    let border = if selected {
+        theme.accent.alpha(0.75)
+    } else if resp.hovered {
+        theme.accent.alpha(0.35)
+    } else {
+        theme.border
+    };
+    ui.stroke(slot, 14.0, 1.0, border);
+    let badge = Rect::new(slot.x + 4.0, slot.center().y - 10.0, 20.0, 20.0);
+    draw_app_badge(ui, badge, process, label);
+    let tx = badge.right() + 6.0;
+    ui.text_in(
+        Rect::new(tx, slot.y, label_w + 2.0, slot.h),
+        label,
+        11.5,
+        Weight::Semibold,
+        if selected { theme.text } else { theme.text_dim },
+        Align::Left,
+    );
+    if show_check {
+        let cr = Rect::new(tx + label_w + 4.0, slot.center().y - 7.0, 14.0, 14.0);
+        ui.icon(Icon::Check, cr, theme.accent);
+    }
+    (resp.clicked, slot)
+}
+
 fn draw_link_card(ui: &mut Ui<'_>, title: &str, subtitle: &str, stats: Option<&PingStats>) {
     let theme = ui.theme().clone();
     ui.card(|ui| {
@@ -3546,18 +4203,24 @@ fn spring_switch(ui: &mut Ui<'_>, rect: Rect, on: bool, enabled: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, ResourceCategory};
+    use crate::config::{Config, GameWhitelist, ResourceCategory};
     use crate::memory_cleaner::{AreaCleanOutcome, MemoryCleanReport};
     use crate::network::{LinkBenchmarkReport, NetworkAnalysisReport};
 
     fn sample_snapshot() -> UiSnapshot {
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.game_whitelists = vec![GameWhitelist {
+            game: "League of Legends.exe".to_string(),
+            processes: vec!["Blitz.exe".to_string(), "Spotify.exe".to_string()],
+        }];
         let mut snap = UiSnapshot {
             elevated: true,
             watching: true,
             active: false,
+            optimize_in_progress: false,
             debounce_state: "idle",
-            detected_game: "Aucun jeu détecté".to_string(),
+            detected_game: "League of Legends (processus détecté)".to_string(),
+            detected_game_process: Some("League of Legends.exe".to_string()),
             metrics: crate::metrics::SystemMetrics {
                 ram_used_mb: 10240,
                 ram_free_mb: 6036,
@@ -3782,53 +4445,80 @@ mod tests {
         snap
     }
 
+    fn set_tab_and_sub(app: &mut PeakApp, tab: usize, sub: usize) {
+        app.active_tab = tab;
+        match tab {
+            1 => app.sub_apps = sub,
+            2 => app.sub_clean = sub,
+            3 => app.sub_system = sub,
+            _ => {}
+        }
+    }
+
     #[test]
-    fn renders_all_nine_tabs_dark_and_light_without_panic() {
+    fn renders_all_screens_dark_and_light_without_panic() {
         let snap = sample_snapshot();
+        let screens = [
+            (0usize, 0usize),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2, 0),
+            (2, 1),
+            (3, 0),
+            (3, 1),
+            (4, 0),
+        ];
         for dark in [true, false] {
             let mut app = PeakApp::new();
             app.dark = dark;
             let mut rt = Runtime::new(dfw_theme(dark, false));
-            for tab in 0..9 {
-                app.active_tab = tab;
+            for (tab, sub) in screens {
+                set_tab_and_sub(&mut app, tab, sub);
                 let out = rt.frame(1180.0, 800.0, 1.0, 0.016, |ui| {
                     let _ = app.build(ui, &snap);
                 });
-                assert!(out.redrawn, "tab {tab} (dark={dark}) should draw");
+                assert!(
+                    out.redrawn,
+                    "tab {tab}/{sub} (dark={dark}) should draw"
+                );
                 let px = rt.canvas().pixels();
                 assert!(px.len() == 1180 * 800 * 4);
                 // Vérifie que la canvas n'est pas monochrome
                 let first = &px[0..4];
                 assert!(
                     px.chunks_exact(4).any(|p| p != first),
-                    "tab {tab} (dark={dark}) should render visible content"
+                    "tab {tab}/{sub} (dark={dark}) should render visible content"
                 );
             }
         }
     }
 
     #[test]
-    #[ignore = "Génère les captures PNG des onglets peak-rust dans artifacts/ui_preview/ pour inspection visuelle"]
+    #[ignore = "Génère les captures PNG des écrans peak-rust dans artifacts/ui_preview/ pour inspection visuelle"]
     fn render_ui_preview_pngs() {
         let out_dir = "artifacts/ui_preview";
         std::fs::create_dir_all(out_dir).expect("create artifacts dir");
         let snap = sample_snapshot();
 
         let cases = [
-            (true, 0, "ui_dark_dashboard.png"),
-            (true, 1, "ui_dark_analyzer.png"),
-            (true, 2, "ui_dark_kill_list.png"),
-            (true, 3, "ui_dark_ram.png"),
-            (true, 4, "ui_dark_disk.png"),
-            (true, 5, "ui_dark_network.png"),
-            (true, 8, "ui_dark_settings.png"),
-            (false, 0, "ui_light_dashboard.png"),
-            (false, 8, "ui_light_settings.png"),
+            (true, 0, 0, "ui_dark_dashboard.png"),
+            (true, 1, 0, "ui_dark_analyzer.png"),
+            (true, 1, 1, "ui_dark_kill_list.png"),
+            (true, 1, 2, "ui_dark_whitelist.png"),
+            (true, 2, 0, "ui_dark_ram.png"),
+            (true, 2, 1, "ui_dark_disk.png"),
+            (true, 3, 0, "ui_dark_services.png"),
+            (true, 3, 1, "ui_dark_network.png"),
+            (true, 4, 0, "ui_dark_settings.png"),
+            (false, 0, 0, "ui_light_dashboard.png"),
+            (false, 2, 1, "ui_light_disk.png"),
+            (false, 4, 0, "ui_light_settings.png"),
         ];
-        for (dark, tab, filename) in cases {
+        for (dark, tab, sub, filename) in cases {
             let mut app = PeakApp::new();
             app.dark = dark;
-            app.active_tab = tab;
+            set_tab_and_sub(&mut app, tab, sub);
             let mut rt = Runtime::new(dfw_theme(dark, false));
             // 2 frames pour stabiliser les ressorts / thème
             for _ in 0..2 {
@@ -3839,6 +4529,30 @@ mod tests {
             let c = rt.canvas();
             let png = icon::encode_rgba_png(c.width(), c.height(), c.pixels());
             std::fs::write(format!(r"{out_dir}\{filename}"), &png).expect("write ui png");
+        }
+
+        // Capture défilée de la carte « Whitelist par jeu » (Paramètres)
+        {
+            let mut app = PeakApp::new();
+            app.dark = true;
+            set_tab_and_sub(&mut app, 4, 0);
+            app.selected_game_wl = Some("League of Legends.exe".to_string());
+            let mut rt = Runtime::new(dfw_theme(true, false));
+            // 1re frame : mesure la hauteur du contenu pour autoriser le défilement.
+            rt.frame(1180.0, 800.0, 1.0, 0.05, |ui| {
+                let _ = app.build(ui, &snap);
+            });
+            rt.event(Event::PointerMoved(vec2(560.0, 480.0)));
+            rt.event(Event::Scroll(440.0));
+            for _ in 0..2 {
+                rt.frame(1180.0, 800.0, 1.0, 0.05, |ui| {
+                    let _ = app.build(ui, &snap);
+                });
+            }
+            let c = rt.canvas();
+            let png = icon::encode_rgba_png(c.width(), c.height(), c.pixels());
+            std::fs::write(format!(r"{out_dir}\ui_dark_settings_whitelist.png"), &png)
+                .expect("write ui png");
         }
     }
 }
