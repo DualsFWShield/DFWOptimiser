@@ -4,10 +4,12 @@
 //! intégrée compacte `builtin_core.ini`. Supporte également `Winsys.ini` / `Winsys2.ini`
 //! (handlers COM Windows Disk Cleanup `IEmptyVolumeCache` / `IEmptyVolumeCache2`).
 
+pub mod describe;
 pub mod engine;
 pub mod parser;
 pub mod winsys;
 
+pub use describe::{describe_entry, EntryDescription};
 pub use engine::{analyze_entry, clean_entry, CleanOutcome, DetectionService, PathExpander, ScanResult};
 pub use parser::{parse_winapp2, resolve_category, CleanerEntry};
 
@@ -42,7 +44,7 @@ pub struct DiskCleanerConfig {
 }
 
 impl DiskCleanerConfig {
-    /// Détermine si une règle est sélectionnée (défaut `Default=True/False` + overrides utilisateur).
+    /// Détermine si une règle est sélectionnée (défaut strictement sûr + overrides utilisateur).
     pub fn is_selected(&self, entry: &CleanerEntry) -> bool {
         let key = entry.name.to_ascii_lowercase();
         if self
@@ -59,7 +61,7 @@ impl DiskCleanerConfig {
         {
             return true;
         }
-        entry.default_checked
+        describe_entry(entry).safe_default
     }
 
     /// Bascule l'état sélectionné d'une règle.
@@ -71,18 +73,19 @@ impl DiskCleanerConfig {
 
     /// Force l'état sélectionné d'une règle de manière propre et sans doublons.
     pub fn set_entry_selected(&mut self, entry: &CleanerEntry, selected: bool) {
+        let default_on = describe_entry(entry).safe_default;
         self.enabled_entries
             .retain(|s| !s.eq_ignore_ascii_case(&entry.name));
         self.disabled_entries
             .retain(|s| !s.eq_ignore_ascii_case(&entry.name));
-        if selected && !entry.default_checked {
+        if selected && !default_on {
             self.enabled_entries.push(entry.name.clone());
-        } else if !selected && entry.default_checked {
+        } else if !selected && default_on {
             self.disabled_entries.push(entry.name.clone());
         }
     }
 
-    /// Réinitialise vers les défauts sûrs (`Default=True`).
+    /// Réinitialise vers les défauts strictement sûrs.
     pub fn reset_to_defaults(&mut self) {
         self.enabled_entries.clear();
         self.disabled_entries.clear();

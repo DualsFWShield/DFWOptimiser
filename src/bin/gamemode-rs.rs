@@ -156,13 +156,15 @@ fn run_disk_cleaner(
                 outcome.registry_deleted
             );
         } else {
+            let desc = disk_cleaner::describe_entry(entry);
             println!(
-                "  [TROUVÉ]  {:<42} [{:<20}] {:>10} ({} fich., {} rég.)",
+                "  [TROUVÉ]  {:<42} [{:<20}] {:>10} ({} fich., {} rég.) — {}",
                 entry.name,
                 cat,
                 disk_cleaner::format_bytes(scan.total_bytes),
                 scan.files_to_delete.len(),
-                scan.registry_to_delete.len()
+                scan.registry_to_delete.len(),
+                desc.summary_fr
             );
         }
     }

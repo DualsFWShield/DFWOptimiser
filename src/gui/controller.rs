@@ -81,6 +81,10 @@ pub struct DiskEntryView {
     pub source_label: String,
     pub is_volume_cache: bool,
     pub default_checked: bool,
+    pub safe_default: bool,
+    pub summary_fr: String,
+    pub caution_reason: Option<String>,
+    pub target_preview: Vec<String>,
     pub selected: bool,
     pub scanned: bool,
     pub file_count: usize,
@@ -774,6 +778,7 @@ fn build_disk_views(cache: &DiskRuntimeCache, cfg: &Config) -> (Vec<DiskEntryVie
     let mut total = 0u64;
     for entry in &cache.entries {
         let (category, category_order) = disk_cleaner::resolve_category(entry);
+        let desc = disk_cleaner::describe_entry(entry);
         let selected = cfg.disk_cleaner.is_selected(entry);
         let scan = cache.scans.get(&entry.name.to_ascii_lowercase());
         let (scanned, file_count, reg_count, bytes) = match scan {
@@ -795,7 +800,11 @@ fn build_disk_views(cache: &DiskRuntimeCache, cfg: &Config) -> (Vec<DiskEntryVie
             warning: entry.warning.clone(),
             source_label: entry.source_label.clone(),
             is_volume_cache: entry.volume_cache.is_some(),
-            default_checked: entry.default_checked,
+            default_checked: desc.safe_default,
+            safe_default: desc.safe_default,
+            summary_fr: desc.summary_fr,
+            caution_reason: desc.caution_reason,
+            target_preview: desc.target_preview,
             selected,
             scanned,
             file_count,

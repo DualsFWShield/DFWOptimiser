@@ -2505,7 +2505,7 @@ impl AppState {
             def_r,
             "dc_defaults",
             "Réinitialiser aux défauts sûrs",
-            "Rétablit exactement la sélection recommandée (Default=True) des fichiers Winapp2.ini / Winsys.ini.",
+            "Coche uniquement les déchets sans risque (temp, logs, crashs, caches web). Les shaders, cookies, historiques, registre, installeurs et caches dev restent décochés.",
         );
 
         // Filtrage de la liste
@@ -2566,7 +2566,7 @@ impl AppState {
             return;
         }
 
-        let row_h = scale(34, dpi);
+        let row_h = scale(44, dpi);
         let visible_rows = ((self.list_rect.bottom - self.list_rect.top) / row_h).max(1);
         let max_scroll = (items.len() as i32 - visible_rows).max(0);
         let scroll = self.tab_scroll[3].clamp(0, max_scroll);
@@ -2590,23 +2590,29 @@ impl AppState {
             } else {
                 COL_CARD_INNER
             };
-            let border = if e.selected { COL_BLUE } else { COL_BORDER };
+            let border = if e.selected {
+                if !e.safe_default { COL_AMBER } else { COL_BLUE }
+            } else {
+                COL_BORDER
+            };
             Self::draw_rounded_box(hdc, row_r, fill, border, scale(5, dpi));
 
+            let row_mid_y = (row_r.top + row_r.bottom) / 2;
             let sw = Self::draw_toggle_switch(
                 hdc,
                 row_r.left + scale(8, dpi),
-                row_r.top + (row_r.bottom - row_r.top - scale(18, dpi)) / 2,
+                row_mid_y - scale(9, dpi),
                 dpi,
                 e.selected,
             );
 
             let cat_w = scale(124, dpi);
+            let cat_h = scale(22, dpi);
             let cat_r = RECT {
                 left: sw.right + scale(8, dpi),
-                top: row_r.top + scale(5, dpi),
+                top: row_mid_y - cat_h / 2,
                 right: sw.right + scale(8, dpi) + cat_w,
-                bottom: row_r.bottom - scale(5, dpi),
+                bottom: row_mid_y + cat_h / 2,
             };
             Self::draw_rounded_box(
                 hdc,
@@ -2624,23 +2630,50 @@ impl AppState {
                 DT_CENTER,
             );
 
-            let name_display = if e.warning.is_some() {
+            let risky_checked = !e.safe_default && e.selected;
+            let name_display = if e.warning.is_some() || risky_checked {
                 format!("⚠  {}", e.name)
             } else {
                 e.name.clone()
             };
+            let name_color = if e.warning.is_some() || risky_checked {
+                COL_AMBER
+            } else if e.selected {
+                COL_TEXT
+            } else {
+                COL_TEXT_MUTED
+            };
             let size_w = scale(152, dpi);
+            let text_left = cat_r.right + scale(10, dpi);
+            let text_right = row_r.right - size_w - scale(8, dpi);
             Self::draw_text_in(
                 hdc,
                 &name_display,
                 RECT {
-                    left: cat_r.right + scale(10, dpi),
-                    top: row_r.top,
-                    right: row_r.right - size_w - scale(8, dpi),
-                    bottom: row_r.bottom,
+                    left: text_left,
+                    top: row_r.top + scale(2, dpi),
+                    right: text_right,
+                    bottom: row_mid_y + scale(1, dpi),
                 },
-                if e.selected { COL_TEXT } else { COL_TEXT_MUTED },
+                name_color,
                 self.font_small_bold,
+                DT_LEFT,
+            );
+            Self::draw_text_in(
+                hdc,
+                &format!("Nettoie : {}", e.summary_fr),
+                RECT {
+                    left: text_left,
+                    top: row_mid_y - scale(1, dpi),
+                    right: text_right,
+                    bottom: row_r.bottom - scale(2, dpi),
+                },
+                if e.warning.is_some() {
+                    COL_AMBER
+                } else {
+                    COL_TEXT_MUTED
+                },
+                self.font_small,
                 DT_LEFT,
             );
 
@@ -2656,6 +2689,8 @@ impl AppState {
                 } else {
                     "0 o".to_string()
                 }
+            } else if !e.safe_default {
+                "Optionnel".to_string()
             } else {
                 e.source_label.clone()
             };
@@ -2681,27 +2716,37 @@ impl AppState {
                 rect: row_r,
                 target,
             });
-            let mut tip_body = format!(
-                "Catégorie : {}\nSource : {}{}",
-                e.category,
-                e.source_label,
-                if e.is_volume_cache {
-                    " (handler COM Windows Disk Cleanup)"
-                } else {
-                    ""
+            let mut tip_body = format!("Nettoie : {}", e.summary_fr);
+            if let Some(ref reason) = e.caution_reason {
+                tip_body.push_str(&format!("\n⚠ Précaution : {reason}"));
+            }
+            if let Some(ref w) = e.warning {
+                tip_body.push_str(&format!("\n⚠ Winapp2 : {w}"));
+            }
+            if !e.target_preview.is_empty() {
+                tip_body.push_str("\nCibles :");
+                for preview in &e.target_preview {
+                    tip_body.push_str(&format!("\n  • {preview}"));
                 }
-            );
+            }
             if e.scanned {
                 tip_body.push_str(&format!(
-                    "\nAnalyse : {} ({} fichier(s), {} clé(s) rég.)",
+                    "\nAnalyse : {} ({} fich., {} rég.)",
                     disk_cleaner::format_bytes(e.bytes),
                     e.file_count,
                     e.reg_count
                 ));
             }
-            if let Some(ref w) = e.warning {
-                tip_body.push_str(&format!("\n⚠ Attention : {w}"));
-            }
+            tip_body.push_str(&format!(
+                "\nCatégorie : {} · Source : {}{}",
+                e.category,
+                e.source_label,
+                if e.is_volume_cache {
+                    " (handler COM Windows)"
+                } else {
+                    ""
+                }
+            ));
             self.add_tooltip(row_r, format!("dc_row_{idx}"), e.name.clone(), tip_body);
         }
 
@@ -3078,7 +3123,7 @@ impl AppState {
         let dpi = self.dpi;
         let pad_x = scale(10, dpi);
         let pad_y = scale(8, dpi);
-        let max_text_w = scale(330, dpi);
+        let max_text_w = scale(430, dpi);
         let gap = scale(4, dpi);
 
         let title_wide = to_wide_null(&region.title);
