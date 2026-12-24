@@ -1,0 +1,18 @@
+# Riot Games (exclude riotcdn.net for direct bulk downloads)
+riotgames.com
+pvp.net
+playvalorant.com
+valorant.com
+rgpub.io
+leagueoflegends.com
+lolstatic.com
+
+# Discord & Epic
+discord.com
+discord.gg
+discordapp.com
+discordapp.net
+discord.media
+epicgames.com
+unrealengine.com
+

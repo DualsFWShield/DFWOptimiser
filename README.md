@@ -27,7 +27,8 @@ DFWOptimizer est composé de **deux binaires natifs** partageant le même cœur 
 | **Nettoyeur RAM natif (`Nettoyeur RAM`)** | Portage **100 % Rust** des 8 zones API documentées de Windows : *Working Set*, *Standby List*, *Standby List (basse priorité)*, *Cache de fichiers système*, *Pages modifiées*, *Cache de fichiers modifiés*, *Pages combinées*, *Cache du registre*. Déclenchement **auto au lancement/changement de jeu**, **anti-stutter en jeu** (purge Standby/cache noyau si RAM libre < 20 %, cooldown 3 min, zéro `OpenProcess`), planification périodique (*15 min → 4 h*) ou sur seuil libre (*10 % → 30 %*), raccourci global **`Ctrl+Shift+M`**, exclusion automatique des jeux, des descendants de launchers et de la whitelist. |
 | **Nettoyeur Disque natif (`Nettoyeur Disque`)** | Portage **100 % Rust** avec parseur `Winapp2.ini` (4 128 règles) et base intégrée compacte de repli, plus handlers COM natifs Windows Disk Cleanup (`IEmptyVolumeCache` / `IEmptyVolumeCache2` via `Winsys.ini` & `Winsys2.ini`). Affiche **directement sur chaque ligne et au survol** en français ce que chaque règle nettoie (avec aperçu des chemins/motifs ciblés). **Politique « défauts strictement sûrs »** : décoche automatiquement avertissements Winapp2, `VolumeCache`, anti-cheats, Corbeille, cookies/sessions, shaders GPU/jeux, téléchargements en cours, installeurs, historiques, caches dev (`npm`, `pip`, `cargo`, `node-gyp`) et toute clé registre. Protection des extensions Chromium (`\IndexedDB\chrome-extension_`) et protection optionnelle des cookies (`winsqlite3.dll`). |
 | **Services & Plan d'alimentation (`Services & Alim.`)** | Arrête temporairement les services Windows non essentiels (`DiagTrack`, `MapsBroker`, `WSearch`, `SysMain`, `Spooler` optionnel) **sans jamais modifier leur `StartType`**, et bascule vers *Performances élevées* puis restaure automatiquement le plan d'origine à la fermeture du jeu. |
-| **Rollback atomique (`state.json`)** | Enregistre de façon atomique (fichier temporaire + `sync_all` + `rename`) chaque modification *avant* exécution. En cas de crash ou redémarrage forcé, l'état précédent est restauré automatiquement au lancement suivant ou via `--restore`. |
+| **Réseau & Ping (`Réseau & Ping`)** | Portage **100 % Rust** d'*AetherRoute V7* et *NGXSMK GameNet Optimizer*. Diagnostic natif Win32 (`GetAdaptersAddresses`, `IcmpSendEcho`/`IcmpSendEcho2Ex`, découverte Path MTU DF) indépendant de la langue. Optimisations réversibles : **Nagle** (`TcpAckFrequency`, `TCPNoDelay`), **MMCSS** (`NetworkThrottlingIndex`, `SystemResponsiveness`), **QoS DSCP 46** pour les jeux UDP, **bascule DNS** (Cloudflare, Google, Quad9, OpenDNS), économie d'énergie NIC, LSO IPv4, WLAN autoconfig, **MTU**. Modes de routage **Split Route** (pré-routage des 12 CIDRs Riot Direct + sniffer UDP passif `GetExtendedUdpTable`, zéro `OpenProcess`), **Wi-Fi Only** (avec **relais transparent DNS/TLS** WinHTTP WSS dual Render/Cloudflare, clé chiffrée **DPAPI**, proxy HTTP Windows intact) et **Ethernet/USB Only**. |
+| **Rollback atomique (`state.json`)** | Enregistre de façon atomique (fichier temporaire + `sync_all` + `rename`) chaque modification *avant* exécution (services, plan d'alim, relances, routes IPv4, DNS, pare-feu, QoS, Nagle, MMCSS, MTU, WLAN). En cas de crash ou redémarrage forcé, l'état précédent est restauré automatiquement au lancement suivant ou via `--restore`. |
 | **System Tray & mode silencieux** | Fermer la fenêtre réduit l'app dans la zone de notification (`--minimized`). Icône bouclier bleue (veille) / verte (mode jeu actif). Clic molette : nettoyage RAM rapide. Clic droit : pilotage complet ou quitter en restaurant. |
 
 ---
@@ -40,16 +41,17 @@ Mesures relevées localement sur la machine de test (**AMD Ryzen 5 5500 — 12 t
 
 | Métrique | Valeur mesurée |
 |---|---|
-| Taille `DFWOptimizer.exe` (GUI) | **978 432 o (~0,93 Mio)** |
-| Taille `DFWOptimizer-cli.exe` (CLI) | **1 041 920 o (~0,99 Mio)** |
-| RAM privée en veille (`--minimized`) | **12,2 Mo** |
-| Working Set en veille (`--minimized`) | **23,0 – 23,25 Mo** |
-| CPU moyen en veille (sur 5 s, 12 cœurs logiques) | **0,078 %** (0,75 s cumulé après démarrage + scan initial) |
-| Threads / Handles | **5 threads / 250 handles** |
+| Taille `DFWOptimizer.exe` (GUI) | **1 145 344 o (~1,09 Mio)** |
+| Taille `DFWOptimizer-cli.exe` (CLI) | **1 205 248 o (~1,15 Mio)** |
+| RAM privée en veille (`--minimized`) | **12,2 Mo** *(mesuré avant ajout du module Réseau)* |
+| Working Set en veille (`--minimized`) | **23,0 – 23,25 Mo** *(mesuré avant ajout du module Réseau)* |
+| CPU moyen en veille (sur 5 s, 12 cœurs logiques) | **0,078 %** *(mesuré avant ajout du module Réseau)* |
+| Threads / Handles | **5 threads / 250 handles** *(mesuré avant ajout du module Réseau)* |
 | VRAM dédiée | **Non mesuré par compteur isolé** (rendu GDI logiciel pur : pas d'Electron, pas de WebView2, pas de contexte Direct3D/WebGL) |
 | Chargement base `Winapp2.ini` (4 128 règles) + `Winsys2.ini` (11 règles) | **0,15 – 0,16 s** |
 | Temps d'analyse disque (`--scan-disk`, défauts sûrs) | **7,42 s** (après nettoyage partiel) |
-| Suite de tests automatisés (`cargo test`) | **66/66 tests réussis** (0 warning) |
+| Temps d'analyse réseau complète (`--net-analyze`) | **0,71 s** (Ethernet **4,3 ms**, jitter 1,0 ms, 0 % perte, MTU **1500 o**, Cloudflare DNS **5,3 ms**, CS2 EU **7,0 ms**) |
+| Suite de tests automatisés (`cargo test`) | **81/81 tests réussis** (0 warning) |
 
 ### Gains observés et métriques non mesurées
 
@@ -84,6 +86,7 @@ Mesures relevées localement sur la machine de test (**AMD Ryzen 5 5500 — 12 t
 | **Windows Memory Cleaner / ISLC** | Purge des 8 zones mémoire natives Windows, nettoyage auto au seuil libre / intervalle, raccourci `Ctrl+Shift+M`, anti-stutter Standby en jeu. |
 | **CCleaner / FluentCleaner / BleachBit** | Analyse et nettoyage `Winapp2.ini` (4 128 règles) + COM Windows Disk Cleanup (`Winsys.ini` / `Winsys2.ini`), sans publicité ni télémétrie, avec défauts sûrs. |
 | **Razer Cortex / « Game Boosters »** | Détection auto de jeu, fermeture propre par groupe, arrêt temporaire de services sans modifier `StartType`, plan *Performances élevées*, relance auto en fin de session. |
+| **AetherRoute / NGXSMK GameNet / TCP Optimizer / DNS Jumper** | Diagnostic ICMP/DNS/MTU natif Win32, Nagle, MMCSS, QoS DSCP 46, bascule DNS, Split Route UDP passif et relais transparent DNS/TLS dual-endpoint avec clé chiffrée DPAPI. |
 | **Scripts manuels / Gestionnaire des tâches** | Automatisation complète (watch + debounce), analyseur RAM/CPU/VRAM lisible, whitelist persistante et rollback atomique `state.json`. |
 
 ---
@@ -159,6 +162,14 @@ Binaires générés :
 .\DFWOptimizer-cli.exe --scan-disk --category Windows
 .\DFWOptimizer-cli.exe --clean-disk --category "Google Chrome"
 
+# Diagnostic & optimisation réseau (ICMP Win32, DNS, Nagle, MMCSS, QoS, Split Route)
+.\DFWOptimizer-cli.exe --net-analyze
+.\DFWOptimizer-cli.exe --net-optimize --dns cloudflare --route split
+.\DFWOptimizer-cli.exe --net-restore
+
+# Configurer le relais transparent AetherRoute (clé vérifiée puis chiffrée DPAPI)
+.\DFWOptimizer-cli.exe --set-relay --render-url https://votre-relais.onrender.com --tunnel-key VOTRE_CLE_32_128_CHARS
+
 # Simulation sans modification
 .\DFWOptimizer-cli.exe --dry-run --verbose
 .\DFWOptimizer-cli.exe --watch --dry-run
@@ -193,6 +204,8 @@ DFWOptimizer n'aurait pas existé sans le travail remarquable de ces projets ope
 
 - **[WinMemoryCleaner](https://github.com/IgorMundstein/WinMemoryCleaner)** par **Igor Mundstein** — source d'inspiration et de référence pour le moteur de nettoyage mémoire natif Windows (API documentées et ordre optimal de purge), entièrement réécrit en Rust dans DFWOptimizer.
 - **[FluentCleaner](https://github.com/builtbybel/FluentCleaner)** par **builtbybel** — source d'inspiration pour le moteur de nettoyage disque moderne, sans pub ni télémétrie, et l'intégration des handlers Windows Disk Cleanup (`VolumeCaches`), entièrement réécrit en Rust.
+- **[AetherRoute](https://github.com/Lakshay-exec/AetherRoute)** par **Lakshay-exec** — source d'inspiration pour le Split Routing Ethernet/Wi-Fi, la liste Riot Direct, le sniffer UDP passif et le relais transparent DNS/TLS dual-endpoint (Render + Cloudflare Worker), entièrement réécrits en Rust natif (WinHTTP + DPAPI).
+- **[NGXSMK GameNet Optimizer](https://github.com/NGXSMK/ngxsmk-gamenet-optimizer)** par **NGXSMK** — source d'inspiration pour le diagnostic réseau/DNS/serveurs de jeu, le score qualité, la bascule DNS, l'optimisation MTU/NIC/Nagle/MMCSS et le QoS, entièrement réécrits en Rust (sans `OpenProcess` ni `SetPriorityClass` sur les jeux).
 - **[Winapp2.ini](https://github.com/MoscaDotTo/Winapp2)** par la communauté **MoscaDotTo / Winapp2** — base communautaire de règles de nettoyage distribuée sous licence **CC-BY-SA-4.0** (attribution requise et conservée dans `rules/Winapp2.ini`).
 - **Écosystème Rust & outillage** : [`windows-sys`](https://github.com/microsoft/windows-rs), [`clap`](https://github.com/clap-rs/clap), [`serde`](https://github.com/serde-rs/serde), [`serde_json`](https://github.com/serde-rs/json), [`ctrlc`](https://github.com/Detegr/rust-ctrlc) et [Inno Setup](https://jrsoftware.org/isinfo.php).
 

@@ -1,5 +1,6 @@
 //! Persistance atomique de `state.json` et mécanisme de rollback partiel/complet.
 
+use crate::network::NetworkRollbackState;
 use crate::win_utils;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -29,6 +30,8 @@ pub struct SessionState {
     pub original_power_plan_guid: Option<String>,
     #[serde(default)]
     pub relaunch_processes: Vec<RelaunchEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_rollback: Option<NetworkRollbackState>,
 }
 
 impl SessionState {
@@ -41,6 +44,7 @@ impl SessionState {
             stopped_services: Vec::new(),
             original_power_plan_guid: None,
             relaunch_processes: Vec::new(),
+            network_rollback: None,
         }
     }
 
@@ -52,6 +56,11 @@ impl SessionState {
         self.stopped_services.is_empty()
             && self.original_power_plan_guid.is_none()
             && self.relaunch_processes.is_empty()
+            && self
+                .network_rollback
+                .as_ref()
+                .map(|r| r.is_empty())
+                .unwrap_or(true)
     }
 }
 
@@ -69,6 +78,7 @@ pub struct RestoreReport {
     pub services_restored: usize,
     pub power_plan_restored: bool,
     pub processes_relaunched: usize,
+    pub network_restored: bool,
     pub failures: Vec<RestoreFailure>,
     pub state_file_removed: bool,
 }
@@ -76,10 +86,11 @@ pub struct RestoreReport {
 impl RestoreReport {
     pub fn format_summary(&self) -> String {
         let mut lines = vec![format!(
-            "[RESTAURATION] Services relancés : {}, Plan d'alimentation restauré : {}, Processus relancés : {}.",
+            "[RESTAURATION] Services relancés : {}, Plan d'alimentation restauré : {}, Processus relancés : {}, Réseau restauré : {}.",
             self.services_restored,
             if self.power_plan_restored { "oui" } else { "non" },
-            self.processes_relaunched
+            self.processes_relaunched,
+            if self.network_restored { "oui" } else { "non" }
         )];
         if self.failures.is_empty() {
             if self.state_file_removed {
@@ -121,6 +132,9 @@ pub trait SystemRestorer {
     fn start_service(&self, service_name: &str) -> Result<(), String>;
     fn set_power_plan(&self, guid: &str) -> Result<(), String>;
     fn relaunch_process(&self, entry: &RelaunchEntry) -> Result<(), String>;
+    fn restore_network(&self, _state: &NetworkRollbackState) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 fn temp_path_for(path: &Path) -> PathBuf {
@@ -224,6 +238,7 @@ pub fn restore_from_state(
         stopped_services: Vec::new(),
         original_power_plan_guid: None,
         relaunch_processes: Vec::new(),
+        network_rollback: None,
     };
 
     // 1. Plan d'alimentation
@@ -279,6 +294,26 @@ pub fn restore_from_state(
                     error,
                 });
                 remaining.relaunch_processes.push(entry);
+            }
+        }
+    }
+
+    // 4. Restauration réseau (routes, DNS, Nagle, MMCSS, QoS, MTU, WLAN)
+    if let Some(net_rb) = state.network_rollback {
+        if !net_rb.is_empty() {
+            if verbose {
+                println!("[VERBOSE] Restauration de la configuration réseau...");
+            }
+            match restorer.restore_network(&net_rb) {
+                Ok(()) => report.network_restored = true,
+                Err(error) => {
+                    report.failures.push(RestoreFailure {
+                        kind: "network",
+                        target: "réseau".to_string(),
+                        error,
+                    });
+                    remaining.network_rollback = Some(net_rb);
+                }
             }
         }
     }

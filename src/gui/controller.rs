@@ -11,6 +11,7 @@ use crate::disk_cleaner::{self, CleanerEntry, ScanResult};
 use crate::gui::GuiOptions;
 use crate::memory_cleaner::{self, MemoryArea, MemoryCleanReport};
 use crate::metrics::{self, ActionCounts, SystemMetrics};
+use crate::network::{self, DnsPreset, NetworkAnalysisReport, NetworkRoutingMode, NetworkRuntime};
 use crate::optimizer::{self, WindowsSystemRestorer};
 use crate::safety;
 use crate::state;
@@ -68,6 +69,20 @@ pub enum WorkerCommand {
     ToggleDiskEntry(String),
     SelectSafeDiskDefaults,
     DeselectAllDiskEntries,
+    AnalyzeNetworkNow,
+    ApplyNetworkNow,
+    RestoreNetworkNow,
+    SetNetworkRoutingMode(NetworkRoutingMode),
+    SetNetworkDnsPreset(DnsPreset),
+    ToggleNetworkOnGameStart,
+    ToggleNetworkNagle,
+    ToggleNetworkThrottling,
+    ToggleNetworkQos,
+    ToggleNetworkNicPower,
+    ToggleNetworkLso,
+    ToggleNetworkWlanAutoconfig,
+    ToggleNetworkMtu,
+    ToggleNetworkRelay,
     ReloadConfig,
     Shutdown,
 }
@@ -123,6 +138,10 @@ pub struct UiSnapshot {
     pub disk_source_summary: String,
     pub disk_reclaimable_bytes: u64,
     pub disk_last_freed_bytes: Option<u64>,
+    pub net_busy: bool,
+    pub net_active: bool,
+    pub net_status: String,
+    pub net_analysis: Option<NetworkAnalysisReport>,
     pub notification_seq: u64,
     pub last_notification: Option<(String, String)>,
     pub logs: VecDeque<String>,
@@ -152,6 +171,10 @@ impl UiSnapshot {
             disk_source_summary: String::new(),
             disk_reclaimable_bytes: 0,
             disk_last_freed_bytes: None,
+            net_busy: false,
+            net_active: false,
+            net_status: "Cliquez sur « Analyser » pour tester les liens, DNS, serveurs de jeu et MTU.".to_string(),
+            net_analysis: None,
             notification_seq: 0,
             last_notification: None,
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
@@ -629,6 +652,81 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                 Ok(None)
             }
         }
+        WorkerCommand::SetNetworkRoutingMode(mode) => {
+            cfg.network.routing_mode = *mode;
+            Ok(Some(format!("Mode de routage réseau : {}.", mode.label_fr())))
+        }
+        WorkerCommand::SetNetworkDnsPreset(preset) => {
+            cfg.network.dns_preset = *preset;
+            Ok(Some(format!("Préréglage DNS : {}.", preset.label_fr())))
+        }
+        WorkerCommand::ToggleNetworkOnGameStart => {
+            cfg.network.optimize_on_game_start = !cfg.network.optimize_on_game_start;
+            Ok(Some(format!(
+                "Optimisation réseau au lancement d'un jeu : {}",
+                if cfg.network.optimize_on_game_start {
+                    "activée"
+                } else {
+                    "désactivée"
+                }
+            )))
+        }
+        WorkerCommand::ToggleNetworkNagle => {
+            cfg.network.disable_nagle = !cfg.network.disable_nagle;
+            Ok(Some(format!(
+                "Désactivation Nagle (TCPNoDelay) : {}",
+                if cfg.network.disable_nagle { "activée" } else { "désactivée" }
+            )))
+        }
+        WorkerCommand::ToggleNetworkThrottling => {
+            cfg.network.disable_network_throttling = !cfg.network.disable_network_throttling;
+            Ok(Some(format!(
+                "MMCSS sans bridage réseau : {}",
+                if cfg.network.disable_network_throttling { "activé" } else { "désactivé" }
+            )))
+        }
+        WorkerCommand::ToggleNetworkQos => {
+            cfg.network.qos_dscp_games = !cfg.network.qos_dscp_games;
+            Ok(Some(format!(
+                "QoS DSCP 46 (jeux UDP) : {}",
+                if cfg.network.qos_dscp_games { "activé" } else { "désactivé" }
+            )))
+        }
+        WorkerCommand::ToggleNetworkNicPower => {
+            cfg.network.disable_nic_power_saving = !cfg.network.disable_nic_power_saving;
+            Ok(Some(format!(
+                "Couper économie d'énergie NIC : {}",
+                if cfg.network.disable_nic_power_saving { "activé" } else { "désactivé" }
+            )))
+        }
+        WorkerCommand::ToggleNetworkLso => {
+            cfg.network.disable_lso_ipv4 = !cfg.network.disable_lso_ipv4;
+            Ok(Some(format!(
+                "Désactiver LSO IPv4 : {}",
+                if cfg.network.disable_lso_ipv4 { "activé" } else { "désactivé" }
+            )))
+        }
+        WorkerCommand::ToggleNetworkWlanAutoconfig => {
+            cfg.network.disable_wlan_autoconfig = !cfg.network.disable_wlan_autoconfig;
+            Ok(Some(format!(
+                "Couper scan Wi-Fi en arrière-plan : {}",
+                if cfg.network.disable_wlan_autoconfig { "activé" } else { "désactivé" }
+            )))
+        }
+        WorkerCommand::ToggleNetworkMtu => {
+            cfg.network.optimize_mtu = !cfg.network.optimize_mtu;
+            Ok(Some(format!(
+                "Optimisation MTU automatique : {}",
+                if cfg.network.optimize_mtu { "activée" } else { "désactivée" }
+            )))
+        }
+        WorkerCommand::ToggleNetworkRelay => {
+            cfg.network.relay.enabled = !cfg.network.relay.enabled;
+            Ok(Some(format!(
+                "Relais transparent DNS/TLS (Wi-Fi) : {}",
+                if cfg.network.relay.enabled { "activé" } else { "désactivé" }
+            )))
+        }
         _ => Ok(None),
     }
 }
@@ -1084,6 +1182,122 @@ fn spawn_disk_clean(
         });
 }
 
+fn spawn_network_analyze(
+    shared: Arc<Mutex<UiSnapshot>>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
+) {
+    {
+        let mut s = shared.lock().unwrap();
+        if s.net_busy {
+            return;
+        }
+        s.net_busy = true;
+        s.net_status = "Analyse réseau en cours (ICMP Win32, DNS, serveurs de jeu, MTU)...".to_string();
+    }
+    notify();
+
+    let _ = thread::Builder::new()
+        .name("dfw-optimizer-net-analyze".to_string())
+        .spawn(move || {
+            let report = network::run_full_network_analysis();
+            let status_line = format!(
+                "Score {}/100 ({}) • {} • MTU : {}",
+                report.quality_score,
+                report.quality_label_fr,
+                report.links.recommendation_fr,
+                report
+                    .discovered_mtu
+                    .map(|m| format!("{m} o"))
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            {
+                let mut s = shared.lock().unwrap();
+                s.net_busy = false;
+                s.net_status = status_line.clone();
+                s.push_log(format!("[RÉSEAU] {status_line}"));
+                s.net_analysis = Some(report);
+            }
+            notify();
+        });
+}
+
+fn spawn_network_apply(
+    cfg: Config,
+    state_path: std::path::PathBuf,
+    runtime: Arc<Mutex<NetworkRuntime>>,
+    shared: Arc<Mutex<UiSnapshot>>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
+) {
+    {
+        let mut s = shared.lock().unwrap();
+        if s.net_busy {
+            return;
+        }
+        s.net_busy = true;
+        s.net_status = "Application des optimisations réseau...".to_string();
+    }
+    notify();
+
+    let _ = thread::Builder::new()
+        .name("dfw-optimizer-net-apply".to_string())
+        .spawn(move || {
+            if !win_utils::is_elevated() {
+                let mut s = shared.lock().unwrap();
+                s.net_busy = false;
+                s.net_status = "Droits administrateur requis pour optimiser le réseau.".to_string();
+                s.push_log("[RÉSEAU] Échec : droits administrateur requis.");
+                drop(s);
+                notify();
+                return;
+            }
+            let log_shared = Arc::clone(&shared);
+            let log_notify = Arc::clone(&notify);
+            let sp = state_path.clone();
+            let persist = move |rb: &network::NetworkRollbackState| {
+                let _ = network::persist_network_rollback_in_state(&sp, rb, "manuel (GUI réseau)");
+            };
+            match network::apply_network_optimization(
+                &cfg.network,
+                &cfg.watch_processes,
+                move |msg| {
+                    {
+                        let mut s = log_shared.lock().unwrap();
+                        s.push_log(msg);
+                    }
+                    log_notify();
+                },
+                Some(&persist),
+            ) {
+                Ok(outcome) => {
+                    let is_active = !outcome.rollback.is_empty()
+                        || outcome.sniffer.is_some()
+                        || outcome.relay.is_some();
+                    if let Ok(mut rt) = runtime.lock() {
+                        rt.install(outcome.sniffer, outcome.relay);
+                    }
+                    let mut s = shared.lock().unwrap();
+                    s.net_busy = false;
+                    s.net_active = is_active;
+                    s.net_status = if is_active {
+                        "Optimisations réseau actives (rollback enregistré dans state.json).".to_string()
+                    } else {
+                        "Aucune modification réseau n'a été appliquée.".to_string()
+                    };
+                    for note in outcome.notes {
+                        s.push_log(note);
+                    }
+                }
+                Err(err) => {
+                    let mut s = shared.lock().unwrap();
+                    s.net_busy = false;
+                    s.net_status = format!("Erreur réseau : {err}");
+                    s.push_log(format!("[RÉSEAU ERR] {err}"));
+                }
+            }
+            notify();
+        });
+}
+
 fn worker_loop(
     opts: GuiOptions,
     rx: Receiver<WorkerCommand>,
@@ -1092,6 +1306,7 @@ fn worker_loop(
 ) {
     let disk_cache = Arc::new(Mutex::new(DiskRuntimeCache::default()));
     let disk_cancel = Arc::new(AtomicBool::new(false));
+    let net_runtime = Arc::new(Mutex::new(NetworkRuntime::default()));
     let mut analyzer = ProcessAnalyzer::new();
     let mut active_config = match ensure_and_load_config(&opts.config_path) {
         Ok((cfg, report)) => {
@@ -1159,10 +1374,47 @@ fn worker_loop(
             Ok(cmd) => match cmd {
                 WorkerCommand::Shutdown => {
                     disk_cancel.store(true, Ordering::SeqCst);
+                    if let Ok(mut rt) = net_runtime.lock() {
+                        rt.stop_all();
+                    }
                     if manual_active || debounce.is_active() || opts.state_path.exists() {
                         run_restore(&opts.state_path, &shared, notify.as_ref(), "Fermeture");
                     }
                     break;
+                }
+                WorkerCommand::AnalyzeNetworkNow => {
+                    spawn_network_analyze(Arc::clone(&shared), Arc::clone(&notify));
+                }
+                WorkerCommand::ApplyNetworkNow => {
+                    spawn_network_apply(
+                        active_config.clone(),
+                        opts.state_path.clone(),
+                        Arc::clone(&net_runtime),
+                        Arc::clone(&shared),
+                        Arc::clone(&notify),
+                    );
+                }
+                WorkerCommand::RestoreNetworkNow => {
+                    let notes = if let Ok(mut rt) = net_runtime.lock() {
+                        optimizer::restore_network_with_runtime(&mut rt, &opts.state_path)
+                    } else {
+                        Err("Verrou réseau indisponible.".to_string())
+                    };
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        match notes {
+                            Ok(list) => {
+                                s.net_active = false;
+                                s.net_status = "Configuration réseau restaurée.".to_string();
+                                for n in list {
+                                    s.push_log(format!("[RÉSEAU] {n}"));
+                                }
+                            }
+                            Err(e) => {
+                                s.net_status = format!("Erreur restauration réseau : {e}");
+                                s.push_log(format!("[RÉSEAU ERR] {e}"));
+                            }
+                        }
+                    });
                 }
                 WorkerCommand::LoadDiskEntries => {
                     spawn_disk_load(
@@ -1294,6 +1546,9 @@ fn worker_loop(
                     });
                 }
                 WorkerCommand::RestoreNow => {
+                    if let Ok(mut rt) = net_runtime.lock() {
+                        rt.stop_all();
+                    }
                     run_restore(&opts.state_path, &shared, notify.as_ref(), "Restauration");
                     manual_active = false;
                     debounce = DebounceMachine::new(
@@ -1302,6 +1557,7 @@ fn worker_loop(
                     );
                     let refreshed = analyzer.sample(&active_config);
                     update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.net_active = false;
                         s.analyzed_apps = refreshed;
                         s.debounce_state = if watching {
                             debounce.state_label()
@@ -1348,7 +1604,18 @@ fn worker_loop(
                 | WorkerCommand::ToggleMemoryNotifications
                 | WorkerCommand::ToggleProtectGamesInCleaner
                 | WorkerCommand::AddMemoryExclusion(_)
-                | WorkerCommand::RemoveMemoryExclusion(_) => {
+                | WorkerCommand::RemoveMemoryExclusion(_)
+                | WorkerCommand::SetNetworkRoutingMode(_)
+                | WorkerCommand::SetNetworkDnsPreset(_)
+                | WorkerCommand::ToggleNetworkOnGameStart
+                | WorkerCommand::ToggleNetworkNagle
+                | WorkerCommand::ToggleNetworkThrottling
+                | WorkerCommand::ToggleNetworkQos
+                | WorkerCommand::ToggleNetworkNicPower
+                | WorkerCommand::ToggleNetworkLso
+                | WorkerCommand::ToggleNetworkWlanAutoconfig
+                | WorkerCommand::ToggleNetworkMtu
+                | WorkerCommand::ToggleNetworkRelay => {
                     match apply_config_command(&mut active_config, &cmd) {
                         Ok(Some(note)) => match active_config.save_to_path(&opts.config_path) {
                             Ok(()) => {
@@ -1462,7 +1729,11 @@ fn worker_loop(
                         }
                         DebounceAction::Deactivate(sig) => {
                             last_cleaned_game_key = None;
+                            if let Ok(mut rt) = net_runtime.lock() {
+                                rt.stop_all();
+                            }
                             update_and_notify(&shared, notify.as_ref(), |s| {
+                                s.net_active = false;
                                 s.push_log(format!(
                                     "Jeu fermé ({}) : restauration automatique...",
                                     sig.describe()

@@ -5,6 +5,7 @@ use crate::config::{Config, ProcessRule, ResourceCategory};
 use crate::detect::{self, RunningProcess};
 use crate::memory_cleaner::{self, MemoryCleanReport};
 use crate::metrics::ActionCounts;
+use crate::network::{self, NetworkRollbackState, NetworkRuntime};
 use crate::safety;
 use crate::state::{self, RelaunchEntry, SessionState, SystemRestorer};
 use crate::win_utils;
@@ -1314,6 +1315,46 @@ pub fn apply_optimization(
         }
     }
 
+    // 5. Optimisations réseau (si activées au lancement du jeu)
+    if config.network.optimize_on_game_start {
+        if elevated {
+            let net_notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log_notes = std::sync::Arc::clone(&net_notes);
+            match network::apply_network_optimization(
+                &config.network,
+                &config.watch_processes,
+                move |msg| {
+                    if let Ok(mut v) = log_notes.lock() {
+                        v.push(msg);
+                    }
+                },
+                None,
+            ) {
+                Ok(outcome) => {
+                    if !outcome.rollback.is_empty() {
+                        session.network_rollback = Some(outcome.rollback);
+                        session.touch();
+                        state::save_atomic(state_path, &session)?;
+                    }
+                    summary.notes.extend(outcome.notes);
+                    if let Ok(extra) = net_notes.lock() {
+                        summary.notes.extend(extra.iter().cloned());
+                    }
+                    // Détachement volontaire interdit : en CLI --watch / GUI on utilise NetworkRuntime
+                    drop(outcome.sniffer);
+                    drop(outcome.relay);
+                }
+                Err(e) => {
+                    summary.notes.push(format!("[RÉSEAU] Échec optimisation : {e}"));
+                }
+            }
+        } else {
+            summary
+                .notes
+                .push("Optimisation réseau ignorée (droits administrateur requis).".to_string());
+        }
+    }
+
     // Si rien n'a besoin d'être restauré (aucun service arrêté, pas de plan changé, pas de relance),
     // on supprime state.json pour ne pas laisser de fichier vide orphelin.
     if session.is_empty() {
@@ -1376,6 +1417,35 @@ impl SystemRestorer for WindowsSystemRestorer {
         }
         res
     }
+
+    fn restore_network(&self, rollback: &NetworkRollbackState) -> Result<(), String> {
+        if !win_utils::is_elevated() {
+            return Err("privilèges administrateur requis pour restaurer le réseau".to_string());
+        }
+        network::restore_network_optimization(rollback).map(|_| ())
+    }
+}
+
+/// Restaure le réseau en arrêtant d'abord les threads sniffer/relais du `NetworkRuntime`.
+pub fn restore_network_with_runtime(
+    runtime: &mut NetworkRuntime,
+    state_path: &Path,
+) -> Result<Vec<String>, String> {
+    runtime.stop_all();
+    let Some(mut session) = state::load(state_path)? else {
+        return Ok(vec!["Aucune modification réseau active à restaurer.".to_string()]);
+    };
+    let Some(net_rb) = session.network_rollback.take() else {
+        return Ok(vec!["Aucune modification réseau active à restaurer.".to_string()]);
+    };
+    let notes = network::restore_network_optimization(&net_rb)?;
+    session.touch();
+    if session.is_empty() {
+        state::remove_if_exists(state_path)?;
+    } else {
+        state::save_atomic(state_path, &session)?;
+    }
+    Ok(notes)
 }
 
 #[cfg(test)]

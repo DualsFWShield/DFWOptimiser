@@ -1,0 +1,6 @@
+# Keep these services on Cloudflare to reserve Render bandwidth for Valorant.
+steampowered.com
+steamcommunity.com
+steamgames.com
+steamstatic.com
+steamusercontent.com

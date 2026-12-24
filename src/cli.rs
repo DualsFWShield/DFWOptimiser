@@ -21,6 +21,10 @@ use std::path::PathBuf;
                 "clean_memory",
                 "scan_disk",
                 "clean_disk",
+                "net_analyze",
+                "net_optimize",
+                "net_restore",
+                "set_relay",
                 "init_config",
             ])
             .multiple(false)
@@ -75,6 +79,42 @@ pub struct Cli {
     #[arg(long, value_name = "NOM")]
     pub category: Option<String>,
 
+    /// Lance un diagnostic réseau complet (liens Wi-Fi/Eth, DNS, serveurs de jeu, Path MTU).
+    #[arg(long)]
+    pub net_analyze: bool,
+
+    /// Applique les optimisations réseau configurées (Admin requis) avec rollback dans state.json.
+    #[arg(long)]
+    pub net_optimize: bool,
+
+    /// Restaure la configuration réseau sauvegardée dans state.json.
+    #[arg(long)]
+    pub net_restore: bool,
+
+    /// Préréglage DNS pour --net-optimize (system, cloudflare, google, quad9, opendns).
+    #[arg(long, value_name = "PRESET")]
+    pub dns: Option<String>,
+
+    /// Mode de routage pour --net-optimize (off, split, wifi, ethernet).
+    #[arg(long, value_name = "MODE")]
+    pub route: Option<String>,
+
+    /// Configure et chiffre (DPAPI) les identifiants du relais transparent AetherRoute.
+    #[arg(long)]
+    pub set_relay: bool,
+
+    /// URL HTTPS du relais Render (avec --set-relay).
+    #[arg(long, value_name = "URL")]
+    pub render_url: Option<String>,
+
+    /// URL HTTPS optionnelle du Cloudflare Worker (avec --set-relay).
+    #[arg(long, value_name = "URL")]
+    pub worker_url: Option<String>,
+
+    /// Clé secrète TUNNEL_KEY de 32-128 caractères (chiffrée via DPAPI avec --set-relay).
+    #[arg(long, value_name = "CLE")]
+    pub tunnel_key: Option<String>,
+
     /// Génère le fichier config.json par défaut s'il n'existe pas déjà.
     #[arg(long)]
     pub init_config: bool,
@@ -107,6 +147,10 @@ pub enum Mode {
     CleanMemory,
     ScanDisk,
     CleanDisk,
+    NetAnalyze,
+    NetOptimize,
+    NetRestore,
+    SetRelay,
     InitConfig,
 }
 
@@ -127,6 +171,14 @@ impl Cli {
             Mode::ScanDisk
         } else if self.clean_disk {
             Mode::CleanDisk
+        } else if self.net_analyze {
+            Mode::NetAnalyze
+        } else if self.net_optimize {
+            Mode::NetOptimize
+        } else if self.net_restore {
+            Mode::NetRestore
+        } else if self.set_relay {
+            Mode::SetRelay
         } else if self.off || self.restore {
             Mode::Restore
         } else if self.on {

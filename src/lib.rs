@@ -6,6 +6,7 @@ pub mod disk_cleaner;
 pub mod gui;
 pub mod memory_cleaner;
 pub mod metrics;
+pub mod network;
 pub mod optimizer;
 pub mod safety;
 pub mod state;

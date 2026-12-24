@@ -44,6 +44,10 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\rules\Winapp2.ini"; DestDir: "{app}\rules"; Flags: ignoreversion
 Source: "..\rules\Winsys.ini"; DestDir: "{app}\rules"; Flags: ignoreversion
 Source: "..\rules\Winsys2.ini"; DestDir: "{app}\rules"; Flags: ignoreversion
+Source: "..\rules\network\domains.txt"; DestDir: "{app}\rules\network"; Flags: ignoreversion
+Source: "..\rules\network\direct-domains.txt"; DestDir: "{app}\rules\network"; Flags: ignoreversion
+Source: "..\rules\network\cloudflare-only-domains.txt"; DestDir: "{app}\rules\network"; Flags: ignoreversion
+Source: "..\rules\network\render-only-domains.txt"; DestDir: "{app}\rules\network"; Flags: ignoreversion
 Source: "register-startup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -52,6 +56,7 @@ Name: "{group}\Statut CLI"; Filename: "cmd.exe"; Parameters: "/k """"{app}\DFWOp
 Name: "{group}\Analyse temps réel CLI"; Filename: "cmd.exe"; Parameters: "/k """"{app}\DFWOptimizer-cli.exe"""" --analyze"; WorkingDir: "{app}"
 Name: "{group}\Nettoyer la RAM (CLI)"; Filename: "cmd.exe"; Parameters: "/k """"{app}\DFWOptimizer-cli.exe"""" --clean-memory"; WorkingDir: "{app}"
 Name: "{group}\Analyser le disque (CLI)"; Filename: "cmd.exe"; Parameters: "/k """"{app}\DFWOptimizer-cli.exe"""" --scan-disk"; WorkingDir: "{app}"
+Name: "{group}\Analyser le réseau (CLI)"; Filename: "cmd.exe"; Parameters: "/k """"{app}\DFWOptimizer-cli.exe"""" --net-analyze"; WorkingDir: "{app}"
 Name: "{group}\Simulation (dry-run)"; Filename: "cmd.exe"; Parameters: "/k """"{app}\DFWOptimizer-cli.exe"""" --dry-run --verbose"; WorkingDir: "{app}"
 Name: "{group}\Restaurer maintenant"; Filename: "cmd.exe"; Parameters: "/k """"{app}\DFWOptimizer-cli.exe"""" --restore"; WorkingDir: "{app}"
 Name: "{group}\Modifier config.json"; Filename: "notepad.exe"; Parameters: """{app}\config.json"""; WorkingDir: "{app}"

@@ -6,6 +6,7 @@ use dfw_optimizer::detect::{self, DebounceAction, DebounceMachine};
 use dfw_optimizer::disk_cleaner;
 use dfw_optimizer::memory_cleaner::{self, MemoryAreasConfig};
 use dfw_optimizer::metrics;
+use dfw_optimizer::network::{self, DnsPreset, NetworkRoutingMode};
 use dfw_optimizer::optimizer::{self, WindowsSystemRestorer};
 use dfw_optimizer::state;
 use dfw_optimizer::win_utils;
@@ -62,10 +63,155 @@ fn run() -> Result<(), String> {
             cli.category.as_deref(),
             &shutdown,
         ),
+        Mode::NetAnalyze => run_net_analyze(),
+        Mode::NetOptimize => run_net_optimize(
+            &config_path,
+            &state_path,
+            cli.dns.as_deref(),
+            cli.route.as_deref(),
+        ),
+        Mode::NetRestore => run_net_restore(&state_path),
+        Mode::SetRelay => run_set_relay(
+            &config_path,
+            cli.render_url.as_deref(),
+            cli.worker_url.as_deref(),
+            cli.tunnel_key.as_deref(),
+        ),
         Mode::Restore => run_restore(&state_path, cli.verbose),
         Mode::On => run_on(&config_path, &state_path, cli.dry_run, cli.verbose),
         Mode::Watch => run_watch(&config_path, &state_path, cli.dry_run, cli.verbose, &shutdown),
     }
+}
+
+fn run_net_analyze() -> Result<(), String> {
+    println!("Analyse réseau native (ICMP Win32, DNS, serveurs de jeu, Path MTU)...");
+    let report = network::run_full_network_analysis();
+    println!(
+        "\n=== Diagnostic réseau : {}/100 ({}) ===",
+        report.quality_score, report.quality_label_fr
+    );
+    match &report.links.wifi_stats {
+        Some(w) if w.received > 0 => println!(
+            "  Wi-Fi ({:<18}) : {:>5.1} ms moy. (min {:.0} / max {:.0} / jitter {:.1}) · perte {:.0}%",
+            report.links.wifi_label, w.avg_ms, w.min_ms, w.max_ms, w.jitter_ms, w.loss_percent
+        ),
+        _ => println!("  Wi-Fi ({:<18}) : hors ligne / timeout", report.links.wifi_label),
+    }
+    match &report.links.eth_stats {
+        Some(e) if e.received > 0 => println!(
+            "  Eth/USB ({:<16}) : {:>5.1} ms moy. (min {:.0} / max {:.0} / jitter {:.1}) · perte {:.0}%",
+            report.links.eth_label, e.avg_ms, e.min_ms, e.max_ms, e.jitter_ms, e.loss_percent
+        ),
+        _ => println!("  Eth/USB ({:<16}) : hors ligne / timeout", report.links.eth_label),
+    }
+    println!("  → {}", report.links.recommendation_fr);
+    if let Some(mtu) = report.discovered_mtu {
+        println!("  MTU optimal découvert   : {mtu} octets");
+    }
+    println!("\nDNS :");
+    for s in &report.dns_results {
+        if s.received > 0 {
+            println!("  {:<16} ({:<15}) : {:>5.1} ms · perte {:.0}%", s.label, s.target, s.avg_ms, s.loss_percent);
+        } else {
+            println!("  {:<16} ({:<15}) : timeout", s.label, s.target);
+        }
+    }
+    if let Some(best) = report.fastest_dns {
+        println!("  → DNS le plus rapide : {} ({})", best.label_fr(), best.cli_key());
+    }
+    println!("\nServeurs de jeu :");
+    for s in &report.game_servers {
+        if s.received > 0 {
+            println!("  {:<16} ({:<15}) : {:>5.1} ms · perte {:.0}%", s.label, s.target, s.avg_ms, s.loss_percent);
+        } else {
+            println!("  {:<16} ({:<15}) : timeout / ICMP filtré", s.label, s.target);
+        }
+    }
+    Ok(())
+}
+
+fn run_net_optimize(
+    config_path: &Path,
+    state_path: &Path,
+    dns_arg: Option<&str>,
+    route_arg: Option<&str>,
+) -> Result<(), String> {
+    if !win_utils::is_elevated() {
+        return Err("Droits administrateur requis pour --net-optimize.".to_string());
+    }
+    let (mut cfg, _) = Config::load_from_path(config_path)?;
+    if let Some(d) = dns_arg {
+        cfg.network.dns_preset = DnsPreset::from_cli_str(d)?;
+    }
+    if let Some(r) = route_arg {
+        cfg.network.routing_mode = NetworkRoutingMode::from_cli_str(r)?;
+    }
+    let outcome = network::apply_network_optimization(
+        &cfg.network,
+        &cfg.watch_processes,
+        |msg| println!("{msg}"),
+        None,
+    )?;
+    if !outcome.rollback.is_empty() {
+        network::persist_network_rollback_in_state(
+            state_path,
+            &outcome.rollback,
+            "manuel (--net-optimize)",
+        )?;
+    }
+    for note in outcome.notes {
+        println!("{note}");
+    }
+    println!("État réseau sauvegardé dans '{}'. Utilisez --net-restore ou --restore pour annuler.", state_path.display());
+    Ok(())
+}
+
+fn run_net_restore(state_path: &Path) -> Result<(), String> {
+    if !win_utils::is_elevated() {
+        return Err("Droits administrateur requis pour --net-restore.".to_string());
+    }
+    let mut runtime = network::NetworkRuntime::default();
+    let notes = optimizer::restore_network_with_runtime(&mut runtime, state_path)?;
+    for note in notes {
+        println!("[RÉSEAU] {note}");
+    }
+    Ok(())
+}
+
+fn run_set_relay(
+    config_path: &Path,
+    render_url: Option<&str>,
+    worker_url: Option<&str>,
+    tunnel_key: Option<&str>,
+) -> Result<(), String> {
+    let render = render_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Paramètre --render-url requis avec --set-relay.".to_string())?;
+    let key = tunnel_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Paramètre --tunnel-key requis avec --set-relay.".to_string())?;
+
+    network::validate_relay_url(render)?;
+    network::validate_tunnel_key(key)?;
+    if let Some(w) = worker_url.map(str::trim).filter(|s| !s.is_empty()) {
+        network::validate_relay_url(w)?;
+        println!("Vérification Cloudflare Worker...");
+        network::verify_relay_endpoint(w, key, 10_000)?;
+    }
+    println!("Vérification relais Render...");
+    network::verify_relay_endpoint(render, key, 90_000)?;
+
+    let encrypted = network::protect_secret_hex(key)?;
+    let (mut cfg, _) = Config::load_from_path(config_path)?;
+    cfg.network.relay.enabled = true;
+    cfg.network.relay.render_url = render.to_string();
+    cfg.network.relay.worker_url = worker_url.unwrap_or("").trim().to_string();
+    cfg.network.relay.protected_key_hex = encrypted;
+    cfg.save_to_path(config_path)?;
+    println!("Relais AetherRoute vérifié, chiffré via DPAPI et enregistré dans '{}'.", config_path.display());
+    Ok(())
 }
 
 fn run_clean_memory(config_path: &Path, areas_arg: Option<&str>) -> Result<(), String> {

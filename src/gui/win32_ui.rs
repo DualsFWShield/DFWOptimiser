@@ -9,6 +9,7 @@ use crate::gui::controller::{DiskEntryView, GuiController, UiSnapshot, WorkerCom
 use crate::gui::icon;
 use crate::gui::GuiOptions;
 use crate::memory_cleaner::MemoryArea;
+use crate::network::{DnsPreset, NetworkRoutingMode};
 use crate::optimizer;
 use crate::safety;
 use crate::win_utils::to_wide_null;
@@ -148,6 +149,7 @@ enum Tab {
     KillList,
     MemoryCleaner,
     DiskCleaner,
+    Network,
     Whitelist,
     Services,
 }
@@ -204,6 +206,20 @@ enum HitTarget {
     DiskToggleEntry(String),
     DiskDefaults,
     DiskClearAll,
+    NetAnalyze,
+    NetApply,
+    NetRestore,
+    NetSetRoute(NetworkRoutingMode),
+    NetSetDns(DnsPreset),
+    NetToggleOnGameStart,
+    NetToggleNagle,
+    NetToggleThrottling,
+    NetToggleQos,
+    NetToggleNicPower,
+    NetToggleLso,
+    NetToggleWlanAutoconfig,
+    NetToggleMtu,
+    NetToggleRelay,
     ServiceToggle(usize),
     PowerPlanToggle,
 }
@@ -258,7 +274,7 @@ struct AppState {
     tooltip_anchor: POINT,
     tracking_mouse_leave: bool,
     list_rect: RECT,
-    tab_scroll: [i32; 6],
+    tab_scroll: [i32; 7],
     last_log_text: String,
     exiting: bool,
 }
@@ -270,8 +286,9 @@ impl AppState {
             Tab::KillList => 1,
             Tab::MemoryCleaner => 2,
             Tab::DiskCleaner => 3,
-            Tab::Whitelist => 4,
-            Tab::Services => 5,
+            Tab::Network => 4,
+            Tab::Whitelist => 5,
+            Tab::Services => 6,
         }
     }
 
@@ -933,42 +950,49 @@ impl AppState {
             (
                 Tab::Analyzer,
                 "Analyse apps".to_string(),
-                118,
+                112,
                 "Analyse temps réel",
                 "Inspecte passivement (zéro OpenProcess) la RAM, le CPU et le GPU/VRAM par application avec ordre figé.",
             ),
             (
                 Tab::KillList,
                 format!("Apps à fermer ({})", snap.config.kill_processes.len()),
-                138,
+                134,
                 "Applications à fermer",
                 "Gère les applis fermées pendant un jeu, le mode Doux/Force et la relance automatique individuelle ou globale.",
             ),
             (
                 Tab::MemoryCleaner,
                 "Nettoyeur RAM".to_string(),
-                118,
+                114,
                 "Nettoyeur RAM natif (Rust)",
                 "Portage 100% Rust de Windows Memory Cleaner : 8 zones API Windows, nettoyage auto et raccourci Ctrl+Shift+M.",
             ),
             (
                 Tab::DiskCleaner,
                 "Nettoyeur Disque".to_string(),
-                128,
+                124,
                 "Nettoyeur Disque (Winapp2)",
                 "Portage 100% Rust de FluentCleaner : scan/nettoyage Winapp2.ini + COM Windows Disk Cleanup (Storage).",
             ),
             (
+                Tab::Network,
+                "Réseau & Ping".to_string(),
+                116,
+                "Réseau & Ping (Rust)",
+                "Portage 100% Rust d'AetherRoute V7 et NGXSMK : ICMP natif, DNS, Nagle, MMCSS, QoS DSCP 46, Split Route et relais TLS.",
+            ),
+            (
                 Tab::Whitelist,
                 format!("Whitelist ({})", snap.config.whitelist_processes.len()),
-                108,
+                104,
                 "Liste blanche personnelle",
                 "Applications explicitement protégées contre la fermeture et contre le nettoyage du Working Set.",
             ),
             (
                 Tab::Services,
                 "Services & Alim.".to_string(),
-                124,
+                120,
                 "Services & alimentation",
                 "Services Windows arrêtés temporairement (StartType intact) et bascule vers Performances élevées.",
             ),
@@ -1004,6 +1028,7 @@ impl AppState {
             Tab::KillList => self.paint_kill_list_tab(hdc, &snap, panel_r),
             Tab::MemoryCleaner => self.paint_memory_cleaner_tab(hdc, &snap, panel_r),
             Tab::DiskCleaner => self.paint_disk_cleaner_tab(hdc, &snap, panel_r),
+            Tab::Network => self.paint_network_tab(hdc, &snap, panel_r),
             Tab::Whitelist => self.paint_whitelist_tab(hdc, &snap, panel_r),
             Tab::Services => self.paint_services_tab(hdc, &snap, panel_r),
         }
@@ -2809,6 +2834,559 @@ impl AppState {
         self.draw_scrollbar(hdc, self.list_rect, items.len(), visible_rows, scroll);
     }
 
+    fn paint_network_tab(&mut self, hdc: HDC, snap: &UiSnapshot, panel: RECT) {
+        let dpi = self.dpi;
+        let pad = scale(12, dpi);
+        let gap = scale(10, dpi);
+        let net = &snap.config.network;
+
+        // Bandeau supérieur : statut + boutons Analyser / Optimiser / Restaurer
+        let top_h = scale(52, dpi);
+        let top_r = RECT {
+            left: panel.left + pad,
+            top: panel.top + scale(10, dpi),
+            right: panel.right - pad,
+            bottom: panel.top + scale(10, dpi) + top_h,
+        };
+        Self::draw_rounded_box(hdc, top_r, COL_CARD_INNER, COL_BORDER, scale(8, dpi));
+
+        let btn_y1 = top_r.top + scale(10, dpi);
+        let btn_y2 = top_r.bottom - scale(10, dpi);
+        let res_w = scale(122, dpi);
+        let res_r = RECT {
+            left: top_r.right - scale(10, dpi) - res_w,
+            top: btn_y1,
+            right: top_r.right - scale(10, dpi),
+            bottom: btn_y2,
+        };
+        self.draw_pill_button(
+            hdc,
+            res_r,
+            "Restaurer réseau",
+            HitTarget::NetRestore,
+            COL_BTN,
+            if snap.net_active { COL_AMBER } else { COL_BORDER },
+            COL_TEXT,
+            self.font_small_bold,
+        );
+        self.add_tooltip(
+            res_r,
+            "net_restore",
+            "Restaurer le réseau",
+            "Arrête le sniffer UDP / relais TLS et restaure DNS, routes IPv4, métriques, QoS, Nagle, MMCSS, MTU, LSO et WLAN autoconfig depuis state.json.",
+        );
+
+        let opt_w = scale(96, dpi);
+        let opt_r = RECT {
+            left: res_r.left - scale(6, dpi) - opt_w,
+            top: btn_y1,
+            right: res_r.left - scale(6, dpi),
+            bottom: btn_y2,
+        };
+        self.draw_pill_button(
+            hdc,
+            opt_r,
+            if snap.net_busy { "..." } else { "Optimiser" },
+            HitTarget::NetApply,
+            if snap.elevated { COL_GREEN_BG } else { COL_AMBER_BG },
+            if snap.elevated { COL_GREEN } else { COL_AMBER },
+            COL_TEXT,
+            self.font_ui_bold,
+        );
+        self.add_tooltip(
+            opt_r,
+            "net_apply",
+            "Appliquer les optimisations réseau",
+            if snap.elevated {
+                "Applique immédiatement les options cochées à gauche avec sauvegarde atomique dans state.json."
+            } else {
+                "Droits administrateur requis ! Cliquez d'abord sur « Relancer en Admin » en haut."
+            },
+        );
+
+        let ana_w = scale(92, dpi);
+        let ana_r = RECT {
+            left: opt_r.left - scale(6, dpi) - ana_w,
+            top: btn_y1,
+            right: opt_r.left - scale(6, dpi),
+            bottom: btn_y2,
+        };
+        self.draw_pill_button(
+            hdc,
+            ana_r,
+            if snap.net_busy { "En cours" } else { "Analyser" },
+            HitTarget::NetAnalyze,
+            COL_BLUE_BG,
+            COL_BLUE,
+            COL_TEXT,
+            self.font_ui_bold,
+        );
+        self.add_tooltip(
+            ana_r,
+            "net_analyze",
+            "Analyse réseau native (ICMP Win32)",
+            "Compare Wi-Fi vs Eth/USB, teste 4 DNS (Cloudflare, Google, Quad9, OpenDNS), pingue les serveurs de jeu (LoL, Riot Direct, CS2) et détecte le Path MTU sans modification système.",
+        );
+
+        let title_str = match &snap.net_analysis {
+            Some(rep) => format!(
+                "Qualité réseau : {}/100 ({})   •   {}",
+                rep.quality_score,
+                rep.quality_label_fr,
+                if snap.net_active { "Optimisations ACTIVES" } else { "Prêt" }
+            ),
+            None if snap.net_active => "Optimisations réseau ACTIVES (state.json)".to_string(),
+            None => "Réseau & Ping — AetherRoute V7 & NGXSMK (100 % Rust)".to_string(),
+        };
+        Self::draw_text_in(
+            hdc,
+            &title_str,
+            RECT {
+                left: top_r.left + scale(12, dpi),
+                top: top_r.top + scale(6, dpi),
+                right: ana_r.left - scale(10, dpi),
+                bottom: top_r.top + scale(26, dpi),
+            },
+            COL_TEXT,
+            self.font_ui_bold,
+            DT_LEFT,
+        );
+        Self::draw_text_in(
+            hdc,
+            &snap.net_status,
+            RECT {
+                left: top_r.left + scale(12, dpi),
+                top: top_r.top + scale(26, dpi),
+                right: ana_r.left - scale(10, dpi),
+                bottom: top_r.bottom - scale(6, dpi),
+            },
+            if snap.net_busy {
+                COL_BLUE
+            } else if snap.net_active {
+                COL_GREEN
+            } else {
+                COL_TEXT_MUTED
+            },
+            self.font_small,
+            DT_LEFT,
+        );
+
+        let body_top = top_r.bottom + scale(10, dpi);
+        let body_bottom = panel.bottom - scale(10, dpi);
+        let inner_w = panel.right - panel.left - 2 * pad;
+        let left_w = (inner_w * 52) / 100;
+        let left_r = RECT {
+            left: panel.left + pad,
+            top: body_top,
+            right: panel.left + pad + left_w,
+            bottom: body_bottom,
+        };
+        let right_r = RECT {
+            left: left_r.right + gap,
+            top: body_top,
+            right: panel.right - pad,
+            bottom: body_bottom,
+        };
+        self.list_rect = RECT {
+            left: left_r.left,
+            top: body_top,
+            right: right_r.right,
+            bottom: body_bottom,
+        };
+
+        // Colonne gauche : routage + DNS + 9 switches compacts
+        let row_h = scale(26, dpi);
+        let mut ly = left_r.top;
+        Self::draw_text_in(
+            hdc,
+            "Routage :",
+            RECT {
+                left: left_r.left + scale(2, dpi),
+                top: ly,
+                right: left_r.left + scale(62, dpi),
+                bottom: ly + row_h,
+            },
+            COL_TEXT_MUTED,
+            self.font_small_bold,
+            DT_LEFT,
+        );
+        let mut rx = left_r.left + scale(64, dpi);
+        let route_btn_w = ((left_r.right - rx - scale(12, dpi)) / 4).max(scale(56, dpi));
+        for &mode in NetworkRoutingMode::ALL {
+            let active = net.routing_mode == mode;
+            let r = RECT {
+                left: rx,
+                top: ly + scale(1, dpi),
+                right: rx + route_btn_w,
+                bottom: ly + row_h - scale(1, dpi),
+            };
+            self.draw_pill_button(
+                hdc,
+                r,
+                mode.label_fr(),
+                HitTarget::NetSetRoute(mode),
+                if active { COL_BLUE_BG } else { COL_CARD_INNER },
+                if active { COL_BLUE } else { COL_BORDER },
+                if active { COL_TEXT } else { COL_TEXT_MUTED },
+                self.font_small_bold,
+            );
+            rx += route_btn_w + scale(4, dpi);
+        }
+        ly += row_h + scale(4, dpi);
+
+        Self::draw_text_in(
+            hdc,
+            "DNS :",
+            RECT {
+                left: left_r.left + scale(2, dpi),
+                top: ly,
+                right: left_r.left + scale(62, dpi),
+                bottom: ly + row_h,
+            },
+            COL_TEXT_MUTED,
+            self.font_small_bold,
+            DT_LEFT,
+        );
+        let mut dx = left_r.left + scale(64, dpi);
+        let dns_btn_w = ((left_r.right - dx - scale(16, dpi)) / 5).max(scale(48, dpi));
+        for &preset in DnsPreset::ALL {
+            let active = net.dns_preset == preset;
+            let r = RECT {
+                left: dx,
+                top: ly + scale(1, dpi),
+                right: dx + dns_btn_w,
+                bottom: ly + row_h - scale(1, dpi),
+            };
+            self.draw_pill_button(
+                hdc,
+                r,
+                preset.label_fr(),
+                HitTarget::NetSetDns(preset),
+                if active { COL_GREEN_BG } else { COL_CARD_INNER },
+                if active { COL_GREEN } else { COL_BORDER },
+                if active { COL_TEXT } else { COL_TEXT_MUTED },
+                self.font_small_bold,
+            );
+            dx += dns_btn_w + scale(4, dpi);
+        }
+        ly += row_h + scale(6, dpi);
+
+        let toggles: [(bool, &str, HitTarget, &str, &str); 9] = [
+            (
+                net.optimize_on_game_start,
+                "Appliquer auto au lancement d'un jeu",
+                HitTarget::NetToggleOnGameStart,
+                "Optimisation réseau automatique",
+                "Applique ces réglages réseau à chaque lancement de jeu et restaure tout automatiquement à la fermeture.",
+            ),
+            (
+                net.disable_nagle,
+                "Désactiver Nagle (TcpAckFrequency / TCPNoDelay)",
+                HitTarget::NetToggleNagle,
+                "Algorithme de Nagle",
+                "Envoie les petits paquets TCP immédiatement sans mise en tampon (réduit la latence sur certains jeux TCP).",
+            ),
+            (
+                net.disable_network_throttling,
+                "MMCSS sans bridage réseau (SystemResponsiveness)",
+                HitTarget::NetToggleThrottling,
+                "Bridage réseau multimédia Windows",
+                "Passe NetworkThrottlingIndex à 0xFFFFFFFF et SystemResponsiveness à 10 pour éviter la limitation réseau pendant l'audio/jeu.",
+            ),
+            (
+                net.qos_dscp_games,
+                "QoS DSCP 46 pour les jeux UDP",
+                HitTarget::NetToggleQos,
+                "Priorisation QoS DSCP 46",
+                "Marque les paquets UDP de Valorant, CS2, LoL et watch_processes en priorité EF (DSCP 46) via la stratégie QoS Windows.",
+            ),
+            (
+                net.disable_nic_power_saving,
+                "Couper économie d'énergie des cartes réseau",
+                HitTarget::NetToggleNicPower,
+                "Économie d'énergie NIC",
+                "Empêche Windows de mettre en veille la carte Ethernet/Wi-Fi pendant la session.",
+            ),
+            (
+                net.disable_lso_ipv4,
+                "Désactiver LSO IPv4 (Large Send Offload)",
+                HitTarget::NetToggleLso,
+                "Large Send Offload IPv4",
+                "Peut réduire les micro-latences / pics sur certaines cartes Ethernet ou Wi-Fi (restauré automatiquement).",
+            ),
+            (
+                net.disable_wlan_autoconfig,
+                "Couper scan Wi-Fi en arrière-plan (anti-pics ping)",
+                HitTarget::NetToggleWlanAutoconfig,
+                "WLAN AutoConfig",
+                "Suspend la recherche périodique de réseaux Wi-Fi qui cause des pics de latence toutes les 60 s.",
+            ),
+            (
+                net.optimize_mtu,
+                "Ajuster MTU optimal automatiquement",
+                HitTarget::NetToggleMtu,
+                "Optimisation Path MTU",
+                "Découvre le MTU sans fragmentation via ICMP DF puis l'applique temporairement (store=active).",
+            ),
+            (
+                net.relay.enabled,
+                if net.relay.protected_key_hex.is_empty() {
+                    "Relais DNS/TLS Wi-Fi (non configuré — CLI --set-relay)"
+                } else {
+                    "Relais transparent DNS/TLS Wi-Fi (AetherRoute)"
+                },
+                HitTarget::NetToggleRelay,
+                "Relais transparent Render + Cloudflare",
+                "En mode Wi-Fi, redirige le DNS localement (127.0.0.1:53) et transporte uniquement les ports TCP 80/443/5223 des domaines configurés via WSS. L'UDP jeu/voix reste direct. Configurez via --set-relay.",
+            ),
+        ];
+
+        let avail_h = (body_bottom - ly).max(scale(140, dpi));
+        let sw_row_h = (avail_h / 9).clamp(scale(22, dpi), scale(31, dpi));
+        for (idx, (enabled, label, target, tip_title, tip_body)) in toggles.into_iter().enumerate() {
+            let row_r = RECT {
+                left: left_r.left,
+                top: ly + scale(1, dpi),
+                right: left_r.right,
+                bottom: ly + sw_row_h - scale(2, dpi),
+            };
+            if row_r.bottom > body_bottom + scale(2, dpi) {
+                break;
+            }
+            let fill = if self.hover_target.as_ref() == Some(&target) {
+                COL_BTN
+            } else {
+                COL_CARD_INNER
+            };
+            Self::draw_rounded_box(
+                hdc,
+                row_r,
+                fill,
+                if enabled { COL_BLUE } else { COL_BORDER },
+                scale(5, dpi),
+            );
+            let sw = Self::draw_toggle_switch(
+                hdc,
+                row_r.left + scale(8, dpi),
+                row_r.top + (row_r.bottom - row_r.top - scale(18, dpi)) / 2,
+                dpi,
+                enabled,
+            );
+            Self::draw_text_in(
+                hdc,
+                label,
+                RECT {
+                    left: sw.right + scale(10, dpi),
+                    top: row_r.top,
+                    right: row_r.right - scale(8, dpi),
+                    bottom: row_r.bottom,
+                },
+                if enabled { COL_TEXT } else { COL_TEXT_MUTED },
+                self.font_small,
+                DT_LEFT,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: row_r,
+                target,
+            });
+            self.add_tooltip(row_r, format!("net_opt_{idx}"), tip_title, tip_body);
+            ly += sw_row_h;
+        }
+
+        // Colonne droite : cartes Wi-Fi / Eth + tableau DNS & serveurs de jeu
+        let mut ry = right_r.top;
+        let card_h = scale(58, dpi);
+        let half_w = (right_r.right - right_r.left - scale(6, dpi)) / 2;
+        let draw_link_card = |hdc: HDC, r: RECT, title: &str, sub: &str, stats: Option<&crate::network::PingStats>| {
+            Self::draw_rounded_box(hdc, r, COL_CARD_INNER, COL_BORDER, scale(6, dpi));
+            Self::draw_text_in(
+                hdc,
+                title,
+                RECT {
+                    left: r.left + scale(10, dpi),
+                    top: r.top + scale(6, dpi),
+                    right: r.right - scale(10, dpi),
+                    bottom: r.top + scale(22, dpi),
+                },
+                COL_TEXT,
+                self.font_small_bold,
+                DT_LEFT,
+            );
+            Self::draw_text_in(
+                hdc,
+                sub,
+                RECT {
+                    left: r.left + scale(10, dpi),
+                    top: r.top + scale(21, dpi),
+                    right: r.right - scale(10, dpi),
+                    bottom: r.top + scale(36, dpi),
+                },
+                COL_TEXT_MUTED,
+                self.font_small,
+                DT_LEFT,
+            );
+            let (val, col) = match stats {
+                Some(s) if s.received > 0 => (
+                    format!("{:.0} ms  ·  {:.0}% perte  (j {:.0})", s.avg_ms, s.loss_percent, s.jitter_ms),
+                    if s.loss_percent == 0.0 && s.avg_ms <= 50.0 {
+                        COL_GREEN
+                    } else if s.loss_percent <= 5.0 {
+                        COL_AMBER
+                    } else {
+                        COL_RED
+                    },
+                ),
+                Some(_) => ("Timeout / hors ligne".to_string(), COL_RED),
+                None => ("Non testé".to_string(), COL_TEXT_MUTED),
+            };
+            Self::draw_text_in(
+                hdc,
+                &val,
+                RECT {
+                    left: r.left + scale(10, dpi),
+                    top: r.top + scale(36, dpi),
+                    right: r.right - scale(10, dpi),
+                    bottom: r.bottom - scale(4, dpi),
+                },
+                col,
+                self.font_small_bold,
+                DT_LEFT,
+            );
+        };
+
+        let (w_sub, w_stats, e_sub, e_stats, mtu_label) = match &snap.net_analysis {
+            Some(rep) => (
+                rep.links.wifi_label.as_str(),
+                rep.links.wifi_stats.as_ref(),
+                rep.links.eth_label.as_str(),
+                rep.links.eth_stats.as_ref(),
+                rep.discovered_mtu
+                    .map(|m| format!("MTU découvert : {m} o"))
+                    .unwrap_or_else(|| "MTU : non mesuré".to_string()),
+            ),
+            None => (
+                "En attente d'analyse",
+                None,
+                "En attente d'analyse",
+                None,
+                "MTU : non mesuré".to_string(),
+            ),
+        };
+        draw_link_card(
+            hdc,
+            RECT {
+                left: right_r.left,
+                top: ry,
+                right: right_r.left + half_w,
+                bottom: ry + card_h,
+            },
+            "Wi-Fi",
+            w_sub,
+            w_stats,
+        );
+        draw_link_card(
+            hdc,
+            RECT {
+                left: right_r.left + half_w + scale(6, dpi),
+                top: ry,
+                right: right_r.right,
+                bottom: ry + card_h,
+            },
+            "Ethernet / USB",
+            e_sub,
+            e_stats,
+        );
+        ry += card_h + scale(6, dpi);
+
+        Self::draw_text_in(
+            hdc,
+            &format!("Latences DNS & serveurs de jeu   •   {mtu_label}"),
+            RECT {
+                left: right_r.left + scale(2, dpi),
+                top: ry,
+                right: right_r.right,
+                bottom: ry + scale(18, dpi),
+            },
+            COL_TEXT_MUTED,
+            self.font_small_bold,
+            DT_LEFT,
+        );
+        ry += scale(20, dpi);
+
+        let table_r = RECT {
+            left: right_r.left,
+            top: ry,
+            right: right_r.right,
+            bottom: body_bottom,
+        };
+        Self::draw_rounded_box(hdc, table_r, COL_CARD_INNER, COL_BORDER, scale(6, dpi));
+
+        if let Some(ref rep) = snap.net_analysis {
+            let mut entries: Vec<&crate::network::PingStats> = Vec::new();
+            entries.extend(rep.dns_results.iter());
+            entries.extend(rep.game_servers.iter());
+            let row_cnt = entries.len().max(1) as i32;
+            let tr_h = ((table_r.bottom - table_r.top - scale(8, dpi)) / row_cnt)
+                .clamp(scale(18, dpi), scale(26, dpi));
+            let mut ty = table_r.top + scale(4, dpi);
+            for s in entries {
+                if ty + tr_h > table_r.bottom {
+                    break;
+                }
+                let (val, col) = if s.received > 0 {
+                    (
+                        format!("{:.1} ms ({:.0}%)", s.avg_ms, s.loss_percent),
+                        if s.avg_ms <= 35.0 && s.loss_percent == 0.0 {
+                            COL_GREEN
+                        } else if s.avg_ms <= 75.0 && s.loss_percent <= 5.0 {
+                            COL_AMBER
+                        } else {
+                            COL_RED
+                        },
+                    )
+                } else {
+                    ("timeout / filtré".to_string(), COL_TEXT_MUTED)
+                };
+                Self::draw_text_in(
+                    hdc,
+                    &format!("{}  ({})", s.label, s.target),
+                    RECT {
+                        left: table_r.left + scale(10, dpi),
+                        top: ty,
+                        right: table_r.right - scale(122, dpi),
+                        bottom: ty + tr_h,
+                    },
+                    COL_TEXT,
+                    self.font_small,
+                    DT_LEFT,
+                );
+                Self::draw_text_in(
+                    hdc,
+                    &val,
+                    RECT {
+                        left: table_r.right - scale(120, dpi),
+                        top: ty,
+                        right: table_r.right - scale(10, dpi),
+                        bottom: ty + tr_h,
+                    },
+                    col,
+                    self.font_small_bold,
+                    DT_RIGHT,
+                );
+                ty += tr_h;
+            }
+        } else {
+            Self::draw_text_in(
+                hdc,
+                "Cliquez sur « Analyser » pour mesurer\nvos liens, DNS, serveurs de jeu et MTU.",
+                table_r,
+                COL_TEXT_MUTED,
+                self.font_small,
+                DT_CENTER,
+            );
+        }
+    }
+
     fn paint_whitelist_tab(&mut self, hdc: HDC, snap: &UiSnapshot, panel: RECT) {
         let dpi = self.dpi;
         let pad = scale(12, dpi);
@@ -2858,8 +3436,8 @@ impl AppState {
         let row_h = scale(34, dpi);
         let visible_rows = ((self.list_rect.bottom - self.list_rect.top) / row_h).max(1);
         let max_scroll = (total as i32 - visible_rows).max(0);
-        let scroll = self.tab_scroll[4].clamp(0, max_scroll);
-        self.tab_scroll[4] = scroll;
+        let scroll = self.tab_scroll[5].clamp(0, max_scroll);
+        self.tab_scroll[5] = scroll;
 
         for (offset, idx) in (scroll as usize..total).enumerate() {
             let ry = self.list_rect.top + offset as i32 * row_h;
@@ -2943,8 +3521,8 @@ impl AppState {
         let visible_rows = ((self.list_rect.bottom - self.list_rect.top) / row_h).max(1);
         let total = snap.config.stop_services.len() + 1;
         let max_scroll = (total as i32 - visible_rows).max(0);
-        let scroll = self.tab_scroll[5].clamp(0, max_scroll);
-        self.tab_scroll[5] = scroll;
+        let scroll = self.tab_scroll[6].clamp(0, max_scroll);
+        self.tab_scroll[6] = scroll;
 
         for (offset, item_idx) in (scroll as usize..total).enumerate() {
             let ry = self.list_rect.top + offset as i32 * row_h;
@@ -3420,6 +3998,51 @@ impl AppState {
             }
             HitTarget::DiskClearAll => {
                 self.controller.send(WorkerCommand::DeselectAllDiskEntries);
+            }
+            HitTarget::NetAnalyze => {
+                self.controller.send(WorkerCommand::AnalyzeNetworkNow);
+            }
+            HitTarget::NetApply => {
+                self.controller.send(WorkerCommand::ApplyNetworkNow);
+            }
+            HitTarget::NetRestore => {
+                self.controller.send(WorkerCommand::RestoreNetworkNow);
+            }
+            HitTarget::NetSetRoute(mode) => {
+                self.controller
+                    .send(WorkerCommand::SetNetworkRoutingMode(mode));
+            }
+            HitTarget::NetSetDns(preset) => {
+                self.controller
+                    .send(WorkerCommand::SetNetworkDnsPreset(preset));
+            }
+            HitTarget::NetToggleOnGameStart => {
+                self.controller.send(WorkerCommand::ToggleNetworkOnGameStart);
+            }
+            HitTarget::NetToggleNagle => {
+                self.controller.send(WorkerCommand::ToggleNetworkNagle);
+            }
+            HitTarget::NetToggleThrottling => {
+                self.controller.send(WorkerCommand::ToggleNetworkThrottling);
+            }
+            HitTarget::NetToggleQos => {
+                self.controller.send(WorkerCommand::ToggleNetworkQos);
+            }
+            HitTarget::NetToggleNicPower => {
+                self.controller.send(WorkerCommand::ToggleNetworkNicPower);
+            }
+            HitTarget::NetToggleLso => {
+                self.controller.send(WorkerCommand::ToggleNetworkLso);
+            }
+            HitTarget::NetToggleWlanAutoconfig => {
+                self.controller
+                    .send(WorkerCommand::ToggleNetworkWlanAutoconfig);
+            }
+            HitTarget::NetToggleMtu => {
+                self.controller.send(WorkerCommand::ToggleNetworkMtu);
+            }
+            HitTarget::NetToggleRelay => {
+                self.controller.send(WorkerCommand::ToggleNetworkRelay);
             }
             HitTarget::ServiceToggle(idx) => {
                 self.controller.send(WorkerCommand::ToggleService(idx));
@@ -4058,7 +4681,7 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
             tooltip_anchor: POINT { x: 0, y: 0 },
             tracking_mouse_leave: false,
             list_rect: std::mem::zeroed(),
-            tab_scroll: [0; 6],
+            tab_scroll: [0; 7],
             last_log_text: String::new(),
             exiting: false,
         });

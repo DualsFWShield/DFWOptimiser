@@ -2,6 +2,7 @@
 
 use crate::disk_cleaner::DiskCleanerConfig;
 use crate::memory_cleaner::MemoryCleanerConfig;
+use crate::network::NetworkConfig;
 use crate::safety;
 use crate::win_utils;
 use serde::{Deserialize, Serialize};
@@ -86,6 +87,8 @@ pub struct Config {
     pub memory_cleaner: MemoryCleanerConfig,
     #[serde(default)]
     pub disk_cleaner: DiskCleanerConfig,
+    #[serde(default)]
+    pub network: NetworkConfig,
 }
 
 fn default_poll_interval_secs() -> u64 {
@@ -261,6 +264,7 @@ impl Default for Config {
             ],
             memory_cleaner: MemoryCleanerConfig::default(),
             disk_cleaner: DiskCleanerConfig::default(),
+            network: NetworkConfig::default(),
         }
     }
 }
