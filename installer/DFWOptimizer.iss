@@ -23,6 +23,7 @@ DisableProgramGroupPage=yes
 CloseApplications=yes
 SetupIconFile=..\assets\DFWOptimizer.ico
 UninstallDisplayIcon={app}\DFWOptimizer.ico
+ChangesAssociations=yes
 
 [Languages]
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"

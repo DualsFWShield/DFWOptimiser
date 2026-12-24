@@ -9,6 +9,7 @@ use crate::disk_cleaner;
 use crate::gui::controller::{DiskEntryView, UiSnapshot, WorkerCommand};
 use crate::gui::icon;
 use crate::memory_cleaner::MemoryArea;
+use crate::metrics;
 use crate::network::{DnsPreset, NetworkRoutingMode, PingStats};
 use crate::optimizer;
 use crate::safety;
@@ -535,7 +536,7 @@ impl PeakApp {
 
     fn draw_telemetry_cards(&mut self, ui: &mut Ui<'_>, snap: &UiSnapshot, area: Rect) {
         let gap = 10.0;
-        let cw = (area.w - gap * 2.0) / 3.0;
+        let cw = (area.w - gap * 3.0) / 4.0;
         let theme = ui.theme().clone();
 
         // RAM
@@ -614,7 +615,7 @@ impl PeakApp {
         );
 
         // VRAM
-        let vram_r = Rect::new(cpu_r.right() + gap, area.y, area.right() - (cpu_r.right() + gap), area.h);
+        let vram_r = Rect::new(cpu_r.right() + gap, area.y, cw, area.h);
         let vram_val = snap
             .metrics
             .vram_used_mb
@@ -632,7 +633,7 @@ impl PeakApp {
             Tone::Accent,
         );
         ui.fill(
-            Rect::new(vram_r.x + 14.0, vram_r.y + 58.0, 28.0, 4.0),
+            Rect::new(vram_r.x + 14.0, vram_r.y + 56.0, 28.0, 4.0),
             2.0,
             theme.accent.alpha(0.75),
         );
@@ -643,6 +644,98 @@ impl PeakApp {
             "Mémoire vidéo GPU",
             "VRAM dédiée utilisée lue passivement via les compteurs Windows PDH (repli nvidia-smi). Aucun contexte Direct3D créé par DFWOptimizer.",
         );
+
+        // RÉSEAU (4e carte temps réel : débit + ping + score qualité)
+        let net_r = Rect::new(
+            vram_r.right() + gap,
+            area.y,
+            area.right() - (vram_r.right() + gap),
+            area.h,
+        );
+        let net = &snap.metrics.net;
+        let mut net_title = match net.link_type {
+            "Ethernet" => "RÉSEAU · ETH".to_string(),
+            "Wi-Fi" => "RÉSEAU · WI-FI".to_string(),
+            _ => "RÉSEAU".to_string(),
+        };
+        if snap.net_active {
+            net_title.push_str(" · ACTIF");
+        }
+        let net_val = match (net.ping_ms, &snap.net_analysis) {
+            (Some(ms), Some(rep)) => format!("{ms:.0} ms  ·  {}/100", rep.quality_score),
+            (Some(ms), None) => format!("{ms:.0} ms"),
+            (None, _) if net.link_type == "Hors ligne" => "Hors ligne".to_string(),
+            (None, _) => format!("↓ {}", metrics::format_rate_fr(net.rx_bytes_per_sec)),
+        };
+        let (net_bar, net_tone) = if let Some(ref rep) = snap.net_analysis {
+            let tone = if rep.quality_score >= 80 {
+                Tone::Success
+            } else if rep.quality_score >= 50 {
+                Tone::Warning
+            } else {
+                Tone::Danger
+            };
+            (Some(rep.quality_score as f32 / 100.0), tone)
+        } else if let Some(ms) = net.ping_ms {
+            let tone = if ms <= 35.0 {
+                Tone::Success
+            } else if ms <= 65.0 {
+                Tone::Accent
+            } else if ms <= 100.0 {
+                Tone::Warning
+            } else {
+                Tone::Danger
+            };
+            (Some(((120.0 - ms as f32) / 120.0).clamp(0.12, 1.0)), tone)
+        } else {
+            (Some(0.0), Tone::Neutral)
+        };
+        let net_sub = format!(
+            "↓ {}  ↑ {}",
+            metrics::format_rate_fr(net.rx_bytes_per_sec),
+            metrics::format_rate_fr(net.tx_bytes_per_sec)
+        );
+        self.paint_metric_card(ui, net_r, &net_title, &net_val, &net_sub, net_bar, net_tone);
+        // Clic sur la carte Réseau ouvre directement l'onglet Réseau
+        let net_id = ui.id();
+        if ui.interact(net_id, net_r).clicked {
+            self.active_tab = Tab::Network as usize;
+        }
+        let mut net_tip = format!(
+            "Lien : {} ({})\nDébit : ↓ {}  •  ↑ {}",
+            if net.adapter_name.is_empty() {
+                "Aucun adaptateur actif"
+            } else {
+                &net.adapter_name
+            },
+            if net.link_speed_mbps > 0 {
+                format!("{} Mbps", net.link_speed_mbps)
+            } else if net.link_type.is_empty() {
+                "n/a".to_string()
+            } else {
+                net.link_type.to_string()
+            },
+            metrics::format_rate_fr(net.rx_bytes_per_sec),
+            metrics::format_rate_fr(net.tx_bytes_per_sec),
+        );
+        if let Some(ms) = net.ping_ms {
+            net_tip.push_str(&format!("\nPing 1.1.1.1 : {ms:.1} ms"));
+        }
+        if let Some(ref rep) = snap.net_analysis {
+            net_tip.push_str(&format!(
+                "\nQualité : {}/100 ({}) • MTU : {}",
+                rep.quality_score,
+                rep.quality_label_fr,
+                rep.discovered_mtu
+                    .map(|m| format!("{m} o"))
+                    .unwrap_or_else(|| "n/a".to_string())
+            ));
+        }
+        net_tip.push_str(&format!(
+            "\nOptimisations : {} — Cliquez pour ouvrir l'onglet Réseau.",
+            if snap.net_active { "ACTIVES" } else { "inactives" }
+        ));
+        self.note_tip(ui, net_r, "card_net", "Réseau & latence temps réel", net_tip);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -671,9 +764,9 @@ impl PeakApp {
             Align::Left,
         );
         ui.text_in(
-            Rect::new(rect.x + pad, rect.y + 26.0, tw, 26.0),
-            &ellipsize(value, 18.5, Weight::Semibold, tw),
-            18.5,
+            Rect::new(rect.x + pad, rect.y + 26.0, tw, 24.0),
+            &ellipsize(value, 16.0, Weight::Semibold, tw),
+            16.0,
             Weight::Semibold,
             theme.text,
             Align::Left,
@@ -3006,6 +3099,14 @@ mod tests {
                 cpu_percent: 12.4,
                 vram_used_mb: Some(1840),
                 vram_source: "PDH",
+                net: metrics::LiveNetworkMetrics {
+                    link_type: "Ethernet",
+                    adapter_name: "Realtek PCIe GbE".to_string(),
+                    rx_bytes_per_sec: 2_516_582,
+                    tx_bytes_per_sec: 348_160,
+                    link_speed_mbps: 1000,
+                    ping_ms: Some(4.8),
+                },
             },
             baseline_ram_used_mb: Some(11520),
             last_counts: crate::metrics::ActionCounts::default(),

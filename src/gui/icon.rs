@@ -437,6 +437,17 @@ mod tests {
         assert_eq!(u16::from_le_bytes(ico[4..6].try_into().unwrap()), 7);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_hicon_creation_succeeds() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+        for (sz, active) in [(16, false), (32, false), (48, true)] {
+            let h = create_hicon(sz, active);
+            assert!(!h.is_null(), "create_hicon({sz}, {active}) returned null");
+            unsafe { DestroyIcon(h) };
+        }
+    }
+
     #[test]
     #[ignore = "Régénère assets/DFWOptimizer.ico et la planche visuelle du logo dans scratch/"]
     fn generate_logo_ico_and_preview_sheet() {

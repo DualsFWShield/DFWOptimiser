@@ -1214,6 +1214,21 @@ fn spawn_network_analyze(
                 let mut s = shared.lock().unwrap();
                 s.net_busy = false;
                 s.net_status = status_line.clone();
+                if let Some(cf) = report
+                    .dns_results
+                    .iter()
+                    .find(|d| d.target == "1.1.1.1" && d.received > 0)
+                {
+                    s.metrics.net.ping_ms = Some(cf.avg_ms);
+                } else if let Some(ref st) = report.links.eth_stats {
+                    if st.received > 0 {
+                        s.metrics.net.ping_ms = Some(st.avg_ms);
+                    }
+                } else if let Some(ref st) = report.links.wifi_stats {
+                    if st.received > 0 {
+                        s.metrics.net.ping_ms = Some(st.avg_ms);
+                    }
+                }
                 s.push_log(format!("[RÉSEAU] {status_line}"));
                 s.net_analysis = Some(report);
             }
@@ -1298,6 +1313,27 @@ fn spawn_network_apply(
         });
 }
 
+fn refresh_live_net(
+    monitor: &mut metrics::NetworkThroughputMonitor,
+    last_ping: &mut Option<f64>,
+    last_ping_at: &mut Option<Instant>,
+) -> metrics::LiveNetworkMetrics {
+    let now = Instant::now();
+    let should_ping = last_ping_at
+        .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(6))
+        .unwrap_or(true);
+    if should_ping {
+        let stats = network::ping_ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1), "1.1.1.1", None, 1, 400);
+        *last_ping = if stats.received > 0 {
+            Some(stats.avg_ms)
+        } else {
+            None
+        };
+        *last_ping_at = Some(now);
+    }
+    monitor.sample(*last_ping)
+}
+
 fn worker_loop(
     opts: GuiOptions,
     rx: Receiver<WorkerCommand>,
@@ -1307,6 +1343,9 @@ fn worker_loop(
     let disk_cache = Arc::new(Mutex::new(DiskRuntimeCache::default()));
     let disk_cancel = Arc::new(AtomicBool::new(false));
     let net_runtime = Arc::new(Mutex::new(NetworkRuntime::default()));
+    let mut net_monitor = metrics::NetworkThroughputMonitor::new();
+    let mut last_live_ping: Option<f64> = None;
+    let mut last_ping_at: Option<Instant> = None;
     let mut analyzer = ProcessAnalyzer::new();
     let mut active_config = match ensure_and_load_config(&opts.config_path) {
         Ok((cfg, report)) => {
@@ -1348,7 +1387,9 @@ fn worker_loop(
         });
         run_restore(&opts.state_path, &shared, notify.as_ref(), "Récupération");
     } else {
-        let initial_metrics = metrics::capture_metrics();
+        let mut initial_metrics = metrics::capture_metrics();
+        initial_metrics.net =
+            refresh_live_net(&mut net_monitor, &mut last_live_ping, &mut last_ping_at);
         let initial_apps = analyzer.sample(&active_config);
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.metrics = initial_metrics;
@@ -1813,7 +1854,9 @@ fn worker_loop(
                     }
                 }
 
-                let live_metrics = metrics::capture_metrics();
+                let mut live_metrics = metrics::capture_metrics();
+                live_metrics.net =
+                    refresh_live_net(&mut net_monitor, &mut last_live_ping, &mut last_ping_at);
                 let live_apps = analyzer.sample(&active_config);
                 update_and_notify(&shared, notify.as_ref(), |s| {
                     s.detected_game = detected_label;

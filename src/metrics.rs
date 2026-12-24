@@ -1,6 +1,36 @@
 //! Télémétrie locale avant / après : RAM, CPU global et VRAM dédiée (PDH ou fallback nvidia-smi).
 
 use crate::win_utils;
+use std::time::Instant;
+
+/// Instantané réseau passif (débit en temps réel via `GetIfTable2` + ping léger optionnel).
+#[derive(Debug, Clone, Default)]
+pub struct LiveNetworkMetrics {
+    pub link_type: &'static str,
+    pub adapter_name: String,
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+    pub link_speed_mbps: u64,
+    pub ping_ms: Option<f64>,
+}
+
+/// Formate un débit réseau en unité lisible française (`0 Ko/s`, `340 Ko/s`, `2.4 Mo/s`, `1.12 Go/s`).
+pub fn format_rate_fr(bytes_per_sec: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes_per_sec as f64;
+    if bytes_per_sec == 0 {
+        "0 Ko/s".to_string()
+    } else if b < MB {
+        let kb = (b / KB).max(1.0);
+        format!("{kb:.0} Ko/s")
+    } else if b < GB {
+        format!("{:.1} Mo/s", b / MB)
+    } else {
+        format!("{:.2} Go/s", b / GB)
+    }
+}
 
 /// Instantané rapide de la mémoire physique et virtuelle (sans délai CPU).
 #[derive(Debug, Clone, Copy, Default)]
@@ -27,6 +57,187 @@ pub struct SystemMetrics {
     pub cpu_percent: f64,
     pub vram_used_mb: Option<u64>,
     pub vram_source: &'static str,
+    pub net: LiveNetworkMetrics,
+}
+
+/// Moniteur passif de débit réseau (`GetIfTable2` / `FreeMibTable`, < 0,1 ms).
+pub struct NetworkThroughputMonitor {
+    last_rx: u64,
+    last_tx: u64,
+    last_at: Option<Instant>,
+}
+
+impl Default for NetworkThroughputMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetworkThroughputMonitor {
+    pub fn new() -> Self {
+        Self {
+            last_rx: 0,
+            last_tx: 0,
+            last_at: None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn sample(&mut self, ping_ms: Option<f64>) -> LiveNetworkMetrics {
+        use windows_sys::Win32::Foundation::NO_ERROR;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            FreeMibTable, GetIfTable2, IF_TYPE_IEEE80211, MIB_IF_TABLE2,
+        };
+        use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+        const VIRTUAL_PATTERNS: &[&str] = &[
+            "vethernet",
+            "bluetooth",
+            "vmware",
+            "virtualbox",
+            "loopback",
+            "tap",
+            "tun",
+            "vpn",
+            "wireguard",
+            "tailscale",
+            "zerotier",
+            "warp",
+            "qos",
+            "wfp",
+            "filter",
+            "npcap",
+            "miniport",
+        ];
+
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        let rc = unsafe { GetIfTable2(&mut table) };
+        if rc != NO_ERROR || table.is_null() {
+            return LiveNetworkMetrics {
+                link_type: "",
+                ping_ms,
+                ..LiveNetworkMetrics::default()
+            };
+        }
+
+        let mut total_rx = 0u64;
+        let mut total_tx = 0u64;
+        let mut best_hw: Option<(&'static str, String, u64, bool)> = None;
+        let mut best_fallback: Option<(&'static str, String, u64, bool)> = None;
+
+        unsafe {
+            let count = (*table).NumEntries as usize;
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+
+            for row in rows {
+                if row.OperStatus != IfOperStatusUp || row.Type == 24 || row.TunnelType != 0 {
+                    continue;
+                }
+                let alias = win_utils::from_wide_null(&row.Alias);
+                let desc = win_utils::from_wide_null(&row.Description);
+                let lower_a = alias.to_ascii_lowercase();
+                let lower_d = desc.to_ascii_lowercase();
+                if VIRTUAL_PATTERNS
+                    .iter()
+                    .any(|p| lower_a.contains(p) || lower_d.contains(p))
+                {
+                    continue;
+                }
+                let is_hw = (row.InterfaceAndOperStatusFlags._bitfield & 0x01) != 0;
+                let is_wifi = row.Type == IF_TYPE_IEEE80211;
+                let link_type = if is_wifi { "Wi-Fi" } else { "Ethernet" };
+                let speed_mbps = row.ReceiveLinkSpeed / 1_000_000;
+                let name = if !desc.trim().is_empty() {
+                    desc.trim().to_string()
+                } else {
+                    alias.trim().to_string()
+                };
+
+                if is_hw {
+                    total_rx = total_rx.saturating_add(row.InOctets);
+                    total_tx = total_tx.saturating_add(row.OutOctets);
+                    let replace = match &best_hw {
+                        None => true,
+                        Some((_, _, _, prev_wifi)) => *prev_wifi && !is_wifi,
+                    };
+                    if replace {
+                        best_hw = Some((link_type, name, speed_mbps, is_wifi));
+                    }
+                } else if best_fallback.is_none() || (best_fallback.as_ref().is_some_and(|x| x.3) && !is_wifi) {
+                    best_fallback = Some((link_type, name, speed_mbps, is_wifi));
+                }
+            }
+
+            if best_hw.is_none() {
+                for row in rows {
+                    if row.OperStatus != IfOperStatusUp || row.Type == 24 || row.TunnelType != 0 {
+                        continue;
+                    }
+                    let alias = win_utils::from_wide_null(&row.Alias);
+                    let desc = win_utils::from_wide_null(&row.Description);
+                    let lower_a = alias.to_ascii_lowercase();
+                    let lower_d = desc.to_ascii_lowercase();
+                    if VIRTUAL_PATTERNS
+                        .iter()
+                        .any(|p| lower_a.contains(p) || lower_d.contains(p))
+                    {
+                        continue;
+                    }
+                    total_rx = total_rx.saturating_add(row.InOctets);
+                    total_tx = total_tx.saturating_add(row.OutOctets);
+                }
+            }
+
+            FreeMibTable(table as *const std::ffi::c_void);
+        }
+
+        let now = Instant::now();
+        let (rx_rate, tx_rate) = match self.last_at {
+            Some(prev) => {
+                let dt = now.saturating_duration_since(prev).as_secs_f64();
+                if dt > 0.05 && total_rx >= self.last_rx && total_tx >= self.last_tx {
+                    (
+                        ((total_rx - self.last_rx) as f64 / dt) as u64,
+                        ((total_tx - self.last_tx) as f64 / dt) as u64,
+                    )
+                } else {
+                    (0, 0)
+                }
+            }
+            None => (0, 0),
+        };
+        self.last_rx = total_rx;
+        self.last_tx = total_tx;
+        self.last_at = Some(now);
+
+        match best_hw.or(best_fallback) {
+            Some((link_type, adapter_name, link_speed_mbps, _)) => LiveNetworkMetrics {
+                link_type,
+                adapter_name,
+                rx_bytes_per_sec: rx_rate,
+                tx_bytes_per_sec: tx_rate,
+                link_speed_mbps,
+                ping_ms,
+            },
+            None => LiveNetworkMetrics {
+                link_type: "Hors ligne",
+                adapter_name: String::new(),
+                rx_bytes_per_sec: 0,
+                tx_bytes_per_sec: 0,
+                link_speed_mbps: 0,
+                ping_ms: None,
+            },
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn sample(&mut self, ping_ms: Option<f64>) -> LiveNetworkMetrics {
+        LiveNetworkMetrics {
+            link_type: "",
+            ping_ms,
+            ..LiveNetworkMetrics::default()
+        }
+    }
 }
 
 /// Compteurs des actions réellement effectuées lors de l'activation.
@@ -288,6 +499,7 @@ pub fn capture_metrics() -> SystemMetrics {
         cpu_percent,
         vram_used_mb,
         vram_source,
+        net: LiveNetworkMetrics::default(),
     }
 }
 
@@ -449,5 +661,17 @@ mod tests {
         );
         assert_eq!(parse_nvidia_smi_vram_mb(""), None);
         assert_eq!(parse_nvidia_smi_vram_mb("N/A, N/A\n"), None);
+    }
+
+    #[test]
+    fn formats_network_rates_in_french() {
+        assert_eq!(format_rate_fr(0), "0 Ko/s");
+        assert_eq!(format_rate_fr(512), "1 Ko/s");
+        assert_eq!(format_rate_fr(340 * 1024), "340 Ko/s");
+        assert_eq!(format_rate_fr((2.4 * 1024.0 * 1024.0) as u64), "2.4 Mo/s");
+        assert_eq!(
+            format_rate_fr((1.12 * 1024.0 * 1024.0 * 1024.0) as u64),
+            "1.12 Go/s"
+        );
     }
 }

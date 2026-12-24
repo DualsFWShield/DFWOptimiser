@@ -35,8 +35,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
@@ -45,27 +45,28 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO,
+    NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
-    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
-    GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON,
-    SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    GetWindowLongPtrW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, LoadImageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetClassLongPtrW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GCLP_HICON,
+    GCLP_HICONSM, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 const WINDOW_CLASS: &str = "DFWOptimizerGuiClass";
+const APP_USER_MODEL_ID: &str = "DualsFWShield.DFWOptimizer.2";
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\dfw-optimizer-gui-instance";
 
 const WM_APP_STATE_UPDATED: u32 = WM_APP + 1;
@@ -282,10 +283,14 @@ impl HostState {
         };
         unsafe {
             if !big.is_null() {
+                SetClassLongPtrW(self.hwnd, GCLP_HICON, big as isize);
                 SendMessageW(self.hwnd, WM_SETICON, ICON_BIG as WPARAM, big as LPARAM);
             }
             if !small.is_null() {
+                SetClassLongPtrW(self.hwnd, GCLP_HICONSM, small as isize);
                 SendMessageW(self.hwnd, WM_SETICON, ICON_SMALL as WPARAM, small as LPARAM);
+                // ICON_SMALL2 (2) garantit l'icône la plus nette sur barre des tâches Windows 11
+                SendMessageW(self.hwnd, WM_SETICON, 2, small as LPARAM);
             }
         }
     }
@@ -585,6 +590,7 @@ impl HostState {
 
     fn show_and_focus(&mut self) {
         self.surface_exposed = true;
+        self.apply_window_icons(self.tray_active_state);
         unsafe {
             ShowWindow(self.hwnd, SW_RESTORE);
             SetForegroundWindow(self.hwnd);
@@ -991,6 +997,11 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+        // AppUserModelID explicite : force la barre des tâches Windows 11 à utiliser les icônes
+        // en direct (cyan veille / vert actif) plutôt que le cache figé d'un ancien raccourci .lnk.
+        let app_id = to_wide_null(APP_USER_MODEL_ID);
+        let _ = SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
+
         // Single-instance guard
         let mutex_name = to_wide_null(SINGLE_INSTANCE_MUTEX);
         let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
@@ -1007,15 +1018,16 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
             return Ok(());
         }
 
+        let init_dpi = GetDpiForSystem().max(96);
         let hinstance = GetModuleHandleW(null());
         let class_name = to_wide_null(WINDOW_CLASS);
         let title = to_wide_null("DFWOptimizer");
-        let big_size = GetSystemMetrics(SM_CXICON)
-            .max(GetSystemMetrics(SM_CYICON))
-            .max(32);
-        let small_size = GetSystemMetrics(SM_CXSMICON)
-            .max(GetSystemMetrics(SM_CYSMICON))
-            .max(16);
+        let big_size = GetSystemMetricsForDpi(SM_CXICON, init_dpi)
+            .max(GetSystemMetricsForDpi(SM_CYICON, init_dpi))
+            .max(48);
+        let small_size = GetSystemMetricsForDpi(SM_CXSMICON, init_dpi)
+            .max(GetSystemMetricsForDpi(SM_CYSMICON, init_dpi))
+            .max(20);
 
         let icon_idle_big = load_app_icon(hinstance, big_size, false);
         let icon_idle_small = load_app_icon(hinstance, small_size, false);
@@ -1038,7 +1050,6 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
         };
         RegisterClassExW(&wc);
 
-        let init_dpi = GetDpiForSystem().max(96);
         let mut wr = RECT {
             left: 0,
             top: 0,
@@ -1137,6 +1148,7 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
 
         if !opts.start_minimized {
             ShowWindow(hwnd, SW_SHOW);
+            (*raw_ptr).apply_window_icons(false);
         }
 
         let mut msg: MSG = std::mem::zeroed();
