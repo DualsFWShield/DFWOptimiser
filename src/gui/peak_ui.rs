@@ -151,6 +151,8 @@ pub struct PeakApp {
     new_whitelist: String,
     new_mem_exclusion: String,
     new_relaunch_exclusion: String,
+    new_game_wl_game: String,
+    new_game_wl_process: String,
     pinned_order: Vec<String>,
     last_displayed_apps: Vec<AnalyzedApp>,
     pending_resort: bool,
@@ -188,6 +190,8 @@ impl PeakApp {
             new_whitelist: String::new(),
             new_mem_exclusion: String::new(),
             new_relaunch_exclusion: String::new(),
+            new_game_wl_game: String::new(),
+            new_game_wl_process: String::new(),
             pinned_order: Vec::new(),
             last_displayed_apps: Vec::new(),
             pending_resort: true,
@@ -851,7 +855,7 @@ impl PeakApp {
                 r2.rect,
                 "cmd_act",
                 "Activer le mode jeu",
-                "Ferme proprement les apps armées, arrête les services cochés, bascule le plan d'alimentation et nettoie la RAM.",
+                "Ferme proprement les apps armées, arrête les services cochés, bascule le plan d'alimentation, optimise la RAM, la VRAM et le réseau (sans nettoyer le disque).",
             ));
 
             let r3 = Button::new("Restaurer")
@@ -970,40 +974,58 @@ impl PeakApp {
         let theme = ui.theme().clone();
         let inner = panel.shrink(16.0);
 
-        // Carte héros : état + gros bouton « Optimiser »
-        let hero_h = 156.0;
+        // Carte héros : état + deux gros boutons (« Activer le mode jeu » et « Optimiser »)
+        let hero_h = 168.0;
         let hero_r = Rect::new(inner.x, inner.y, inner.w, hero_h);
         ui.fill(hero_r, 14.0, theme.surface_alt);
         ui.stroke(hero_r, 14.0, 1.0, theme.border);
 
-        let btn_w = (hero_r.w * 0.34).clamp(190.0, 300.0);
-        let btn_r = Rect::new(
-            hero_r.right() - btn_w - 20.0,
-            hero_r.center().y - 25.0,
-            btn_w,
-            50.0,
-        );
-        let btn_resp = ui.at(btn_r, |ui| {
-            Button::new("Optimiser")
+        let btn_w = (hero_r.w * 0.32).clamp(230.0, 320.0);
+        let btn_x = hero_r.right() - btn_w - 20.0;
+        let btn_game_r = Rect::new(btn_x, hero_r.y + 26.0, btn_w, 50.0);
+        let btn_opt_r = Rect::new(btn_x, btn_game_r.bottom() + 12.0, btn_w, 50.0);
+
+        let game_resp = ui.at(btn_game_r, |ui| {
+            Button::new("Activer le mode jeu")
                 .large()
                 .shine()
                 .pill()
+                .icon(Icon::Play)
+                .full_width()
+                .show(ui)
+        });
+        if game_resp.clicked {
+            actions.push(UiAction::Command(WorkerCommand::ActivateNow));
+        }
+        self.note_tip(
+            ui,
+            btn_game_r,
+            "dash_game_mode",
+            "Activer le mode jeu",
+            "Ferme les apps armées, arrête les services cochés, passe en Performances élevées, optimise la RAM, la VRAM et le réseau. Le disque n'est pas nettoyé.",
+        );
+
+        let opt_resp = ui.at(btn_opt_r, |ui| {
+            Button::new("Optimiser")
+                .large()
+                .pill()
+                .secondary()
                 .icon(Icon::Bolt)
                 .full_width()
                 .show(ui)
         });
-        if btn_resp.clicked {
+        if opt_resp.clicked {
             actions.push(UiAction::Command(WorkerCommand::OptimizeAll));
         }
         self.note_tip(
             ui,
-            btn_r,
+            btn_opt_r,
             "dash_optimize",
-            "Optimiser en un clic",
-            "Ferme les apps armées, arrête les services cochés, passe en Performances élevées, purge la RAM et applique les optimisations réseau configurées.",
+            "Optimiser sans fermer d'application",
+            "Optimise la RAM, la VRAM, le processeur (services + alimentation), le réseau et nettoie le disque. Aucune application n'est fermée.",
         );
 
-        let text_w = (btn_r.x - hero_r.x - 40.0).max(160.0);
+        let text_w = (btn_x - hero_r.x - 36.0).max(150.0);
         let (st_label, st_tone) = if snap.active {
             ("Mode Jeu actif", Tone::Success)
         } else if snap.watching {
@@ -1013,7 +1035,7 @@ impl PeakApp {
         };
         let badge_w = measure(st_label, 12.0, Weight::Semibold) + 36.0;
         ui.at(
-            Rect::new(hero_r.x + 20.0, hero_r.y + 18.0, badge_w, 24.0),
+            Rect::new(hero_r.x + 20.0, hero_r.y + 16.0, badge_w, 24.0),
             |ui| {
                 Badge::new(st_label).tone(st_tone).dot().show(ui);
             },
@@ -1025,7 +1047,7 @@ impl PeakApp {
             "Prêt à optimiser votre PC"
         };
         ui.text_in(
-            Rect::new(hero_r.x + 20.0, hero_r.y + 50.0, text_w, 30.0),
+            Rect::new(hero_r.x + 20.0, hero_r.y + 46.0, text_w, 30.0),
             &ellipsize(title, 22.0, Weight::Semibold, text_w),
             22.0,
             Weight::Semibold,
@@ -1034,7 +1056,7 @@ impl PeakApp {
         );
         let game_line = format!("Détection : {}", snap.detected_game);
         ui.text_in(
-            Rect::new(hero_r.x + 20.0, hero_r.y + 84.0, text_w, 18.0),
+            Rect::new(hero_r.x + 20.0, hero_r.y + 80.0, text_w, 18.0),
             &ellipsize(&game_line, 12.5, Weight::Regular, text_w),
             12.5,
             Weight::Regular,
@@ -1051,64 +1073,96 @@ impl PeakApp {
             snap.config.relaunch_exclusions.len()
         );
         ui.text_in(
-            Rect::new(hero_r.x + 20.0, hero_r.y + 106.0, text_w, 18.0),
+            Rect::new(hero_r.x + 20.0, hero_r.y + 102.0, text_w, 18.0),
             &ellipsize(&relaunch_line, 12.0, Weight::Regular, text_w),
             12.0,
             Weight::Regular,
             theme.text_faint,
             Align::Left,
         );
+        let auto_line = format!(
+            "Mode jeu auto au lancement : {}",
+            if snap.config.auto_optimize_on_game_start {
+                "activé"
+            } else {
+                "désactivé (Paramètres)"
+            }
+        );
+        ui.text_in(
+            Rect::new(hero_r.x + 20.0, hero_r.y + 122.0, text_w, 18.0),
+            &ellipsize(&auto_line, 12.0, Weight::Regular, text_w),
+            12.0,
+            Weight::Regular,
+            theme.text_faint,
+            Align::Left,
+        );
 
-        // 3 cartes de synthèse compactes
+        // 4 cartes : statistiques cumulées « depuis le début » + RAM libre actuelle
         let cards_y = hero_r.bottom() + 12.0;
-        let gap = 12.0;
-        let cw = ((inner.w - gap * 2.0) / 3.0).max(120.0);
-        let cards_h = (inner.bottom() - cards_y).clamp(84.0, 104.0);
+        let gap = 10.0;
+        let cw = ((inner.w - gap * 3.0) / 4.0).max(118.0);
+        let cards_h = (inner.bottom() - cards_y - 26.0).clamp(88.0, 106.0);
+        let stats = &snap.lifetime_stats;
 
-        let apps_closed = snap.last_counts.processes_ram
-            + snap.last_counts.processes_cpu
-            + snap.last_counts.processes_gpu;
-        let apps_r = Rect::new(inner.x, cards_y, cw, cards_h);
+        let disk_r = Rect::new(inner.x, cards_y, cw, cards_h);
+        let disk_sub = match snap.disk_last_freed_bytes {
+            Some(v) if v > 0 => format!(
+                "Depuis le début • dernier : {}",
+                disk_cleaner::format_bytes(v)
+            ),
+            _ => "Depuis le début".to_string(),
+        };
+        self.paint_metric_card(
+            ui,
+            disk_r,
+            "STOCKAGE LIBÉRÉ",
+            &disk_cleaner::format_bytes(stats.disk_bytes_freed),
+            &disk_sub,
+            None,
+            if stats.disk_bytes_freed > 0 {
+                Tone::Success
+            } else {
+                Tone::Neutral
+            },
+        );
+
+        let ram_freed_txt = if stats.ram_mb_freed >= 1024 {
+            format!("{:.1} Go", stats.ram_mb_freed as f64 / 1024.0)
+        } else {
+            format!("{} Mo", stats.ram_mb_freed)
+        };
+        let ram_r = Rect::new(disk_r.right() + gap, cards_y, cw, cards_h);
+        self.paint_metric_card(
+            ui,
+            ram_r,
+            "RAM LIBÉRÉE",
+            &ram_freed_txt,
+            "Depuis le début",
+            None,
+            if stats.ram_mb_freed > 0 {
+                Tone::Success
+            } else {
+                Tone::Neutral
+            },
+        );
+
+        let apps_r = Rect::new(ram_r.right() + gap, cards_y, cw, cards_h);
         self.paint_metric_card(
             ui,
             apps_r,
-            "APPS FERMÉES (DERNIÈRE SESSION)",
-            &format!("{apps_closed}"),
-            &format!(
-                "{} service(s) arrêté(s)",
-                snap.last_counts.services_stopped
-            ),
+            "APPS FERMÉES",
+            &format!("{}", stats.apps_closed),
+            "Depuis le début",
             None,
-            if apps_closed > 0 { Tone::Success } else { Tone::Neutral },
-        );
-
-        let ram_freed_mb = snap
-            .last_memory_clean
-            .as_ref()
-            .map(|r| r.physical_freed_mb())
-            .or_else(|| snap.ram_freed_mb());
-        let (freed_txt, freed_tone) = match ram_freed_mb {
-            Some(v) if v > 0 => (format!("+{v} Mo"), Tone::Success),
-            Some(v) => (format!("{v} Mo"), Tone::Neutral),
-            None => ("—".to_string(), Tone::Neutral),
-        };
-        let freed_sub = match &snap.last_memory_clean {
-            Some(rep) => rep.reason.clone(),
-            None => "Aucun nettoyage encore".to_string(),
-        };
-        let freed_r = Rect::new(apps_r.right() + gap, cards_y, cw, cards_h);
-        self.paint_metric_card(
-            ui,
-            freed_r,
-            "RAM LIBÉRÉE",
-            &freed_txt,
-            &freed_sub,
-            None,
-            freed_tone,
+            if stats.apps_closed > 0 {
+                Tone::Success
+            } else {
+                Tone::Neutral
+            },
         );
 
         let free_pct = 100u32.saturating_sub(snap.metrics.ram_load_percent as u32);
-        let free_r = Rect::new(freed_r.right() + gap, cards_y, cw, cards_h);
+        let free_r = Rect::new(apps_r.right() + gap, cards_y, cw, cards_h);
         self.paint_metric_card(
             ui,
             free_r,
@@ -1122,7 +1176,7 @@ impl PeakApp {
             if free_pct < 20 { Tone::Warning } else { Tone::Accent },
         );
 
-        let hint = "Activer / Restaurer / Nettoyer RAM / Dry-Run et les exclusions de relance sont dans l'onglet Paramètres.";
+        let hint = "« Activer le mode jeu » ferme les apps armées et applique tout sauf le disque. « Optimiser » applique tout (RAM, CPU, VRAM, réseau, disque) sans fermer d'application.";
         if inner.bottom() > cards_y + cards_h + 12.0 {
             ui.text_in(
                 Rect::new(inner.x, cards_y + cards_h + 10.0, inner.w, 18.0),
@@ -3050,6 +3104,113 @@ impl PeakApp {
                     self.draw_command_bar(ui, snap, area, actions);
                 });
 
+                // Optimisation automatique au lancement d'un jeu
+                ui.card(|ui| {
+                    ui.paragraph(
+                        "Optimisation automatique au lancement d'un jeu",
+                        14.0,
+                        Weight::Semibold,
+                        theme.text,
+                        Align::Left,
+                    );
+                    let mut auto_opt = snap.config.auto_optimize_on_game_start;
+                    let r = Toggle::new(&mut auto_opt)
+                        .label("Activer le mode jeu automatiquement")
+                        .spread()
+                        .show(ui);
+                    if r.changed {
+                        actions.push(UiAction::Command(
+                            WorkerCommand::ToggleAutoOptimizeOnGameStart,
+                        ));
+                    }
+                    ui.caption(
+                        "Quand la surveillance détecte un jeu, ferme les apps armées et applique services, alimentation, RAM, VRAM et réseau. Le disque n'est pas nettoyé.",
+                    );
+                });
+
+                // Whitelist d'applications par jeu
+                ui.card(|ui| {
+                    ui.paragraph(
+                        "Whitelist par jeu",
+                        14.0,
+                        Weight::Semibold,
+                        theme.text,
+                        Align::Left,
+                    );
+                    ui.caption(
+                        "Applications à ne pas fermer uniquement quand le jeu indiqué est détecté (ex. Blitz + Spotify pour League of Legends.exe ; Medal, Overwolf et Valorant Tracker pour VALORANT-Win64-Shipping.exe). Hors de ce jeu, ces apps rejoignent les règles normales.",
+                    );
+                    let input_w = ((ui.available_width() - 104.0) / 2.0).max(90.0);
+                    let mut add_submitted = false;
+                    ui.row(|ui| {
+                        let tf_game = TextField::new(&mut self.new_game_wl_game)
+                            .placeholder("Jeu (ex: League of Legends.exe)")
+                            .width(input_w)
+                            .show(ui);
+                        add_submitted |= tf_game.clicked;
+                        let tf_proc = TextField::new(&mut self.new_game_wl_process)
+                            .placeholder("App (ex: Spotify.exe)")
+                            .width(input_w)
+                            .show(ui);
+                        add_submitted |= tf_proc.clicked;
+                        if Button::new("Ajouter").small().show(ui).clicked {
+                            add_submitted = true;
+                        }
+                    });
+                    if add_submitted
+                        && !self.new_game_wl_game.trim().is_empty()
+                        && !self.new_game_wl_process.trim().is_empty()
+                    {
+                        let game = self.new_game_wl_game.trim().to_string();
+                        let process = self.new_game_wl_process.trim().to_string();
+                        self.new_game_wl_game.clear();
+                        self.new_game_wl_process.clear();
+                        actions.push(UiAction::Command(WorkerCommand::AddGameWhitelist {
+                            game,
+                            process,
+                        }));
+                    }
+
+                    if snap.config.game_whitelists.is_empty() {
+                        ui.caption(
+                            "Aucune whitelist par jeu : toutes les apps suivent les règles générales.",
+                        );
+                    } else {
+                        for entry in &snap.config.game_whitelists {
+                            ui.paragraph(
+                                &entry.game,
+                                13.0,
+                                Weight::Semibold,
+                                theme.text_dim,
+                                Align::Left,
+                            );
+                            for proc_name in &entry.processes {
+                                ui.keyed(format!("gamewl:{}:{}", entry.game, proc_name), |ui| {
+                                    let label_w = (ui.available_width() - 40.0).max(80.0);
+                                    ui.row(|ui| {
+                                        ui.column(label_w, |ui| {
+                                            ui.label(proc_name);
+                                        });
+                                        if IconButton::new(Icon::Close)
+                                            .style(ButtonStyle::Danger)
+                                            .size(28.0)
+                                            .show(ui)
+                                            .clicked
+                                        {
+                                            actions.push(UiAction::Command(
+                                                WorkerCommand::RemoveGameWhitelist {
+                                                    game: entry.game.clone(),
+                                                    process: proc_name.clone(),
+                                                },
+                                            ));
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                    }
+                });
+
                 // Relance automatique de fin de session
                 ui.card(|ui| {
                     ui.paragraph(
@@ -3534,6 +3695,11 @@ mod tests {
             disk_source_summary: "Winapp2.ini (4128) · Winsys2.ini (11)".to_string(),
             disk_reclaimable_bytes: 482_344_960,
             disk_last_freed_bytes: None,
+            lifetime_stats: crate::state::LifetimeStats {
+                disk_bytes_freed: 12_884_901_888,
+                ram_mb_freed: 18_432,
+                apps_closed: 214,
+            },
             net_busy: false,
             net_active: false,
             net_status: "Score 96/100 (Excellent) • Ethernet recommandé • MTU : 1500 o".to_string(),

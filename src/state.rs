@@ -208,6 +208,63 @@ pub fn load(path: &Path) -> Result<Option<SessionState>, String> {
     Ok(Some(state))
 }
 
+/// Statistiques cumulées affichées sur le dashboard (« depuis le début »).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LifetimeStats {
+    pub disk_bytes_freed: u64,
+    pub ram_mb_freed: u64,
+    pub apps_closed: u64,
+}
+
+/// Charge les statistiques cumulées (valeurs par défaut si le fichier est absent ou corrompu).
+pub fn load_lifetime(path: &Path) -> LifetimeStats {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .unwrap_or_default()
+}
+
+/// Écrit les statistiques cumulées de manière atomique (fichier temporaire + `sync_all` + `rename`).
+pub fn save_lifetime_atomic(path: &Path, stats: &LifetimeStats) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Impossible de créer le dossier '{}' : {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let json = serde_json::to_string_pretty(stats)
+        .map_err(|e| format!("Erreur de sérialisation des statistiques : {e}"))?;
+    let tmp_path = temp_path_for(path);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Impossible d'écrire le fichier temporaire '{}' : {e}",
+            tmp_path.display()
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Impossible de renommer '{}' vers '{}' : {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Supprime `state.json` s'il existe.
 pub fn remove_if_exists(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {

@@ -150,6 +150,37 @@ fn match_allowed_rule<'a>(
         .find(|rule| rule.enabled && safety::normalize_process_name(&rule.name) == normalized)
 }
 
+/// Détermine la whitelist d'applications propre au jeu actuellement détecté.
+///
+/// Retourne `(nom du jeu détecté, noms normalisés des processus à préserver)`. La whitelist
+/// n'est active que si un processus en cours correspond (nom normalisé) au champ `game`
+/// d'une entrée de `config.game_whitelists`.
+pub fn active_game_whitelist(
+    config: &Config,
+    running: &[RunningProcess],
+) -> (Option<String>, HashSet<String>) {
+    for proc_info in running {
+        let norm = safety::normalize_process_name(&proc_info.name);
+        if norm.is_empty() {
+            continue;
+        }
+        if let Some(entry) = config
+            .game_whitelists
+            .iter()
+            .find(|e| safety::normalize_process_name(&e.game) == norm)
+        {
+            let processes = entry
+                .processes
+                .iter()
+                .map(|p| safety::normalize_process_name(p))
+                .filter(|p| !p.is_empty())
+                .collect();
+            return (Some(proc_info.name.clone()), processes);
+        }
+    }
+    (None, HashSet::new())
+}
+
 /// Indique si une application figure dans la liste « Ne pas relancer » des paramètres.
 pub fn is_relaunch_excluded(process_name: &str, config: &Config) -> bool {
     let target = safety::normalize_process_name(process_name);
@@ -915,7 +946,18 @@ pub fn simulate_dry_run(config: &Config, verbose: bool) -> DryRunReport {
 
     if let Ok(processes) = detect::enumerate_processes() {
         let mut seen_wl = HashSet::new();
+        let (_game_wl_name, game_wl_processes) = active_game_whitelist(config, &processes);
         for proc_info in processes {
+            let norm = safety::normalize_process_name(&proc_info.name);
+            if game_wl_processes.contains(&norm) {
+                let has_enabled_rule = config.kill_processes.iter().any(|r| {
+                    r.enabled && safety::normalize_process_name(&r.name) == norm
+                });
+                if has_enabled_rule && seen_wl.insert(norm) {
+                    report.whitelisted_processes.push(proc_info.name);
+                }
+                continue;
+            }
             if safety::is_whitelisted_process(&proc_info.name, &config.whitelist_processes) {
                 let norm = safety::normalize_process_name(&proc_info.name);
                 let has_enabled_rule = config.kill_processes.iter().any(|r| {
@@ -997,18 +1039,16 @@ pub fn simulate_dry_run(config: &Config, verbose: bool) -> DryRunReport {
     report
 }
 
-/// Applique les optimisations configurées et persiste `state.json` de manière atomique
-/// AVANT toute modification système (services / plan d'alimentation).
-pub fn apply_optimization(
+/// Phase de fermeture des applications armées : snapshot des apps ouvertes, préparation
+/// des relances, sauvegarde atomique puis fermeture propre par groupe.
+fn run_close_phase(
     config: &Config,
     state_path: &Path,
-    reason: &str,
     verbose: bool,
-) -> Result<ActivationSummary, String> {
-    let mut summary = ActivationSummary::default();
-    let mut session = SessionState::new(reason);
-    let elevated = win_utils::is_elevated();
-
+    summary: &mut ActivationSummary,
+    session: &mut SessionState,
+    matched_services: &mut Vec<String>,
+) -> Result<(), String> {
     // 1. Snapshot AVANT fermeture : toutes les applications de bureau actuellement ouvertes.
     // Seules celles effectivement fermées ci-dessous seront enregistrées pour relance.
     let running = detect::enumerate_processes().unwrap_or_default();
@@ -1020,13 +1060,27 @@ pub fn apply_optimization(
     let service_pid_map = map_own_process_service_pids();
     let mut grouped_procs: HashMap<String, Vec<&RunningProcess>> = HashMap::new();
     let mut grouped_rules: HashMap<String, &ProcessRule> = HashMap::new();
+    // Whitelist conditionnée au jeu détecté (ex. Blitz + Spotify préservés seulement pour LoL).
+    let (game_wl_name, game_wl_processes) = active_game_whitelist(config, &running);
+    let mut game_wl_preserved: HashSet<String> = HashSet::new();
 
     for proc_info in &running {
         if let Some(rule) = match_allowed_rule(&proc_info.name, proc_info.pid, config) {
             let norm = safety::normalize_process_name(&proc_info.name);
+            if game_wl_processes.contains(&norm) {
+                game_wl_preserved.insert(norm);
+                continue;
+            }
             grouped_rules.entry(norm.clone()).or_insert(rule);
             grouped_procs.entry(norm).or_default().push(proc_info);
         }
+    }
+    if !game_wl_preserved.is_empty() {
+        let game_label = game_wl_name.as_deref().unwrap_or("jeu détecté");
+        summary.notes.push(format!(
+            "[WHITELIST JEU] {} application(s) préservée(s) pour {game_label}.",
+            game_wl_preserved.len()
+        ));
     }
 
     let all_group_pids: HashSet<u32> = grouped_procs
@@ -1036,7 +1090,6 @@ pub fn apply_optimization(
     let visible_pids = collect_visible_main_window_pids(Some(&all_group_pids));
 
     let mut groups: Vec<TargetGroup<'_>> = Vec::with_capacity(grouped_procs.len());
-    let mut matched_services: Vec<String> = Vec::new();
     let mut non_relaunch_rules: HashSet<String> = HashSet::new();
 
     for (norm_name, procs) in grouped_procs {
@@ -1159,7 +1212,7 @@ pub fn apply_optimization(
     }
 
     // Sauvegarde atomique initiale AVANT toute action destructive/système
-    state::save_atomic(state_path, &session)?;
+    state::save_atomic(state_path, session)?;
 
     // 2. Fermeture propre par groupe (fenêtres visibles d'abord, puis tray/orphelins/force)
     let (closed_groups, closed_pids, close_notes) =
@@ -1190,7 +1243,40 @@ pub fn apply_optimization(
         .retain(|entry| closed_groups.contains(&safety::normalize_process_name(&entry.name)));
     if session.relaunch_processes.len() != before_relaunch_len {
         session.touch();
-        state::save_atomic(state_path, &session)?;
+        state::save_atomic(state_path, session)?;
+    }
+
+    Ok(())
+}
+
+/// Applique les optimisations configurées et persiste `state.json` de manière atomique
+/// AVANT toute modification système (services / plan d'alimentation).
+pub fn apply_optimization(
+    config: &Config,
+    state_path: &Path,
+    reason: &str,
+    verbose: bool,
+) -> Result<ActivationSummary, String> {
+    apply_optimization_with_options(config, state_path, reason, verbose, true)
+}
+
+/// Comme [`apply_optimization`], mais permet de ne fermer aucune application
+/// (`close_apps = false`) tout en appliquant services, plan d'alimentation, RAM,
+/// VRAM et réseau. Utilisé par le bouton « Optimiser » du dashboard.
+pub fn apply_optimization_with_options(
+    config: &Config,
+    state_path: &Path,
+    reason: &str,
+    verbose: bool,
+    close_apps: bool,
+) -> Result<ActivationSummary, String> {
+    let mut summary = ActivationSummary::default();
+    let mut session = SessionState::new(reason);
+    let elevated = win_utils::is_elevated();
+    let mut matched_services: Vec<String> = Vec::new();
+
+    if close_apps {
+        run_close_phase(config, state_path, verbose, &mut summary, &mut session, &mut matched_services)?;
     }
 
     // 3. Services et plan d'alimentation (privilèges administrateur requis)
@@ -1340,6 +1426,24 @@ pub fn apply_optimization(
         }
     }
 
+    // 4b. Optimisation VRAM : trim du working set des applications GPU d'arrière-plan
+    //     (les apps restent ouvertes ; libère la mémoire système adossée aux allocations GPU).
+    if elevated {
+        match memory_cleaner::trim_background_gpu_processes(config) {
+            Ok(n) if n > 0 => summary.notes.push(format!(
+                "[VRAM] Working set libéré pour {n} processus GPU d'arrière-plan."
+            )),
+            Ok(_) => summary
+                .notes
+                .push("[VRAM] Aucun processus GPU d'arrière-plan à optimiser.".to_string()),
+            Err(e) => summary.notes.push(format!("[VRAM] Trim ignoré : {e}")),
+        }
+    } else {
+        summary
+            .notes
+            .push("Optimisation VRAM ignorée (droits administrateur requis).".to_string());
+    }
+
     // 5. Optimisations réseau (si activées au lancement du jeu)
     if config.network.optimize_on_game_start {
         if elevated {
@@ -1486,6 +1590,62 @@ mod tests {
         assert!(match_allowed_rule("Widgets.exe", 99999, &cfg).is_none());
         assert!(match_allowed_rule("WIDGETS.EXE", 99999, &cfg).is_none());
         assert!(match_allowed_rule("WidgetService.exe", 99999, &cfg).is_some());
+    }
+
+    #[test]
+    fn active_game_whitelist_matches_running_game_only() {
+        let mut cfg = Config::default();
+        cfg.game_whitelists.push(crate::config::GameWhitelist {
+            game: "League of Legends.exe".to_string(),
+            processes: vec!["Blitz.exe".to_string(), "Spotify.exe".to_string()],
+        });
+        cfg.game_whitelists.push(crate::config::GameWhitelist {
+            game: "VALORANT-Win64-Shipping.exe".to_string(),
+            processes: vec!["Medal.exe".to_string(), "Overwolf.exe".to_string()],
+        });
+
+        // Aucun jeu en cours : aucune whitelist par jeu active.
+        let other_running = vec![RunningProcess {
+            pid: 10,
+            parent_pid: 1,
+            name: "notepad.exe".to_string(),
+        }];
+        let (game, procs) = active_game_whitelist(&cfg, &other_running);
+        assert!(game.is_none());
+        assert!(procs.is_empty());
+
+        // LoL détecté (casse ignorée) : seules les apps de LoL sont préservées.
+        let lol_running = vec![
+            RunningProcess {
+                pid: 20,
+                parent_pid: 1,
+                name: "LEAGUE OF LEGENDS.EXE".to_string(),
+            },
+            RunningProcess {
+                pid: 21,
+                parent_pid: 1,
+                name: "Blitz.exe".to_string(),
+            },
+        ];
+        let (game, procs) = active_game_whitelist(&cfg, &lol_running);
+        assert_eq!(game.as_deref(), Some("LEAGUE OF LEGENDS.EXE"));
+        assert!(procs.contains("blitz"));
+        assert!(procs.contains("spotify"));
+        assert!(!procs.contains("medal"));
+        assert!(!procs.contains("overwolf"));
+
+        // Valorant détecté : les apps Valorant, pas celles de LoL.
+        let valo_running = vec![RunningProcess {
+            pid: 30,
+            parent_pid: 1,
+            name: "VALORANT-Win64-Shipping.exe".to_string(),
+        }];
+        let (game, procs) = active_game_whitelist(&cfg, &valo_running);
+        assert_eq!(game.as_deref(), Some("VALORANT-Win64-Shipping.exe"));
+        assert!(procs.contains("medal"));
+        assert!(procs.contains("overwolf"));
+        assert!(!procs.contains("blitz"));
+        assert!(!procs.contains("spotify"));
     }
 
     #[test]

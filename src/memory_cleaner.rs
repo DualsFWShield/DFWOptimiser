@@ -870,6 +870,58 @@ mod win_impl {
         }
     }
 
+    /// Optimisation VRAM best-effort : vide le working set des applications GPU
+    /// d'arrière-plan (règles `kill_processes` de catégorie `gpu`) sans fermer aucune app.
+    /// Les jeux, la whitelist, les exclusions mémoire et les processus protégés sont ignorés.
+    pub fn trim_background_gpu_processes(config: &Config) -> Result<usize, String> {
+        let targets: HashSet<String> = config
+            .kill_processes
+            .iter()
+            .filter(|r| r.category == crate::config::ResourceCategory::Gpu)
+            .map(|r| safety::normalize_process_name(&r.name))
+            .filter(|n| !n.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let exclusions = build_working_set_exclusions(config);
+        let _ = enable_privilege(SE_DEBUG_PRIVILEGE);
+        let self_pid = unsafe { GetCurrentProcessId() };
+        let processes = detect::enumerate_processes()?;
+        let mut trimmed = 0usize;
+        for proc_info in processes {
+            if proc_info.pid <= 4 || proc_info.pid == self_pid {
+                continue;
+            }
+            let norm = safety::normalize_process_name(&proc_info.name);
+            if !targets.contains(&norm) {
+                continue;
+            }
+            if safety::is_process_denied(&proc_info.name)
+                || detect::is_known_game_process(&proc_info.name)
+                || exclusions.contains(&norm)
+                || win_utils::query_process_session_id(proc_info.pid) == Some(0)
+            {
+                continue;
+            }
+            unsafe {
+                let handle = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+                    0,
+                    proc_info.pid,
+                );
+                if handle.is_null() {
+                    continue;
+                }
+                if K32EmptyWorkingSet(handle) != 0 {
+                    trimmed += 1;
+                }
+                CloseHandle(handle);
+            }
+        }
+        Ok(trimmed)
+    }
+
     pub fn clean_area(
         area: MemoryArea,
         exclusions: &HashSet<String>,
@@ -905,6 +957,10 @@ mod stub_impl {
         Err("Privilèges Windows indisponibles sur cette plateforme".to_string())
     }
 
+    pub fn trim_background_gpu_processes(_config: &Config) -> Result<usize, String> {
+        Err("Optimisation VRAM disponible uniquement sous Windows".to_string())
+    }
+
     pub fn clean_area(
         _area: MemoryArea,
         _exclusions: &HashSet<String>,
@@ -916,10 +972,10 @@ mod stub_impl {
 }
 
 #[cfg(windows)]
-pub use win_impl::enable_privilege;
+pub use win_impl::{enable_privilege, trim_background_gpu_processes};
 
 #[cfg(not(windows))]
-pub use stub_impl::enable_privilege;
+pub use stub_impl::{enable_privilege, trim_background_gpu_processes};
 
 /// Construit la sélection de zones **100 % noyau** pour l'anti-stutter pendant le jeu
 /// (zéro `OpenProcess`, zéro blocage disque).

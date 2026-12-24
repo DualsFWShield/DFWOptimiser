@@ -54,6 +54,16 @@ pub struct ServiceRule {
     pub note: String,
 }
 
+/// Liste d'applications à ne pas fermer lorsqu'un jeu précis est en cours d'exécution.
+/// `game` est le nom du processus du jeu (ex. `League of Legends.exe`) ; `processes`
+/// contient les noms d'applications à préserver uniquement pour ce jeu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameWhitelist {
+    pub game: String,
+    #[serde(default)]
+    pub processes: Vec<String>,
+}
+
 /// Configuration complète de `DFWOptimizer`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -71,6 +81,9 @@ pub struct Config {
     pub detect_known_games: bool,
     #[serde(default = "default_true")]
     pub detect_fullscreen_d3d: bool,
+    /// Active automatiquement le mode jeu (fermeture des apps + optimisations) à la détection d'un jeu.
+    #[serde(default = "default_true")]
+    pub auto_optimize_on_game_start: bool,
     #[serde(default = "default_true")]
     pub manage_power_plan: bool,
     #[serde(default = "default_power_plan_guid")]
@@ -84,6 +97,9 @@ pub struct Config {
     pub kill_processes: Vec<ProcessRule>,
     #[serde(default)]
     pub whitelist_processes: Vec<String>,
+    /// Whitelists d'applications conditionnées à la détection d'un jeu précis.
+    #[serde(default)]
+    pub game_whitelists: Vec<GameWhitelist>,
     #[serde(default)]
     pub stop_services: Vec<ServiceRule>,
     #[serde(default)]
@@ -126,6 +142,7 @@ impl Default for Config {
             watch_processes: default_watch_processes(),
             detect_known_games: true,
             detect_fullscreen_d3d: true,
+            auto_optimize_on_game_start: true,
             manage_power_plan: true,
             game_power_plan_guid: default_power_plan_guid(),
             relaunch_all_closed_apps: true,
@@ -239,6 +256,7 @@ impl Default for Config {
                 },
             ],
             whitelist_processes: Vec::new(),
+            game_whitelists: Vec::new(),
             stop_services: vec![
                 ServiceRule {
                     name: "DiagTrack".to_string(),
@@ -338,6 +356,20 @@ impl Config {
         for excluded in &self.relaunch_exclusions {
             if excluded.trim().is_empty() {
                 errors.push("relaunch_exclusions contient une entrée vide.".to_string());
+            }
+        }
+
+        for entry in &self.game_whitelists {
+            if entry.game.trim().is_empty() {
+                errors.push("game_whitelists contient une entrée avec un jeu vide.".to_string());
+            }
+            for proc in &entry.processes {
+                if proc.trim().is_empty() {
+                    errors.push(format!(
+                        "game_whitelists[{}] contient un processus vide.",
+                        entry.game
+                    ));
+                }
             }
         }
 
@@ -663,6 +695,7 @@ mod tests {
         let parsed: Config = serde_json::from_str(legacy_json).unwrap();
         assert!(parsed.whitelist_processes.is_empty());
         assert!(parsed.relaunch_exclusions.is_empty());
+        assert!(parsed.game_whitelists.is_empty());
         assert!(parsed.detect_known_games);
         assert!(parsed.detect_fullscreen_d3d);
         assert!(parsed.memory_cleaner.clean_on_game_start);
@@ -673,6 +706,42 @@ mod tests {
         invalid.whitelist_processes.push("   ".to_string());
         let errs = invalid.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("whitelist_processes")));
+    }
+
+    #[test]
+    fn game_whitelists_roundtrip_and_validate() {
+        let mut cfg = Config::default();
+        assert!(cfg.validate().is_ok());
+        cfg.game_whitelists.push(GameWhitelist {
+            game: "League of Legends.exe".to_string(),
+            processes: vec!["Blitz.exe".to_string(), "Spotify.exe".to_string()],
+        });
+        cfg.game_whitelists.push(GameWhitelist {
+            game: "VALORANT-Win64-Shipping.exe".to_string(),
+            processes: vec![
+                "Medal.exe".to_string(),
+                "Overwolf.exe".to_string(),
+                "RiotClientServices.exe".to_string(),
+            ],
+        });
+        assert!(cfg.validate().is_ok());
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.game_whitelists, cfg.game_whitelists);
+
+        let mut invalid = Config::default();
+        invalid.game_whitelists.push(GameWhitelist {
+            game: "  ".to_string(),
+            processes: vec!["Blitz.exe".to_string()],
+        });
+        invalid.game_whitelists.push(GameWhitelist {
+            game: "League of Legends.exe".to_string(),
+            processes: vec!["  ".to_string()],
+        });
+        let errs = invalid.validate().unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("jeu vide")));
+        assert!(errs.iter().any(|e| e.contains("processus vide")));
     }
 
     #[test]
