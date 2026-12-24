@@ -1160,7 +1160,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "gamemode_rs_disk_test_{}_{nanos}",
+            "dfw_optimizer_disk_test_{}_{nanos}",
             std::process::id()
         ));
         let sub = root.join("sub");

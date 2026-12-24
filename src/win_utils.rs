@@ -76,6 +76,54 @@ pub fn hide_console_window() {
 #[cfg(not(windows))]
 pub fn hide_console_window() {}
 
+/// Retourne l'ID de session Windows d'un PID (0 = services système, >= 1 = bureau interactif).
+#[cfg(windows)]
+pub fn query_process_session_id(pid: u32) -> Option<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+
+    let mut session_id: u32 = 0;
+    let ok = unsafe { ProcessIdToSessionId(pid, &mut session_id) };
+    if ok != 0 {
+        Some(session_id)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_process_session_id(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// Inspecte l'en-tête PE d'un exécutable et retourne `true` si son sous-système est
+/// `IMAGE_SUBSYSTEM_WINDOWS_CUI` (3 = application console CLI).
+pub fn is_console_subsystem_exe(exe_path: &str) -> bool {
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = File::open(exe_path) else {
+        return false;
+    };
+    let mut dos = [0u8; 64];
+    if file.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let e_lfanew = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if file.seek(SeekFrom::Start(e_lfanew)).is_err() {
+        return false;
+    }
+    let mut pe = [0u8; 94];
+    if file.read_exact(&mut pe).is_err() || &pe[0..4] != b"PE\0\0" {
+        return false;
+    }
+    let magic = u16::from_le_bytes([pe[24], pe[25]]);
+    if magic != 0x010B && magic != 0x020B {
+        return false;
+    }
+    let subsystem = u16::from_le_bytes([pe[92], pe[93]]);
+    subsystem == 3
+}
+
 /// Interroge l'identifiant d'application Microsoft Store / MSIX (`AUMID`) d'un PID.
 #[cfg(windows)]
 pub fn query_process_aumid(pid: u32) -> Option<String> {
@@ -200,7 +248,8 @@ fn spawn_deelevated_via_shell(
         GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
     };
 
-    // Best-effort privilege utile pour certaines configurations Windows
+    // Best-effort privileges utiles pour certaines configurations Windows
+    let _ = crate::memory_cleaner::enable_privilege("SeImpersonatePrivilege");
     let _ = crate::memory_cleaner::enable_privilege("SeIncreaseQuotaPrivilege");
 
     unsafe {
@@ -298,6 +347,96 @@ fn spawn_deelevated_via_shell(
     }
 }
 
+#[cfg(windows)]
+fn activate_app_by_aumid(aumid: &str) -> Result<u32, String> {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use windows_sys::core::{GUID, HRESULT};
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    };
+
+    const CLSID_APPLICATION_ACTIVATION_MANAGER: GUID = GUID {
+        data1: 0x45BA_127D,
+        data2: 0x10A8,
+        data3: 0x46EA,
+        data4: [0x8A, 0xB7, 0x56, 0xEA, 0x90, 0x78, 0x94, 0x3C],
+    };
+    const IID_IAPPLICATION_ACTIVATION_MANAGER: GUID = GUID {
+        data1: 0x2E94_1141,
+        data2: 0x7F97,
+        data3: 0x4756,
+        data4: [0xBA, 0x1D, 0x9D, 0xEC, 0xDE, 0x89, 0x4A, 0x3D],
+    };
+
+    #[repr(C)]
+    struct IApplicationActivationManagerVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        activate_application: unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            *const u16,
+            u32,
+            *mut u32,
+        ) -> HRESULT,
+    }
+
+    let id = aumid.trim().to_string();
+    if id.is_empty() {
+        return Err("AUMID vide".to_string());
+    }
+
+    std::thread::Builder::new()
+        .name("dfw-optimizer-aumid".to_string())
+        .spawn(move || unsafe {
+            let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            let res = (|| -> Result<u32, String> {
+                let mut mgr: *mut c_void = null_mut();
+                let hr_create = CoCreateInstance(
+                    &CLSID_APPLICATION_ACTIVATION_MANAGER,
+                    null_mut(),
+                    CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+                    &IID_IAPPLICATION_ACTIVATION_MANAGER,
+                    &mut mgr,
+                );
+                if hr_create < 0 || mgr.is_null() {
+                    return Err(format!(
+                        "CoCreateInstance(ApplicationActivationManager) échoué (0x{:08X})",
+                        hr_create as u32
+                    ));
+                }
+                let vtbl = *(mgr as *const *const IApplicationActivationManagerVtbl);
+                let id_wide = to_wide_null(&id);
+                let mut pid: u32 = 0;
+                let hr_act = ((*vtbl).activate_application)(mgr, id_wide.as_ptr(), null(), 0, &mut pid);
+                ((*vtbl).release)(mgr);
+                if hr_act < 0 {
+                    return Err(format!(
+                        "ActivateApplication('{id}') échoué (0x{:08X})",
+                        hr_act as u32
+                    ));
+                }
+                if pid == 0 {
+                    return Err(format!(
+                        "ActivateApplication('{id}') a retourné un PID nul"
+                    ));
+                }
+                Ok(pid)
+            })();
+            if hr_init >= 0 {
+                CoUninitialize();
+            }
+            res
+        })
+        .map_err(|e| format!("Impossible de créer le thread COM AUMID : {e}"))?
+        .join()
+        .unwrap_or_else(|_| Err("Thread COM AUMID interrompu".to_string()))
+}
+
 /// Lance une application utilisateur proprement (non-élevée si possible, compatible MSIX/Store et Squirrel).
 #[cfg(windows)]
 pub fn spawn_user_app(
@@ -309,28 +448,65 @@ pub fn spawn_user_app(
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let (program, effective_args, working_dir) = if let Some(id) = aumid.filter(|s| !s.trim().is_empty()) {
-        (
-            r"C:\Windows\explorer.exe".to_string(),
-            vec![format!(r"shell:AppsFolder\{}", id.trim())],
-            None,
-        )
-    } else {
-        let dir = Path::new(executable)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty() && p.exists())
-            .map(|p| p.to_string_lossy().into_owned());
-        (executable.to_string(), args.to_vec(), dir)
-    };
+    // 1. Applications Microsoft Store / MSIX via IApplicationActivationManager
+    if let Some(id) = aumid.map(str::trim).filter(|s| !s.is_empty()) {
+        if activate_app_by_aumid(id).is_ok() {
+            return Ok(());
+        }
+        let shell_arg = format!(r"shell:AppsFolder\{id}");
+        if is_elevated()
+            && spawn_deelevated_via_shell(
+                r"C:\Windows\explorer.exe",
+                std::slice::from_ref(&shell_arg),
+                None,
+            )
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let op_wide = to_wide_null("open");
+        let target_wide = to_wide_null(&shell_arg);
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op_wide.as_ptr(),
+                target_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) > 32 {
+            return Ok(());
+        }
+        return Err(format!("Échec de l'activation Store/MSIX pour '{id}'"));
+    }
 
-    if is_elevated() && spawn_deelevated_via_shell(&program, &effective_args, working_dir.as_deref()).is_ok() {
+    // 2. Exécutables bureau classiques / Squirrel
+    if !Path::new(executable).exists() {
+        return Err(format!("Exécutable introuvable : '{executable}'"));
+    }
+    if args.is_empty() && is_console_subsystem_exe(executable) {
+        return Err(format!(
+            "Exécutable console sans arguments ignoré : '{executable}' (évite une fenêtre terminal vide)"
+        ));
+    }
+
+    let working_dir = Path::new(executable)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.exists())
+        .map(|p| p.to_string_lossy().into_owned());
+
+    if is_elevated()
+        && spawn_deelevated_via_shell(executable, args, working_dir.as_deref()).is_ok()
+    {
         return Ok(());
     }
 
     // Repli propre via ShellExecuteW (sans DETACHED_PROCESS ni Stdio::null qui cassent Electron/Spotify)
     let op_wide = to_wide_null("open");
-    let prog_wide = to_wide_null(&program);
-    let params_str = effective_args
+    let prog_wide = to_wide_null(executable);
+    let params_str = args
         .iter()
         .map(|a| quote_windows_arg(a))
         .collect::<Vec<_>>()
@@ -347,8 +523,14 @@ pub fn spawn_user_app(
             std::ptr::null_mut(),
             op_wide.as_ptr(),
             prog_wide.as_ptr(),
-            params_wide.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null()),
-            dir_wide.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null()),
+            params_wide
+                .as_ref()
+                .map(|v| v.as_ptr())
+                .unwrap_or(std::ptr::null()),
+            dir_wide
+                .as_ref()
+                .map(|v| v.as_ptr())
+                .unwrap_or(std::ptr::null()),
             SW_SHOWNORMAL,
         )
     };
@@ -357,14 +539,14 @@ pub fn spawn_user_app(
     }
 
     // Dernier repli standard
-    let mut cmd = Command::new(&program);
-    cmd.args(&effective_args);
+    let mut cmd = Command::new(executable);
+    cmd.args(args);
     if let Some(dir) = working_dir {
         cmd.current_dir(dir);
     }
     cmd.spawn()
         .map(|_| ())
-        .map_err(|e| format!("Échec de la relance de '{program}' : {e}"))
+        .map_err(|e| format!("Échec de la relance de '{executable}' : {e}"))
 }
 
 #[cfg(not(windows))]
@@ -440,10 +622,53 @@ mod tests {
 
     #[test]
     fn wide_string_round_trip() {
-        let wide = to_wide_null("gamemode-rs");
+        let wide = to_wide_null("DFWOptimizer");
         assert_eq!(*wide.last().unwrap(), 0);
-        assert_eq!(from_wide_null(&wide), "gamemode-rs");
+        assert_eq!(from_wide_null(&wide), "DFWOptimizer");
         assert_eq!(from_wide_null(&[65, 66, 0, 67]), "AB");
+    }
+
+    #[test]
+    fn detects_pe_console_subsystem() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let make_pe = |subsystem: u16| {
+            let mut buf = vec![0u8; 256];
+            buf[0] = b'M';
+            buf[1] = b'Z';
+            buf[60..64].copy_from_slice(&128u32.to_le_bytes());
+            buf[128..132].copy_from_slice(b"PE\0\0");
+            buf[128 + 24..128 + 26].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+            buf[128 + 92..128 + 94].copy_from_slice(&subsystem.to_le_bytes());
+            buf
+        };
+
+        let cui_path = std::env::temp_dir().join(format!(
+            "dfw_opt_cui_{}_{nanos}.exe",
+            std::process::id()
+        ));
+        let gui_path = std::env::temp_dir().join(format!(
+            "dfw_opt_gui_{}_{nanos}.exe",
+            std::process::id()
+        ));
+        let bad_path = std::env::temp_dir().join(format!(
+            "dfw_opt_bad_{}_{nanos}.exe",
+            std::process::id()
+        ));
+
+        std::fs::write(&cui_path, make_pe(3)).unwrap();
+        std::fs::write(&gui_path, make_pe(2)).unwrap();
+        std::fs::write(&bad_path, b"not a pe file").unwrap();
+
+        assert!(is_console_subsystem_exe(&cui_path.to_string_lossy()));
+        assert!(!is_console_subsystem_exe(&gui_path.to_string_lossy()));
+        assert!(!is_console_subsystem_exe(&bad_path.to_string_lossy()));
+
+        let _ = std::fs::remove_file(&cui_path);
+        let _ = std::fs::remove_file(&gui_path);
+        let _ = std::fs::remove_file(&bad_path);
     }
 
     #[test]
@@ -501,7 +726,7 @@ Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "gamemode_rs_sq_{}_{nanos}",
+            "dfw_opt_sq_{}_{nanos}",
             std::process::id()
         ));
         let app_dir = root.join("app-1.0.99");

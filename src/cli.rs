@@ -6,7 +6,7 @@ use std::path::PathBuf;
 /// Outil CLI portable et local-first pour optimiser RAM/CPU/VRAM pendant le jeu sous Windows 11.
 #[derive(Debug, Parser)]
 #[command(
-    name = "gamemode-rs",
+    name = "DFWOptimizer-cli",
     version,
     about = "Libère RAM, CPU et VRAM pendant qu'un jeu Steam ou Valorant tourne, puis restaure l'état précédent.",
     group(
@@ -176,31 +176,31 @@ mod tests {
 
     #[test]
     fn resolves_default_and_explicit_modes() {
-        let cli = Cli::try_parse_from(["gamemode-rs"]).unwrap();
+        let cli = Cli::try_parse_from(["DFWOptimizer-cli"]).unwrap();
         assert_eq!(cli.resolved_mode(), Mode::Watch);
         assert!(!cli.dry_run);
 
-        let cli_dry = Cli::try_parse_from(["gamemode-rs", "--dry-run"]).unwrap();
+        let cli_dry = Cli::try_parse_from(["DFWOptimizer-cli", "--dry-run"]).unwrap();
         assert_eq!(cli_dry.resolved_mode(), Mode::On);
         assert!(cli_dry.dry_run);
 
-        let cli_watch_dry = Cli::try_parse_from(["gamemode-rs", "--watch", "--dry-run"]).unwrap();
+        let cli_watch_dry = Cli::try_parse_from(["DFWOptimizer-cli", "--watch", "--dry-run"]).unwrap();
         assert_eq!(cli_watch_dry.resolved_mode(), Mode::Watch);
         assert!(cli_watch_dry.dry_run);
         assert!(!cli_watch_dry.hidden);
 
-        let cli_hidden = Cli::try_parse_from(["gamemode-rs", "--watch", "--hidden"]).unwrap();
+        let cli_hidden = Cli::try_parse_from(["DFWOptimizer-cli", "--watch", "--hidden"]).unwrap();
         assert_eq!(cli_hidden.resolved_mode(), Mode::Watch);
         assert!(cli_hidden.hidden);
 
-        let cli_restore = Cli::try_parse_from(["gamemode-rs", "--restore"]).unwrap();
+        let cli_restore = Cli::try_parse_from(["DFWOptimizer-cli", "--restore"]).unwrap();
         assert_eq!(cli_restore.resolved_mode(), Mode::Restore);
 
-        let cli_off = Cli::try_parse_from(["gamemode-rs", "--off"]).unwrap();
+        let cli_off = Cli::try_parse_from(["DFWOptimizer-cli", "--off"]).unwrap();
         assert_eq!(cli_off.resolved_mode(), Mode::Restore);
 
         let cli_clean = Cli::try_parse_from([
-            "gamemode-rs",
+            "DFWOptimizer-cli",
             "--clean-memory",
             "--areas",
             "standby,working_set",
@@ -210,17 +210,17 @@ mod tests {
         assert_eq!(cli_clean.areas.as_deref(), Some("standby,working_set"));
 
         let cli_scan_disk =
-            Cli::try_parse_from(["gamemode-rs", "--scan-disk", "--category", "Windows"]).unwrap();
+            Cli::try_parse_from(["DFWOptimizer-cli", "--scan-disk", "--category", "Windows"]).unwrap();
         assert_eq!(cli_scan_disk.resolved_mode(), Mode::ScanDisk);
         assert_eq!(cli_scan_disk.category.as_deref(), Some("Windows"));
 
-        let cli_clean_disk = Cli::try_parse_from(["gamemode-rs", "--clean-disk"]).unwrap();
+        let cli_clean_disk = Cli::try_parse_from(["DFWOptimizer-cli", "--clean-disk"]).unwrap();
         assert_eq!(cli_clean_disk.resolved_mode(), Mode::CleanDisk);
     }
 
     #[test]
     fn rejects_conflicting_modes() {
-        let err = Cli::try_parse_from(["gamemode-rs", "--on", "--off"]);
+        let err = Cli::try_parse_from(["DFWOptimizer-cli", "--on", "--off"]);
         assert!(err.is_err());
     }
 }

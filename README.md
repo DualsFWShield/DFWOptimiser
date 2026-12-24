@@ -1,111 +1,203 @@
-# gamemode-rs
+# DFWOptimizer
 
-Suite ultra-légère en Rust pour Windows 11 composée de **deux binaires natifs** partageant le même cœur sécurisé :
-- **`gamemode-rs.exe`** : outil CLI portable et scriptable.
-- **`gamemode-gui.exe`** : vraie application graphique native Win32 (GDI/DWM/System Tray, **sans Electron, sans WebView2, 0 Mo de VRAM**).
+<p align="center">
+  <strong>Optimiseur système, nettoyeur RAM et nettoyeur disque tout-en-un pour Windows 11 — 100 % Rust natif, sans Electron ni WebView2, moins de 1 Mo par binaire.</strong>
+</p>
 
-Les deux libèrent de la RAM, du CPU et du GPU/VRAM pendant qu'un jeu Steam ou Valorant est actif, puis restaurent automatiquement l'état précédent à la fermeture du jeu.
+<p align="center">
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square" />
+  <img alt="Language" src="https://img.shields.io/badge/written%20in-Rust-DEA584?style=flat-square" />
+  <img alt="UI" src="https://img.shields.io/badge/UI-Native%20Win32%20GDI-22C55E?style=flat-square" />
+  <img alt="Telemetry" src="https://img.shields.io/badge/telemetry-None-111827?style=flat-square" />
+</p>
+
+DFWOptimizer est composé de **deux binaires natifs** partageant le même cœur sécurisé :
+- **`DFWOptimizer.exe`** — interface graphique native Win32 (GDI double-buffered, DWM Dark Mode, System Tray, info-bulles au survol).
+- **`DFWOptimizer-cli.exe`** — outil en ligne de commande portable et scriptable.
+
+---
+
+## Ce que fait DFWOptimizer
+
+| Module | Fonctionnalités |
+|---|---|
+| **Détection passive de jeux** | Détecte automatiquement les jeux via `watch_processes`, Steam (`RunningAppID`), un catalogue de jeux PC connus et le plein écran Direct3D (`SHQueryUserNotificationState`). **Zéro `OpenProcess`**, zéro injection, zéro hook sur les jeux ou anti-cheats. |
+| **Analyseur temps réel (`Analyse apps`)** | Inspecte passivement la RAM, le CPU et la VRAM/charge GPU (PDH / repli `nvidia-smi`) par application avec noms lisibles, détection UWP/Store, **ordre figé** (les lignes ne sautent pas pendant le clic), filtres et boutons **+ Kill** / **+ WL** en 1 clic. |
+| **Fermeture & relance intelligente (`Apps à fermer`)** | Ferme proprement les apps par groupe (fenêtres principales visibles d'abord, puis apps réduites dans le tray comme Spotify et processus enfants orphelins). Sépare les **services Session 0** des apps bureau (`EnumServicesStatusExW` + `ProcessIdToSessionId`). Relance en mode **non-Admin** via le jeton Explorer (`CreateProcessWithTokenW`), activation native **MSIX/Store** (`IApplicationActivationManager`), support **Squirrel** (`Update.exe --processStart`), blocage strict des consoles/helpers (`python.exe`, `cmd.exe`, lanceurs intermédiaires, exécutables PE CUI sans arguments). Interrupteur global + bouton **`Toutes ✓`**. |
+| **Nettoyeur RAM natif (`Nettoyeur RAM`)** | Portage **100 % Rust** des 8 zones API documentées de Windows : *Working Set*, *Standby List*, *Standby List (basse priorité)*, *Cache de fichiers système*, *Pages modifiées*, *Cache de fichiers modifiés*, *Pages combinées*, *Cache du registre*. Déclenchement **auto au lancement/changement de jeu**, **anti-stutter en jeu** (purge Standby/cache noyau si RAM libre < 20 %, cooldown 3 min, zéro `OpenProcess`), planification périodique (*15 min → 4 h*) ou sur seuil libre (*10 % → 30 %*), raccourci global **`Ctrl+Shift+M`**, exclusion automatique des jeux, des descendants de launchers et de la whitelist. |
+| **Nettoyeur Disque natif (`Nettoyeur Disque`)** | Portage **100 % Rust** avec parseur `Winapp2.ini` (4 128 règles) et base intégrée compacte de repli, plus handlers COM natifs Windows Disk Cleanup (`IEmptyVolumeCache` / `IEmptyVolumeCache2` via `Winsys.ini` & `Winsys2.ini`). Affiche **directement sur chaque ligne et au survol** en français ce que chaque règle nettoie (avec aperçu des chemins/motifs ciblés). **Politique « défauts strictement sûrs »** : décoche automatiquement avertissements Winapp2, `VolumeCache`, anti-cheats, Corbeille, cookies/sessions, shaders GPU/jeux, téléchargements en cours, installeurs, historiques, caches dev (`npm`, `pip`, `cargo`, `node-gyp`) et toute clé registre. Protection des extensions Chromium (`\IndexedDB\chrome-extension_`) et protection optionnelle des cookies (`winsqlite3.dll`). |
+| **Services & Plan d'alimentation (`Services & Alim.`)** | Arrête temporairement les services Windows non essentiels (`DiagTrack`, `MapsBroker`, `WSearch`, `SysMain`, `Spooler` optionnel) **sans jamais modifier leur `StartType`**, et bascule vers *Performances élevées* puis restaure automatiquement le plan d'origine à la fermeture du jeu. |
+| **Rollback atomique (`state.json`)** | Enregistre de façon atomique (fichier temporaire + `sync_all` + `rename`) chaque modification *avant* exécution. En cas de crash ou redémarrage forcé, l'état précédent est restauré automatiquement au lancement suivant ou via `--restore`. |
+| **System Tray & mode silencieux** | Fermer la fenêtre réduit l'app dans la zone de notification (`--minimized`). Icône bouclier bleue (veille) / verte (mode jeu actif). Clic molette : nettoyage RAM rapide. Clic droit : pilotage complet ou quitter en restaurant. |
+
+---
+
+## Empreinte et performances mesurées
+
+Mesures relevées localement sur la machine de test (**AMD Ryzen 5 5500 — 12 threads, 15,9 Go RAM, Windows 11 x64**) avec les binaires release (`opt-level = "z"`, `lto = true`, `strip = true`, `panic = "abort"`).
+
+### Ce que consomme DFWOptimizer lui-même
+
+| Métrique | Valeur mesurée |
+|---|---|
+| Taille `DFWOptimizer.exe` (GUI) | **978 432 o (~0,93 Mio)** |
+| Taille `DFWOptimizer-cli.exe` (CLI) | **1 041 920 o (~0,99 Mio)** |
+| RAM privée en veille (`--minimized`) | **12,2 Mo** |
+| Working Set en veille (`--minimized`) | **23,0 – 23,25 Mo** |
+| CPU moyen en veille (sur 5 s, 12 cœurs logiques) | **0,078 %** (0,75 s cumulé après démarrage + scan initial) |
+| Threads / Handles | **5 threads / 250 handles** |
+| VRAM dédiée | **Non mesuré par compteur isolé** (rendu GDI logiciel pur : pas d'Electron, pas de WebView2, pas de contexte Direct3D/WebGL) |
+| Chargement base `Winapp2.ini` (4 128 règles) + `Winsys2.ini` (11 règles) | **0,15 – 0,16 s** |
+| Temps d'analyse disque (`--scan-disk`, défauts sûrs) | **7,42 s** (après nettoyage partiel) |
+| Suite de tests automatisés (`cargo test`) | **66/66 tests réussis** (0 warning) |
+
+### Gains observés et métriques non mesurées
+
+| Domaine | Résultat |
+|---|---|
+| **Stockage récupérable (défauts sûrs vs brut)** | Sur le PC de test, la politique « défauts strictement sûrs » a ramené la sélection par défaut de **39,59 Go (145 règles)** (qui incluait caches shaders GPU, Spotify, téléchargements, caches dev, etc.) à **4,56 Go (59 règles sûres)** avant nettoyage, puis **249,5 Mo (5 règles)** lors de la passe suivante après nettoyage. |
+| **RAM libérée (fermeture d'apps + purge noyau)** | **Non mesuré sur benchmark standardisé** : dépend directement des applications fermées (navigateurs, Electron, Discord, Spotify) et de l'état de la Standby List / cache système. |
+| **CPU libéré en jeu** | **Non mesuré sur benchmark standardisé** : dépend des processus en arrière-plan arrêtés et des services temporairement suspendus. |
+| **VRAM libérée en jeu** | **Non mesuré sur benchmark standardisé** : dépend des applications accélérées GPU fermées (navigateurs, Wallpaper Engine, overlays Electron). |
+| **FPS / 1% lows / frame-time** | **Non mesuré** : aucun benchmark en jeu reproductible (CapFrameX / PresentMon) n'a été exécuté dans ce dépôt ; l'effet dépend fortement du jeu, du GPU et de la saturation RAM/VRAM avant lancement. |
+
+---
+
+## Pourquoi DFWOptimizer plutôt que les autres outils ?
+
+| Critère | DFWOptimizer | Optimiseurs gaming classiques (ex. Razer Cortex) | Nettoyeurs classiques / Electron |
+|---|---|---|---|
+| **Technologie** | Rust natif + Win32 GDI | .NET / WebView / services résidents lourds | .NET / Electron / WebView2 |
+| **Taille des binaires** | **< 1 Mo** par exécutable | Plusieurs dizaines / centaines de Mo | 10 à 150+ Mo |
+| **RAM en veille** | **12,2 Mo privée** (23 Mo WS) | Souvent nettement supérieure *(non mesuré ici)* | Souvent nettement supérieure *(non mesuré ici)* |
+| **Télémétrie / pubs / compte** | **Zéro** (100 % local-first) | Comptes, pubs, télémétrie fréquents | Fréquemment ads / upsells / « Pro » |
+| **Respect anti-cheat** | Strictement passif (zéro `OpenProcess` / injection) | Variable | Non conçu pour la surveillance jeu |
+| **Transparence nettoyage disque** | Résumé français inline + 5 cibles au survol + défauts sûrs | Opaque | Parfois agressif (cookies, shaders, registre cochés) |
+| **Restauration post-jeu** | Atomique (`state.json`) + relance non-Admin MSIX/Squirrel | Variable | Absente |
+
+---
+
+## Applications que DFWOptimizer permet de remplacer
+
+| Outil remplacé | Ce que DFWOptimizer couvre à sa place |
+|---|---|
+| **Windows Memory Cleaner / ISLC** | Purge des 8 zones mémoire natives Windows, nettoyage auto au seuil libre / intervalle, raccourci `Ctrl+Shift+M`, anti-stutter Standby en jeu. |
+| **CCleaner / FluentCleaner / BleachBit** | Analyse et nettoyage `Winapp2.ini` (4 128 règles) + COM Windows Disk Cleanup (`Winsys.ini` / `Winsys2.ini`), sans publicité ni télémétrie, avec défauts sûrs. |
+| **Razer Cortex / « Game Boosters »** | Détection auto de jeu, fermeture propre par groupe, arrêt temporaire de services sans modifier `StartType`, plan *Performances élevées*, relance auto en fin de session. |
+| **Scripts manuels / Gestionnaire des tâches** | Automatisation complète (watch + debounce), analyseur RAM/CPU/VRAM lisible, whitelist persistante et rollback atomique `state.json`. |
+
+---
 
 ## Garanties de sécurité
 
-- **Strictement passif** envers les jeux et anti-cheats : aucun `OpenProcess`, aucune lecture/écriture mémoire, aucune modification de priorité ou d'affinité CPU, aucune injection lors de la détection/analyse.
-- **Aucune atteinte à la sécurité ni aux pilotes** : Windows Defender (`WinDefend` / `MsMpEng.exe`), PPL/Tamper Protection et les pilotes GPU (pas de reset `Win+Ctrl+Shift+B`) ne sont jamais touchés.
-- **Nettoyeur RAM natif sécurisé (portage 100 % Rust)** : la Standby List et les 7 autres zones mémoire Windows ne sont purgées qu'à travers les API documentées (`NtSetSystemInformation`, `SetSystemFileCacheSize`, `K32EmptyWorkingSet`, `FlushFileBuffers`) avec exclusion automatique des jeux surveillés, de la denylist et de votre whitelist lorsque la protection Working Set est active.
-- **Denylist codée en dur** impossible à contourner via `config.json` (processus Windows, pilotes GPU, launchers Steam/Riot, anti-cheats Vanguard/EAC/BattlEye, services essentiels).
-- **Aucune télémétrie ni requête réseau**.
+- **Strictement passif envers les jeux et anti-cheats** : aucun `OpenProcess`, aucune lecture/écriture mémoire, aucune modification de priorité ou d'affinité CPU, aucune injection lors de la détection ou de l'analyse.
+- **Denylist codée en dur** impossible à contourner via `config.json` : processus système Windows, Windows Defender (`MsMpEng.exe` / `WinDefend`), pilotes GPU (NVIDIA/AMD/Intel, aucun reset `Win+Ctrl+Shift+B`), launchers (`Steam`, `Riot Client`), anti-cheats (`Vanguard`, `EAC`, `BattlEye`) et `DFWOptimizer` lui-même.
+- **Aucune clé registre modifiée par défaut** et **aucune télémétrie ni requête réseau**.
 
-## Installation (recommandé : GitHub Releases)
+---
 
-À chaque push sur `main` (ou tag `v*`), GitHub Actions publie automatiquement dans les **Releases** :
-- **`gamemode-rs-setup.exe`** : installateur Windows 11 (Inno Setup) qui :
-  - installe `gamemode-rs.exe` (CLI) et `gamemode-gui.exe` (GUI) et génère `config.json` (sans écraser une config existante) ;
-  - crée une **tâche planifiée** `gamemode-rs` au logon avec privilèges administrateur (`RunLevel Highest`, sans fenêtre UAC) lançant `gamemode-gui.exe --minimized` dans la zone de notification ;
-  - ajoute les raccourcis du menu Démarrer (`gamemode-rs`, `Statut CLI`, `Simulation dry-run`, `Restaurer`, `Modifier config.json`, `Désinstaller`) ;
-  - à la désinstallation, supprime la tâche planifiée, arrête la GUI/CLI et exécute `--restore`.
-- **`gamemode-gui.exe`** : application graphique portable autonome.
-- **`gamemode-rs.exe`** : binaire CLI portable autonome.
-- **`SHA256SUMS.txt`** : empreintes SHA-256 des binaires.
+## Installation
 
-Pour activer/retirer manuellement la tâche de démarrage depuis le dossier d'installation :
+### Via GitHub Releases (recommandé)
+
+À chaque push sur `main` (ou tag `v*`), GitHub Actions publie automatiquement :
+- **`DFWOptimizer-setup.exe`** — installateur Windows 11 (Inno Setup) :
+  - installe `DFWOptimizer.exe` (GUI), `DFWOptimizer-cli.exe` (CLI) et la base `rules/` (`Winapp2.ini`, `Winsys.ini`, `Winsys2.ini`) ;
+  - migre automatiquement `{autopf}\gamemode-rs\config.json` si présent (nettoie aussi l'ancienne tâche planifiée `gamemode-rs`) ;
+  - crée une **tâche planifiée** `DFWOptimizer` au logon avec privilèges administrateur (`RunLevel Highest`, sans fenêtre UAC) lançant `DFWOptimizer.exe --minimized` dans le tray ;
+  - à la désinstallation, supprime la tâche planifiée, arrête l'app et exécute `--restore`.
+- **`DFWOptimizer.exe`** — application graphique portable autonome.
+- **`DFWOptimizer-cli.exe`** — binaire CLI portable autonome.
+- **`SHA256SUMS.txt`** — empreintes SHA-256 des binaires.
+
+### Tâche de démarrage manuelle (PowerShell)
 
 ```powershell
-# Activer la GUI minimisée au démarrage (administrateur)
-powershell -ExecutionPolicy Bypass -File .\register-startup.ps1 -Action Install -ExePath "$PWD\gamemode-gui.exe" -Arguments "--minimized"
+# GUI minimisée au démarrage (administrateur)
+powershell -ExecutionPolicy Bypass -File .\register-startup.ps1 -Action Install -ExePath "$PWD\DFWOptimizer.exe" -Arguments "--minimized"
 
-# Ou le CLI en mode console masquée
-powershell -ExecutionPolicy Bypass -File .\register-startup.ps1 -Action Install -ExePath "$PWD\gamemode-rs.exe" -Arguments "--watch --hidden"
+# Ou CLI en mode console masquée
+powershell -ExecutionPolicy Bypass -File .\register-startup.ps1 -Action Install -ExePath "$PWD\DFWOptimizer-cli.exe" -Arguments "--watch --hidden"
 
-# Retirer
+# Désinstaller la tâche
 powershell -ExecutionPolicy Bypass -File .\register-startup.ps1 -Action Uninstall
 ```
 
-## Interface graphique (`gamemode-gui.exe`)
-
-- **Tableau de bord en temps réel** : RAM utilisée/libre/libérée (avec % et mémoire virtuelle en info-bulle), CPU global, VRAM dédiée (PDH / fallback `nvidia-smi`), badge d'élévation (`Admin` / `Non-Admin` avec bouton *Relancer en Admin*), jeu détecté, bouton rapide **Nettoyer RAM**.
-- **Info-bulles détaillées au survol** : maintenez le curseur ~0,75 s sur n'importe quel bouton, onglet, option, zone mémoire, service ou ligne d'application pour afficher une description claire de son effet.
-- **6 onglets interactifs** :
-  - **Analyse apps** : scan passif Windows PDH (sans `OpenProcess`) + titres de fenêtres et applis UWP/Store (`EnumChildWindows`), identification lisible (*Nom convivial · rôle · processus*), détection automatique des applis non essentielles, **ordre figé** pour cliquer sans que les lignes ne sautent (tri à la demande via *Impact / RAM / CPU / GPU / Nom* ou *Réordonner*), filtres (*Non essentielles / Kill ON / Toutes*), boutons **+ Kill / Kill ON** et **+ WL** en 1 clic.
-  - **Apps à fermer** : interrupteur **maître** global **Relancer auto les apps fermées à la fin** (`relaunch_all_closed_apps`, activé par défaut — s'il est OFF, aucune app n'est relancée), bascules par app **ON/OFF**, **Doux / Force** (`force_kill`), **Relance**, **+ WL** ou suppression. Fermeture intelligente par groupe : ferme d'abord uniquement les fenêtres principales visibles, puis gère les apps réduites dans le tray (ex. Spotify) et élimine les processus enfants orphelins. Relance désélevée (non-Admin via le jeton Explorer) compatible applications **Microsoft Store / MSIX** (`AUMID`) et **Squirrel** (`Update.exe --processStart`, ex. Discord).
-  - **Nettoyeur RAM** : portage 100 % Rust de *Windows Memory Cleaner* avec les **8 zones mémoire Windows API** (*Working Set*, *Standby List* / *basse priorité* mutuellement exclusives, *Cache de fichiers système*, *Pages modifiées*, *Cache de fichiers modifiés*, *Pages combinées*, *Cache du registre*), nettoyage **automatique à chaque lancement ou changement de jeu** (détection passive élargie : Steam, jeux PC connus, `watch_processes` et plein écran Direct3D via `SHQueryUserNotificationState`), **anti-stutter en jeu** (purge Standby/cache noyau si RAM libre < 20 %, cooldown 3 min, zéro `OpenProcess`), planification périodique (*15 min → 4 h*) ou sur seuil de RAM libre (*10 % → 30 %*), raccourci clavier global **`Ctrl+Shift+M`**, notifications Windows et gestion des exclusions Working Set (jeux détectés et descendants de launchers automatiquement exclus).
-  - **Nettoyeur Disque** : portage 100 % Rust ultra-léger de *FluentCleaner* — parseur `Winapp2.ini` (4 126 règles chargées depuis `rules/` ou base compacte intégrée), handlers COM natifs Windows Disk Cleanup (`IEmptyVolumeCache` / `IEmptyVolumeCache2` via `Winsys.ini` & `Winsys2.ini`), protection des extensions navigateur (`\IndexedDB\chrome-extension_`), protection optionnelle des cookies via `winsqlite3.dll`, exécution asynchrone annulable, filtres (*Toutes / Cochées / Avec résultats / Windows / Navigateurs / Apps*), *Défauts sûrs* et *Tout décocher*.
-  - **Whitelist** : applications explicitement protégées (`whitelist_processes` dans `config.json`) en plus de la denylist codée en dur (Windows, Defender, pilotes GPU, Steam/Riot/Vanguard/EAC/BattlEye).
-  - **Services & Alim.** : interrupteurs pour `stop_services` et le plan *Performances élevées*.
-- **Zone de notification (System Tray)** : fermer la fenêtre masque l'app dans la barre des tâches ; icône bouclier bleue (veille) / verte (mode jeu actif) ; clic molette pour nettoyer rapidement la RAM ; clic droit pour piloter (Activer, Restaurer, Nettoyer la RAM, Surveillance, Config) ou quitter en restaurant proprement.
-- Option de ligne de commande : `--minimized` (ou `--tray`) pour démarrer directement dans la zone de notification.
+---
 
 ## Compilation
 
 ```powershell
+cargo test --no-fail-fast
 cargo build --release
 ```
 
 Binaires générés :
-- `target\release\gamemode-rs.exe` (CLI)
-- `target\release\gamemode-gui.exe` (GUI native)
+- `target\release\DFWOptimizer.exe` (GUI native)
+- `target\release\DFWOptimizer-cli.exe` (CLI)
 
-## Utilisation CLI (`gamemode-rs.exe`)
+---
+
+## Utilisation CLI (`DFWOptimizer-cli.exe`)
 
 ```powershell
 # Initialiser config.json (ajoutez --force pour écraser)
-.\gamemode-rs.exe --init-config
+.\DFWOptimizer-cli.exe --init-config
+
+# État courant (élévation, jeu détecté, state.json, RAM/CPU/VRAM)
+.\DFWOptimizer-cli.exe --status
 
 # Analyser en temps réel les apps consommant RAM/CPU/GPU/VRAM
-.\gamemode-rs.exe --analyze
+.\DFWOptimizer-cli.exe --analyze
 
 # Nettoyer immédiatement la RAM (droits administrateur requis)
-.\gamemode-rs.exe --clean-memory
-.\gamemode-rs.exe --clean-memory --areas standby,working_set,file_cache
+.\DFWOptimizer-cli.exe --clean-memory
+.\DFWOptimizer-cli.exe --clean-memory --areas standby,working_set,file_cache
 
-# Analyser / nettoyer les fichiers temporaires et caches (Winapp2.ini / Winsys)
-.\gamemode-rs.exe --scan-disk
-.\gamemode-rs.exe --scan-disk --category Windows
-.\gamemode-rs.exe --clean-disk --category "Google Chrome"
+# Analyser / nettoyer le disque (Winapp2.ini / Winsys)
+.\DFWOptimizer-cli.exe --scan-disk
+.\DFWOptimizer-cli.exe --scan-disk --category Windows
+.\DFWOptimizer-cli.exe --clean-disk --category "Google Chrome"
 
-# Simulation sans risque
-.\gamemode-rs.exe --dry-run --verbose
-.\gamemode-rs.exe --watch --dry-run
+# Simulation sans modification
+.\DFWOptimizer-cli.exe --dry-run --verbose
+.\DFWOptimizer-cli.exe --watch --dry-run
 
 # Surveillance passive (mode par défaut)
-.\gamemode-rs.exe --watch
+.\DFWOptimizer-cli.exe --watch
 
-# État courant, activation et restauration manuelle
-.\gamemode-rs.exe --status
-.\gamemode-rs.exe --on
-.\gamemode-rs.exe --restore   # ou --off
+# Activation et restauration manuelles
+.\DFWOptimizer-cli.exe --on
+.\DFWOptimizer-cli.exe --restore   # ou --off
 
 # Chemin personnalisé pour config.json
-.\gamemode-rs.exe --config C:\chemin\vers\config.json --watch
+.\DFWOptimizer-cli.exe --config C:\chemin\vers\config.json --watch
 ```
 
-## Vérification avec PowerShell
+### Vérification PowerShell
 
 ```powershell
-# Vérifier l'état des services (le StartType n'est jamais modifié)
+# Vérifier que le StartType des services n'est jamais modifié
 Get-Service DiagTrack, MapsBroker, WSearch, SysMain | Select-Object Name, Status, StartType
 
-# Vérifier le plan d'alimentation actif et la liste des plans disponibles
+# Vérifier le plan d'alimentation actif et les plans disponibles
 powercfg /getactivescheme
 powercfg /list
 ```
 
-En cas de crash ou redémarrage forcé, `state.json` (écrit de façon atomique avant les modifications système) est automatiquement restauré au prochain lancement (CLI ou GUI) ou via `--restore`.
+---
+
+## Remerciements et projets inspirants
+
+DFWOptimizer n'aurait pas existé sans le travail remarquable de ces projets open source :
+
+- **[WinMemoryCleaner](https://github.com/IgorMundstein/WinMemoryCleaner)** par **Igor Mundstein** — source d'inspiration et de référence pour le moteur de nettoyage mémoire natif Windows (API documentées et ordre optimal de purge), entièrement réécrit en Rust dans DFWOptimizer.
+- **[FluentCleaner](https://github.com/builtbybel/FluentCleaner)** par **builtbybel** — source d'inspiration pour le moteur de nettoyage disque moderne, sans pub ni télémétrie, et l'intégration des handlers Windows Disk Cleanup (`VolumeCaches`), entièrement réécrit en Rust.
+- **[Winapp2.ini](https://github.com/MoscaDotTo/Winapp2)** par la communauté **MoscaDotTo / Winapp2** — base communautaire de règles de nettoyage distribuée sous licence **CC-BY-SA-4.0** (attribution requise et conservée dans `rules/Winapp2.ini`).
+- **Écosystème Rust & outillage** : [`windows-sys`](https://github.com/microsoft/windows-rs), [`clap`](https://github.com/clap-rs/clap), [`serde`](https://github.com/serde-rs/serde), [`serde_json`](https://github.com/serde-rs/json), [`ctrlc`](https://github.com/Detegr/rust-ctrlc) et [Inno Setup](https://jrsoftware.org/isinfo.php).
+
+---
+
+## Licence des règles externes
+
+Les règles contenues dans `rules/Winapp2.ini` sont soumises à la licence **[CC-BY-SA-4.0](https://github.com/MoscaDotTo/Winapp2/blob/master/License.md)** du projet Winapp2.

@@ -1,4 +1,4 @@
-//! Contrôleur d'arrière-plan indépendant de l'UI pour `gamemode-gui`.
+//! Contrôleur d'arrière-plan indépendant de l'UI pour `DFWOptimizer`.
 //!
 //! Toutes les opérations potentiellement bloquantes (analyse PDH, snapshot processus,
 //! delta CPU 500 ms, fermeture d'applis, services SCM, `powercfg`, rollback)
@@ -36,6 +36,7 @@ pub enum WorkerCommand {
     ToggleForceKill(usize),
     ToggleRelaunch(usize),
     ToggleAutoRelaunchAll,
+    SetAllRelaunch(bool),
     RemoveKillProcess(usize),
     ToggleKillByName {
         name: String,
@@ -205,11 +206,11 @@ impl GuiController {
         let notify_arc: Arc<dyn Fn() + Send + Sync + 'static> = Arc::from(notify);
 
         let handle = thread::Builder::new()
-            .name("gamemode-gui-worker".to_string())
+            .name("dfw-optimizer-worker".to_string())
             .spawn(move || {
                 worker_loop(opts, rx, worker_shared, notify_arc);
             })
-            .expect("Impossible de démarrer le thread de fond gamemode-gui");
+            .expect("Impossible de démarrer le thread de fond DFWOptimizer");
 
         Self {
             tx,
@@ -337,6 +338,27 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                 }
             )))
         }
+        WorkerCommand::SetAllRelaunch(enable) => {
+            let mut count = 0usize;
+            if *enable {
+                cfg.relaunch_all_closed_apps = true;
+            }
+            for rule in &mut cfg.kill_processes {
+                let eligible = !safety::is_os_auto_respawn_helper(&rule.name)
+                    && !safety::is_non_relaunchable_console_or_helper(&rule.name);
+                if *enable && eligible {
+                    rule.relaunch_on_exit = true;
+                    count += 1;
+                } else {
+                    rule.relaunch_on_exit = false;
+                }
+            }
+            Ok(Some(if *enable {
+                format!("Relance activée sur {count} application(s) de bureau (consoles/helpers exclus).")
+            } else {
+                "Relance individuelle désactivée sur toutes les applications.".to_string()
+            }))
+        }
         WorkerCommand::RemoveKillProcess(idx) => {
             if *idx >= cfg.kill_processes.len() {
                 return Ok(None);
@@ -372,7 +394,8 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                     if rule.enabled { "Kill ON" } else { "Kill OFF" }
                 )))
             } else {
-                let relaunch = !safety::is_os_auto_respawn_helper(name);
+                let relaunch = !safety::is_os_auto_respawn_helper(name)
+                    && !safety::is_non_relaunchable_console_or_helper(name);
                 let norm_new = safety::normalize_process_name(name);
                 let default_force = matches!(
                     norm_new.as_str(),
@@ -644,7 +667,7 @@ fn run_memory_clean(
         s.last_memory_clean = Some(report);
         if send_notif {
             s.notification_seq = s.notification_seq.saturating_add(1);
-            s.last_notification = Some(("gamemode-rs — RAM nettoyée".to_string(), notif_body));
+            s.last_notification = Some(("DFWOptimizer — RAM nettoyée".to_string(), notif_body));
         }
     });
 }
@@ -671,7 +694,7 @@ fn run_in_game_standby_clean(
         s.last_memory_clean = Some(report);
         if send_notif {
             s.notification_seq = s.notification_seq.saturating_add(1);
-            s.last_notification = Some(("gamemode-rs — Anti-stutter RAM".to_string(), summary_line));
+            s.last_notification = Some(("DFWOptimizer — Anti-stutter RAM".to_string(), summary_line));
         }
     });
 }
@@ -723,7 +746,7 @@ fn run_activation(
                     if send_notif {
                         s.notification_seq = s.notification_seq.saturating_add(1);
                         s.last_notification =
-                            Some(("gamemode-rs — Mode Jeu & RAM".to_string(), mc_line));
+                            Some(("DFWOptimizer — Mode Jeu & RAM".to_string(), mc_line));
                     }
                 }
             });
@@ -832,7 +855,7 @@ fn spawn_disk_load(
     notify();
 
     let _ = thread::Builder::new()
-        .name("gamemode-disk-load".to_string())
+        .name("dfw-optimizer-disk-load".to_string())
         .spawn(move || {
             let db = disk_cleaner::load_installed_entries(&cfg.disk_cleaner, win_utils::is_elevated());
             let (views, total) = {
@@ -881,7 +904,7 @@ fn spawn_disk_scan(
     notify();
 
     let _ = thread::Builder::new()
-        .name("gamemode-disk-scan".to_string())
+        .name("dfw-optimizer-disk-scan".to_string())
         .spawn(move || {
             let entries = {
                 let mut c = cache.lock().unwrap();
@@ -975,7 +998,7 @@ fn spawn_disk_clean(
     notify();
 
     let _ = thread::Builder::new()
-        .name("gamemode-disk-clean".to_string())
+        .name("dfw-optimizer-disk-clean".to_string())
         .spawn(move || {
             let targets = {
                 let c = cache.lock().unwrap();
@@ -1054,7 +1077,7 @@ fn spawn_disk_clean(
                 if cfg.memory_cleaner.show_notifications && !cancelled && freed_total > 0 {
                     s.notification_seq = s.notification_seq.saturating_add(1);
                     s.last_notification =
-                        Some(("gamemode-rs — Disque nettoyé".to_string(), status_msg));
+                        Some(("DFWOptimizer — Disque nettoyé".to_string(), status_msg));
                 }
             }
             notify();
@@ -1309,6 +1332,7 @@ fn worker_loop(
                 | WorkerCommand::ToggleForceKill(_)
                 | WorkerCommand::ToggleRelaunch(_)
                 | WorkerCommand::ToggleAutoRelaunchAll
+                | WorkerCommand::SetAllRelaunch(_)
                 | WorkerCommand::RemoveKillProcess(_)
                 | WorkerCommand::ToggleKillByName { .. }
                 | WorkerCommand::AddToWhitelist { .. }
@@ -1640,6 +1664,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!cfg.relaunch_all_closed_apps);
+
+        // SetAllRelaunch(true) arme toutes les apps bureau et exclut consoles/helpers
+        cfg.kill_processes.push(ProcessRule {
+            name: "python.exe".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: true,
+            force_kill: false,
+            relaunch_on_exit: true,
+            note: String::new(),
+        });
+        apply_config_command(&mut cfg, &WorkerCommand::SetAllRelaunch(true))
+            .unwrap()
+            .unwrap();
+        assert!(cfg.relaunch_all_closed_apps);
+        assert!(cfg
+            .kill_processes
+            .iter()
+            .find(|r| r.name == "Spotify.exe")
+            .unwrap()
+            .relaunch_on_exit);
+        assert!(cfg
+            .kill_processes
+            .iter()
+            .find(|r| r.name == "chrome.exe")
+            .unwrap()
+            .relaunch_on_exit);
+        assert!(!cfg
+            .kill_processes
+            .iter()
+            .find(|r| r.name == "Widgets.exe")
+            .unwrap()
+            .relaunch_on_exit);
+        assert!(!cfg
+            .kill_processes
+            .iter()
+            .find(|r| r.name == "python.exe")
+            .unwrap()
+            .relaunch_on_exit);
 
         // Service & plan d'alimentation
         assert!(cfg.stop_services[0].enabled);

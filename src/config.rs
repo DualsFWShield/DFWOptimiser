@@ -53,7 +53,7 @@ pub struct ServiceRule {
     pub note: String,
 }
 
-/// Configuration complète de `gamemode-rs`.
+/// Configuration complète de `DFWOptimizer`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_poll_interval_secs")]
@@ -484,7 +484,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "gamemode_rs_cfg_{label}_{}_{nanos}.json",
+            "dfw_optimizer_cfg_{label}_{}_{nanos}.json",
             std::process::id()
         ))
     }

@@ -1,14 +1,14 @@
 use clap::Parser;
-use gamemode_rs::analyzer::{self, ProcessAnalyzer};
-use gamemode_rs::cli::{Cli, Mode};
-use gamemode_rs::config::{self, Config};
-use gamemode_rs::detect::{self, DebounceAction, DebounceMachine};
-use gamemode_rs::disk_cleaner;
-use gamemode_rs::memory_cleaner::{self, MemoryAreasConfig};
-use gamemode_rs::metrics;
-use gamemode_rs::optimizer::{self, WindowsSystemRestorer};
-use gamemode_rs::state;
-use gamemode_rs::win_utils;
+use dfw_optimizer::analyzer::{self, ProcessAnalyzer};
+use dfw_optimizer::cli::{Cli, Mode};
+use dfw_optimizer::config::{self, Config};
+use dfw_optimizer::detect::{self, DebounceAction, DebounceMachine};
+use dfw_optimizer::disk_cleaner;
+use dfw_optimizer::memory_cleaner::{self, MemoryAreasConfig};
+use dfw_optimizer::metrics;
+use dfw_optimizer::optimizer::{self, WindowsSystemRestorer};
+use dfw_optimizer::state;
+use dfw_optimizer::win_utils;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -206,7 +206,7 @@ fn run_status(config_path: &Path, state_path: &Path) -> Result<(), String> {
     );
     let active_state = state::load(state_path)?;
 
-    println!("=== État gamemode-rs ===");
+    println!("=== État DFWOptimizer ===");
     println!(
         "Élévation administrateur : {}",
         if elevated { "oui" } else { "non" }
@@ -344,7 +344,7 @@ fn run_watch(
     }
 
     println!(
-        "gamemode-rs en surveillance passive{} (intervalle: {}s, start_delay: {}s, stop_grace: {}s). Ctrl+C pour quitter.",
+        "DFWOptimizer en surveillance passive{} (intervalle: {}s, start_delay: {}s, stop_grace: {}s). Ctrl+C pour quitter.",
         if dry_run { " [DRY-RUN]" } else { "" },
         config.poll_interval_secs,
         config.start_delay_secs,
@@ -386,7 +386,6 @@ fn run_watch(
 
         match debounce.update(signal, Instant::now()) {
             DebounceAction::None => {
-                // Bascule rapide Jeu A -> Jeu B pendant une session déjà active
                 if debounce.is_active() {
                     if let Some(ref key) = current_session_key {
                         if last_cleaned_game_key.as_deref() != Some(key.as_str()) {
@@ -466,7 +465,6 @@ fn run_watch(
                 100.0
             };
 
-            // Anti-stutter léger pendant le jeu (Standby List / cache noyau, zéro OpenProcess)
             let in_game_cooldown_ok = last_in_game_standby_clean
                 .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(180))
                 .unwrap_or(true);

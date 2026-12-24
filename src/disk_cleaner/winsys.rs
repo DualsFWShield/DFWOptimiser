@@ -264,7 +264,7 @@ mod win_impl {
     fn run_on_sta(handler_name: &str, purge: bool, cancel: Arc<AtomicBool>) -> u64 {
         let name = handler_name.to_string();
         std::thread::Builder::new()
-            .name("gamemode-winsys-sta".to_string())
+            .name("dfw-optimizer-winsys-sta".to_string())
             .spawn(move || unsafe {
                 let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
                 let result = run_handler_in_sta(&name, purge, cancel);

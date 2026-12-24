@@ -364,6 +364,92 @@ struct TargetGroup<'a> {
     display_name: String,
     rule: &'a ProcessRule,
     pids: Vec<u32>,
+    root_pids: Vec<u32>,
+}
+
+/// Associe chaque PID de service Windows actif (`SERVICE_WIN32_OWN_PROCESS`) à son nom SCM.
+#[cfg(windows)]
+fn map_own_process_service_pids() -> HashMap<u32, String> {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, ENUM_SERVICE_STATUS_PROCESSW,
+        SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_WIN32,
+        SERVICE_WIN32_OWN_PROCESS,
+    };
+
+    let mut map = HashMap::new();
+    unsafe {
+        let scm = OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_ENUMERATE_SERVICE,
+        );
+        if scm.is_null() {
+            return map;
+        }
+        let mut bytes_needed: u32 = 0;
+        let mut count: u32 = 0;
+        let mut resume: u32 = 0;
+        let _ = EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_ACTIVE,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_needed,
+            &mut count,
+            &mut resume,
+            std::ptr::null(),
+        );
+        if bytes_needed == 0 {
+            CloseServiceHandle(scm);
+            return map;
+        }
+        let mut buffer = vec![0u8; bytes_needed as usize + 4096];
+        resume = 0;
+        let ok = EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_ACTIVE,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            &mut bytes_needed,
+            &mut count,
+            &mut resume,
+            std::ptr::null(),
+        );
+        if ok != 0 && count > 0 {
+            let entries = std::slice::from_raw_parts(
+                buffer.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
+                count as usize,
+            );
+            for svc in entries {
+                let ssp = svc.ServiceStatusProcess;
+                if (ssp.dwServiceType & SERVICE_WIN32_OWN_PROCESS) != 0
+                    && ssp.dwProcessId > 4
+                    && !svc.lpServiceName.is_null()
+                {
+                    let mut len = 0usize;
+                    while *svc.lpServiceName.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(svc.lpServiceName, len);
+                    let svc_name = String::from_utf16_lossy(slice);
+                    if !svc_name.is_empty() {
+                        map.insert(ssp.dwProcessId, svc_name);
+                    }
+                }
+            }
+        }
+        CloseServiceHandle(scm);
+    }
+    map
+}
+
+#[cfg(not(windows))]
+fn map_own_process_service_pids() -> HashMap<u32, String> {
+    HashMap::new()
 }
 
 /// Ferme des groupes d'applications proprement sans laisser de processus enfants orphelins :
@@ -498,10 +584,15 @@ fn close_target_groups(
         }
     }
 
-    // Phase 3 : vérification que zéro PID du groupe ne reste actif
+    // Phase 3 : polling jusqu'à 2,4 s pour laisser les arbres Chromium/Electron finir de sortir
     if forced_any {
-        thread::sleep(Duration::from_millis(250));
-        alive = running_pid_set();
+        for _ in 0..16 {
+            thread::sleep(Duration::from_millis(150));
+            alive = running_pid_set();
+            if all_target_pids.iter().all(|pid| !alive.contains(pid)) {
+                break;
+            }
+        }
     }
 
     let mut closed_groups = HashSet::new();
@@ -515,7 +606,9 @@ fn close_target_groups(
                 closed_pids.insert(pid);
             }
         }
-        if all_gone {
+        let roots_gone = !group.root_pids.is_empty()
+            && group.root_pids.iter().all(|pid| !alive.contains(pid));
+        if all_gone || roots_gone {
             closed_groups.insert(group.norm_name.clone());
         } else if group.rule.force_kill {
             notes.push(format!(
@@ -899,8 +992,9 @@ pub fn apply_optimization(
     let mut session = SessionState::new(reason);
     let elevated = win_utils::is_elevated();
 
-    // 1. Regroupement des processus cibles par application et capture propre des points de relance
+    // 1. Regroupement des processus cibles par application (sépare services Session 0 et apps bureau)
     let running = detect::enumerate_processes().unwrap_or_default();
+    let service_pid_map = map_own_process_service_pids();
     let mut grouped_procs: HashMap<String, Vec<&RunningProcess>> = HashMap::new();
     let mut grouped_rules: HashMap<String, &ProcessRule> = HashMap::new();
 
@@ -919,43 +1013,122 @@ pub fn apply_optimization(
     let visible_pids = collect_visible_main_window_pids(Some(&all_group_pids));
 
     let mut groups: Vec<TargetGroup<'_>> = Vec::with_capacity(grouped_procs.len());
+    let mut matched_services: Vec<String> = Vec::new();
+    let mut non_relaunch_rules: HashSet<String> = HashSet::new();
+
     for (norm_name, procs) in grouped_procs {
         let Some(&rule) = grouped_rules.get(&norm_name) else {
             continue;
         };
-        let root_pids = find_group_root_pids(&procs, &visible_pids);
         let display_name = procs
             .first()
             .map(|p| p.name.clone())
             .unwrap_or_else(|| rule.name.clone());
 
+        let mut desktop_procs: Vec<&RunningProcess> = Vec::new();
+        for p in procs {
+            if let Some(svc_name) = service_pid_map.get(&p.pid) {
+                if !safety::is_service_denied(svc_name)
+                    && !matched_services
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(svc_name))
+                {
+                    matched_services.push(svc_name.clone());
+                }
+                continue;
+            }
+            if win_utils::query_process_session_id(p.pid) == Some(0) {
+                continue;
+            }
+            desktop_procs.push(p);
+        }
+
+        if desktop_procs.is_empty() {
+            continue;
+        }
+
+        let root_pids = find_group_root_pids(&desktop_procs, &visible_pids);
+        let is_non_relaunchable = safety::is_non_relaunchable_console_or_helper(&display_name);
+
         if should_relaunch_rule(rule, config) {
-            // Capture chemin / AUMID / lanceur Squirrel depuis le PID racine principal
-            for &rpid in &root_pids {
-                if let Some(exe_path) = query_process_image_path(rpid) {
-                    let aumid = win_utils::query_process_aumid(rpid);
+            if is_non_relaunchable {
+                summary.notes.push(format!(
+                    "{display_name} (console/helper) : non relancé automatiquement"
+                ));
+            } else {
+                let mut aumid: Option<String> = None;
+                for &rpid in &root_pids {
+                    if let Some(id) = win_utils::query_process_aumid(rpid) {
+                        aumid = Some(id);
+                        break;
+                    }
+                }
+                if aumid.is_none() {
+                    for p in &desktop_procs {
+                        if let Some(id) = win_utils::query_process_aumid(p.pid) {
+                            aumid = Some(id);
+                            break;
+                        }
+                    }
+                }
+
+                let mut exe_opt: Option<String> = None;
+                for &rpid in &root_pids {
+                    if let Some(path) = query_process_image_path(rpid) {
+                        exe_opt = Some(path);
+                        break;
+                    }
+                }
+                if exe_opt.is_none() {
+                    for p in &desktop_procs {
+                        if let Some(path) = query_process_image_path(p.pid) {
+                            exe_opt = Some(path);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(exe_path) = exe_opt {
                     let (final_exe, final_args) = if aumid.is_none() {
                         win_utils::resolve_squirrel_launcher(&exe_path)
                             .unwrap_or_else(|| (exe_path, Vec::new()))
                     } else {
                         (exe_path, Vec::new())
                     };
+                    if aumid.is_none()
+                        && final_args.is_empty()
+                        && win_utils::is_console_subsystem_exe(&final_exe)
+                    {
+                        summary.notes.push(format!(
+                            "{display_name} (application console) : non relancé automatiquement"
+                        ));
+                    } else {
+                        session.relaunch_processes.push(RelaunchEntry {
+                            name: display_name.clone(),
+                            executable_path: final_exe,
+                            aumid,
+                            args: final_args,
+                        });
+                    }
+                } else if let Some(id) = aumid {
                     session.relaunch_processes.push(RelaunchEntry {
                         name: display_name.clone(),
-                        executable_path: final_exe,
-                        aumid,
-                        args: final_args,
+                        executable_path: String::new(),
+                        aumid: Some(id),
+                        args: Vec::new(),
                     });
-                    break;
                 }
             }
+        } else if config.relaunch_all_closed_apps && !is_non_relaunchable {
+            non_relaunch_rules.insert(norm_name.clone());
         }
 
         groups.push(TargetGroup {
             norm_name,
             display_name,
             rule,
-            pids: procs.into_iter().map(|p| p.pid).collect(),
+            pids: desktop_procs.into_iter().map(|p| p.pid).collect(),
+            root_pids,
         });
     }
 
@@ -966,6 +1139,15 @@ pub fn apply_optimization(
     let (closed_groups, closed_pids, close_notes) =
         close_target_groups(&groups, config.graceful_timeout_secs, verbose);
     summary.notes.extend(close_notes);
+    let skipped_relaunch_off = closed_groups
+        .iter()
+        .filter(|g| non_relaunch_rules.contains(*g))
+        .count();
+    if skipped_relaunch_off > 0 {
+        summary.notes.push(format!(
+            "{skipped_relaunch_off} app(s) fermée(s) ont « Relance » désactivé (cliquez sur « Toutes ✓ » dans Apps à fermer)."
+        ));
+    }
     for group in &groups {
         let closed_count = group.pids.iter().filter(|pid| closed_pids.contains(pid)).count();
         match group.rule.category {
@@ -975,7 +1157,7 @@ pub fn apply_optimization(
         }
     }
 
-    // Ne conserve dans state.json QUE les applications réellement et complètement fermées
+    // Ne conserve dans state.json QUE les applications réellement fermées (tous PIDs ou racines)
     let before_relaunch_len = session.relaunch_processes.len();
     session
         .relaunch_processes
@@ -992,28 +1174,39 @@ pub fn apply_optimization(
         );
         summary.power_plan_summary = Some("ignoré (droits administrateur requis)".to_string());
     } else {
-        // 3a. Services SCM
-        for rule in &config.stop_services {
-            if !rule.enabled {
-                continue;
+        // 3a. Services SCM (config.stop_services + services détectés dans kill_processes)
+        let mut service_targets: Vec<String> = config
+            .stop_services
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.name.clone())
+            .collect();
+        for svc_name in matched_services {
+            if !service_targets
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&svc_name))
+            {
+                service_targets.push(svc_name);
             }
-            if safety::is_service_denied(&rule.name) {
+        }
+        for svc_name in service_targets {
+            if safety::is_service_denied(&svc_name) {
                 if verbose {
-                    eprintln!("[SECURITE] Service '{}' ignoré (denylist).", rule.name);
+                    eprintln!("[SECURITE] Service '{svc_name}' ignoré (denylist).");
                 }
                 continue;
             }
 
-            let was_running = match is_service_running_win32(&rule.name) {
+            let was_running = match is_service_running_win32(&svc_name) {
                 Ok(r) => r,
                 Err(e) => {
-                    eprintln!("[AVERTISSEMENT] Impossible d'interroger '{}' : {e}", rule.name);
+                    eprintln!("[AVERTISSEMENT] Impossible d'interroger '{svc_name}' : {e}");
                     continue;
                 }
             };
             if !was_running {
                 if verbose {
-                    println!("[VERBOSE] Service '{}' déjà arrêté (ignoré).", rule.name);
+                    println!("[VERBOSE] Service '{svc_name}' déjà arrêté (ignoré).");
                 }
                 continue;
             }
@@ -1022,33 +1215,33 @@ pub fn apply_optimization(
             if !session
                 .stopped_services
                 .iter()
-                .any(|s| s.eq_ignore_ascii_case(&rule.name))
+                .any(|s| s.eq_ignore_ascii_case(&svc_name))
             {
-                session.stopped_services.push(rule.name.clone());
+                session.stopped_services.push(svc_name.clone());
                 session.touch();
                 state::save_atomic(state_path, &session)?;
             }
 
-            match stop_service_win32(&rule.name) {
+            match stop_service_win32(&svc_name) {
                 Ok(true) => {
                     summary.counts.services_stopped += 1;
                     if verbose {
-                        println!("[VERBOSE] Service '{}' arrêté.", rule.name);
+                        println!("[VERBOSE] Service '{svc_name}' arrêté.");
                     }
                 }
                 Ok(false) => {
                     session
                         .stopped_services
-                        .retain(|s| !s.eq_ignore_ascii_case(&rule.name));
+                        .retain(|s| !s.eq_ignore_ascii_case(&svc_name));
                     session.touch();
                     state::save_atomic(state_path, &session)?;
                 }
                 Err(e) => {
-                    eprintln!("[AVERTISSEMENT] Échec de l'arrêt de '{}' : {e}", rule.name);
-                    if let Ok(true) = is_service_running_win32(&rule.name) {
+                    eprintln!("[AVERTISSEMENT] Échec de l'arrêt de '{svc_name}' : {e}");
+                    if let Ok(true) = is_service_running_win32(&svc_name) {
                         session
                             .stopped_services
-                            .retain(|s| !s.eq_ignore_ascii_case(&rule.name));
+                            .retain(|s| !s.eq_ignore_ascii_case(&svc_name));
                         session.touch();
                         state::save_atomic(state_path, &session)?;
                     }
@@ -1155,20 +1348,33 @@ impl SystemRestorer for WindowsSystemRestorer {
         if safety::is_process_denied(&entry.name) {
             return Err("processus protégé par la denylist".to_string());
         }
+        if safety::is_non_relaunchable_console_or_helper(&entry.name) {
+            return Ok(());
+        }
+        if entry.aumid.is_none()
+            && entry.args.is_empty()
+            && win_utils::is_console_subsystem_exe(&entry.executable_path)
+        {
+            return Ok(());
+        }
         let target_norm = safety::normalize_process_name(&entry.name);
         if let Ok(running) = detect::enumerate_processes() {
-            if running
-                .iter()
-                .any(|p| safety::normalize_process_name(&p.name) == target_norm)
-            {
+            if running.iter().any(|p| {
+                safety::normalize_process_name(&p.name) == target_norm
+                    && win_utils::query_process_session_id(p.pid) != Some(0)
+            }) {
                 return Ok(());
             }
         }
-        win_utils::spawn_user_app(
+        let res = win_utils::spawn_user_app(
             &entry.executable_path,
             &entry.args,
             entry.aumid.as_deref(),
-        )
+        );
+        if res.is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        res
     }
 }
 

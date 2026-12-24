@@ -1,7 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use gamemode_rs::cli;
-use gamemode_rs::gui::{self, GuiOptions};
+use dfw_optimizer::cli;
+use dfw_optimizer::gui::{self, GuiOptions};
 use std::path::PathBuf;
 
 fn parse_args() -> GuiOptions {

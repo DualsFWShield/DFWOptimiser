@@ -64,6 +64,8 @@ pub const DENIED_SYSTEM_PROCESSES: &[&str] = &[
     "runtimebroker",
     "gamemode-rs",
     "gamemode-gui",
+    "dfwoptimizer",
+    "dfwoptimizer-cli",
 ];
 
 /// Launchers de jeux et services/processus anti-cheat (normalisés sans `.exe`).
@@ -211,6 +213,56 @@ pub const OS_AUTO_RESPAWN_HELPERS: &[&str] = &[
 pub fn is_os_auto_respawn_helper(name: &str) -> bool {
     let norm = normalize_process_name(name);
     OS_AUTO_RESPAWN_HELPERS.contains(&norm.as_str())
+}
+
+/// Interpréteurs CLI, shells, helpers et lanceurs intermédiaires à ne JAMAIS relancer
+/// automatiquement (évite les consoles vides type `Python >>>` et les helpers orphelins).
+pub const NON_RELAUNCHABLE_CONSOLE_AND_HELPERS: &[&str] = &[
+    // Interpréteurs / shells / runtimes CLI
+    "python",
+    "pythonw",
+    "py",
+    "node",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+    "java",
+    "javaw",
+    "dotnet",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "bash",
+    "sh",
+    "wsl",
+    "conhost",
+    "openconsole",
+    "wt",
+    "windowsterminal",
+    // Helpers / language servers / crash handlers / lanceurs intermédiaires
+    "epicwebhelper",
+    "steamwebhelper",
+    "language_server",
+    "msedgewebview2",
+    "crashpad_handler",
+    "bravecrashhandler",
+    "bravecrashhandler64",
+    "spotifylauncher",
+    "geminiapplauncher",
+    "widgets",
+    "widgetservice",
+    "crossdeviceservice",
+    "spotifyxboxgamebarwebview",
+    "agy",
+];
+
+/// Indique si le processus est un exécutable console/CLI, helper ou lanceur intermédiaire
+/// qui ne doit jamais être relancé automatiquement à la fermeture du jeu.
+pub fn is_non_relaunchable_console_or_helper(name: &str) -> bool {
+    let norm = normalize_process_name(name);
+    NON_RELAUNCHABLE_CONSOLE_AND_HELPERS.contains(&norm.as_str())
 }
 
 /// Processus internes Windows (shell, tâches système, terminaux) à ne pas classer
@@ -578,12 +630,52 @@ mod tests {
     }
 
     #[test]
-    fn protects_gamemode_gui_and_checks_whitelist() {
+    fn protects_dfwoptimizer_and_gamemode_gui_and_checks_whitelist() {
+        assert!(is_process_denied("DFWOptimizer.exe"));
+        assert!(is_process_denied("dfwoptimizer"));
+        assert!(is_process_denied("DFWOptimizer-cli.exe"));
         assert!(is_process_denied("gamemode-gui.exe"));
         assert!(is_process_denied("GAMEMODE-GUI"));
         let wl = vec!["Discord.exe".to_string(), "Spotify".to_string()];
         assert!(is_whitelisted_process("discord", &wl));
         assert!(is_whitelisted_process(r"C:\Apps\SPOTIFY.EXE", &wl));
         assert!(!is_whitelisted_process("chrome.exe", &wl));
+    }
+
+    #[test]
+    fn identifies_non_relaunchable_consoles_and_helpers() {
+        for cli in [
+            "python.exe",
+            "Python",
+            "node.exe",
+            "powershell.exe",
+            "cmd.exe",
+            "EpicWebHelper.exe",
+            "language_server.exe",
+            "SpotifyLauncher.exe",
+            "GeminiAppLauncher.exe",
+            "Widgets.exe",
+            "agy.exe",
+        ] {
+            assert!(
+                is_non_relaunchable_console_or_helper(cli),
+                "{cli} doit être classé non relançable"
+            );
+        }
+        for app in [
+            "Spotify.exe",
+            "Discord.exe",
+            "chrome.exe",
+            "brave.exe",
+            "Antigravity.exe",
+            "WhatsApp.Root.exe",
+            "Gemini.exe",
+            "dfw-audio.exe",
+        ] {
+            assert!(
+                !is_non_relaunchable_console_or_helper(app),
+                "{app} doit rester relançable"
+            );
+        }
     }
 }

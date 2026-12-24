@@ -42,7 +42,7 @@ fn find_windres() -> Option<&'static str> {
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
-    println!("cargo:rerun-if-changed=assets/gamemode-rs.ico");
+    println!("cargo:rerun-if-changed=assets/DFWOptimizer.ico");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
@@ -50,9 +50,9 @@ fn main() {
     }
 
     let rc_path = Path::new("assets/app.rc");
-    let ico_path = Path::new("assets/gamemode-rs.ico");
+    let ico_path = Path::new("assets/DFWOptimizer.ico");
     if !rc_path.exists() || !ico_path.exists() {
-        println!("cargo:warning=Icône Windows introuvable (assets/app.rc ou gamemode-rs.ico)");
+        println!("cargo:warning=Icône Windows introuvable (assets/app.rc ou DFWOptimizer.ico)");
         return;
     }
 
@@ -111,6 +111,6 @@ fn main() {
     };
 
     let arg = compiled_artifact.display().to_string();
-    println!("cargo:rustc-link-arg-bin=gamemode-gui={arg}");
-    println!("cargo:rustc-link-arg-bin=gamemode-rs={arg}");
+    println!("cargo:rustc-link-arg-bin=DFWOptimizer={arg}");
+    println!("cargo:rustc-link-arg-bin=DFWOptimizer-cli={arg}");
 }

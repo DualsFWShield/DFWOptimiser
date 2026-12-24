@@ -222,7 +222,7 @@ pub fn aggregate_and_classify(
             let is_win_internal = safety::is_windows_internal_process(&acc.name);
 
             let status = if acc.contains_self {
-                AppStopStatus::Protected("processus gamemode-rs courant")
+                AppStopStatus::Protected("processus DFWOptimizer courant")
             } else if normalized_name == "idle" {
                 AppStopStatus::Protected("processus système inactif")
             } else if let Some(reason) = safety::denylist_reason_process(&acc.name) {

@@ -60,8 +60,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
 };
 
-const WINDOW_CLASS: &str = "GamemodeRsGuiClass";
-const SINGLE_INSTANCE_MUTEX: &str = "Local\\gamemode-rs-gui-instance";
+const WINDOW_CLASS: &str = "DFWOptimizerGuiClass";
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\dfw-optimizer-gui-instance";
 
 const WM_APP_STATE_UPDATED: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
@@ -186,6 +186,7 @@ enum HitTarget {
     ForceKillToggle(usize),
     RelaunchToggle(usize),
     AutoRelaunchToggle,
+    SetAllRelaunch(bool),
     RemoveKillProcess(usize),
     ToggleMemoryArea(MemoryArea),
     ToggleCleanOnGameStart,
@@ -389,7 +390,7 @@ impl AppState {
         } else {
             "En pause"
         };
-        let tip = format!("gamemode-rs — {status} ({detected_game})");
+        let tip = format!("DFWOptimizer — {status} ({detected_game})");
         let tip_wide = to_wide_null(&tip);
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -419,7 +420,7 @@ impl AppState {
         } else {
             self.icon_idle_small
         };
-        let tip_wide = to_wide_null("gamemode-rs — Surveillance passive");
+        let tip_wide = to_wide_null("DFWOptimizer — Surveillance passive");
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = self.hwnd;
@@ -615,11 +616,11 @@ impl AppState {
         let header_h = scale(48, dpi);
         Self::draw_text_in(
             hdc,
-            "gamemode-rs",
+            "DFWOptimizer",
             RECT {
                 left: m,
                 top: header_top,
-                right: m + scale(180, dpi),
+                right: m + scale(210, dpi),
                 bottom: header_top + scale(26, dpi),
             },
             COL_TEXT,
@@ -685,7 +686,7 @@ impl AppState {
         self.add_tooltip(
             pill_r,
             "badge_status",
-            "État de gamemode-rs",
+            "État de DFWOptimizer",
             "Vert : mode jeu appliqué. Bleu : détection passive Steam + watch_processes active. Gris : surveillance en pause.",
         );
 
@@ -895,7 +896,7 @@ impl AppState {
                 COL_AMBER,
                 128,
                 "Relancer en Administrateur",
-                "Redémarre gamemode-gui avec élévation UAC pour activer le nettoyeur RAM, les services Windows et le plan d'alimentation.",
+                "Redémarre DFWOptimizer avec élévation UAC pour activer le nettoyeur RAM, les services Windows et le plan d'alimentation.",
             ));
         }
         for (idx, (label, target, bg, border, width_px, tip_title, tip_body)) in
@@ -1497,11 +1498,24 @@ impl AppState {
         let hdr_y = panel.top + scale(8, dpi);
         let hdr_h = scale(28, dpi);
 
+        // Compteur des apps bureau éligibles et armées pour la relance
+        let eligible_rules: Vec<&crate::config::ProcessRule> = snap
+            .config
+            .kill_processes
+            .iter()
+            .filter(|r| {
+                !safety::is_os_auto_respawn_helper(&r.name)
+                    && !safety::is_non_relaunchable_console_or_helper(&r.name)
+            })
+            .collect();
+        let eligible_count = eligible_rules.len();
+        let armed_count = eligible_rules.iter().filter(|r| r.relaunch_on_exit).count();
+
         // Interrupteur global de relance automatique à la fin du jeu
         let auto_r = RECT {
             left: panel.left + pad,
             top: hdr_y,
-            right: panel.left + pad + scale(310, dpi),
+            right: panel.left + pad + scale(286, dpi),
             bottom: hdr_y + hdr_h,
         };
         let auto_fill = if self.hover_target == Some(HitTarget::AutoRelaunchToggle) {
@@ -1529,7 +1543,7 @@ impl AppState {
         );
         Self::draw_text_in(
             hdc,
-            "Relancer auto les apps fermées à la fin",
+            &format!("Relancer auto à la fin ({armed_count}/{eligible_count})"),
             RECT {
                 left: auto_sw.right + scale(10, dpi),
                 top: auto_r.top,
@@ -1548,14 +1562,37 @@ impl AppState {
             auto_r,
             "kl_master_relaunch",
             "Interrupteur global de relance",
-            "Si désactivé, AUCUNE application fermée ne sera relancée à la fin du jeu. Si activé, seules les applications marquées « Relance ✓ » seront relancées (en mode non-Admin normal).",
+            "Si désactivé, AUCUNE application fermée ne sera relancée à la fin du jeu. Si activé, les applications marquées « Relance ✓ » seront relancées (en mode non-Admin normal, compatible Store/MSIX et Squirrel).",
+        );
+
+        let all_on_r = RECT {
+            left: auto_r.right + scale(8, dpi),
+            top: hdr_y + scale(1, dpi),
+            right: auto_r.right + scale(88, dpi),
+            bottom: hdr_y + hdr_h - scale(1, dpi),
+        };
+        self.draw_pill_button(
+            hdc,
+            all_on_r,
+            "Toutes ✓",
+            HitTarget::SetAllRelaunch(true),
+            COL_GREEN_BG,
+            COL_GREEN,
+            COL_GREEN,
+            self.font_small_bold,
+        );
+        self.add_tooltip(
+            all_on_r,
+            "kl_all_relaunch_on",
+            "Activer la relance sur toutes les apps",
+            "Active la relance automatique sur 100 % des applications de bureau (exclut consoles/helpers comme python.exe, Widgets, launchers).",
         );
 
         Self::draw_text_in(
             hdc,
             "ON/OFF • Doux/Force • Relance • Whitelist",
             RECT {
-                left: auto_r.right + scale(10, dpi),
+                left: all_on_r.right + scale(10, dpi),
                 top: hdr_y,
                 right: panel.right - pad,
                 bottom: hdr_y + hdr_h,
@@ -1748,7 +1785,8 @@ impl AppState {
                 },
             );
 
-            let will_relaunch = optimizer::should_relaunch_rule(rule, &snap.config);
+            let non_relaunchable = safety::is_non_relaunchable_console_or_helper(&rule.name);
+            let will_relaunch = !non_relaunchable && optimizer::should_relaunch_rule(rule, &snap.config);
             let global_on = snap.config.relaunch_all_closed_apps;
             let rel_r = RECT {
                 left: fk_r.right + scale(5, dpi),
@@ -1756,46 +1794,64 @@ impl AppState {
                 right: fk_r.right + scale(72, dpi),
                 bottom: y2,
             };
-            self.draw_pill_button(
-                hdc,
-                rel_r,
-                if will_relaunch {
-                    "Relance ✓"
-                } else if rule.relaunch_on_exit && !global_on {
-                    "Relance (OFF)"
-                } else {
-                    "Relance"
-                },
-                HitTarget::RelaunchToggle(idx),
-                if will_relaunch { COL_GREEN_BG } else { COL_BTN },
-                if will_relaunch {
-                    COL_GREEN
-                } else if rule.relaunch_on_exit && !global_on {
-                    COL_AMBER
-                } else {
-                    COL_BORDER
-                },
-                if will_relaunch {
-                    COL_GREEN
-                } else if rule.relaunch_on_exit && !global_on {
-                    COL_AMBER
-                } else {
-                    COL_TEXT_MUTED
-                },
-                self.font_small_bold,
-            );
-            self.add_tooltip(
-                rel_r,
-                format!("kl_rel_{idx}"),
-                "Relance à la fermeture du jeu",
-                if !global_on {
-                    "Attention : l'interrupteur global « Relancer auto » en haut est DÉSACTIVÉ, donc aucune app ne sera relancée tant qu'il est OFF."
-                } else if will_relaunch {
-                    "Cette app sera relancée automatiquement (en mode normal non-Admin, compatible MSIX/Store et Squirrel) si elle a été fermée."
-                } else {
-                    "Ne sera pas relancée à la fermeture du jeu."
-                },
-            );
+            if non_relaunchable {
+                Self::draw_rounded_box(hdc, rel_r, COL_CARD, COL_BORDER, scale(5, dpi));
+                Self::draw_text_in(
+                    hdc,
+                    "CLI/Helper",
+                    rel_r,
+                    COL_TEXT_MUTED,
+                    self.font_small_bold,
+                    DT_CENTER,
+                );
+                self.add_tooltip(
+                    rel_r,
+                    format!("kl_rel_{idx}"),
+                    "Non relancé automatiquement",
+                    "Exécutable console ou helper interne (ex. python.exe, lanceur intermédiaire, widget OS). La relance automatique est bloquée pour éviter une fenêtre console vide.",
+                );
+            } else {
+                self.draw_pill_button(
+                    hdc,
+                    rel_r,
+                    if will_relaunch {
+                        "Relance ✓"
+                    } else if rule.relaunch_on_exit && !global_on {
+                        "Relance (OFF)"
+                    } else {
+                        "Relance"
+                    },
+                    HitTarget::RelaunchToggle(idx),
+                    if will_relaunch { COL_GREEN_BG } else { COL_BTN },
+                    if will_relaunch {
+                        COL_GREEN
+                    } else if rule.relaunch_on_exit && !global_on {
+                        COL_AMBER
+                    } else {
+                        COL_BORDER
+                    },
+                    if will_relaunch {
+                        COL_GREEN
+                    } else if rule.relaunch_on_exit && !global_on {
+                        COL_AMBER
+                    } else {
+                        COL_TEXT_MUTED
+                    },
+                    self.font_small_bold,
+                );
+                self.add_tooltip(
+                    rel_r,
+                    format!("kl_rel_{idx}"),
+                    "Relance à la fermeture du jeu",
+                    if !global_on {
+                        "Attention : l'interrupteur global « Relancer auto » en haut est DÉSACTIVÉ, donc aucune app ne sera relancée tant qu'il est OFF."
+                    } else if will_relaunch {
+                        "Cette app sera relancée automatiquement (en mode normal non-Admin, compatible MSIX/Store et Squirrel) si elle a été fermée."
+                    } else {
+                        "Ne sera pas relancée à la fermeture du jeu."
+                    },
+                );
+            }
 
             let wl_r = RECT {
                 left: rel_r.right + scale(5, dpi),
@@ -3305,6 +3361,9 @@ impl AppState {
             HitTarget::AutoRelaunchToggle => {
                 self.controller.send(WorkerCommand::ToggleAutoRelaunchAll);
             }
+            HitTarget::SetAllRelaunch(enable) => {
+                self.controller.send(WorkerCommand::SetAllRelaunch(enable));
+            }
             HitTarget::RemoveKillProcess(idx) => {
                 self.controller.send(WorkerCommand::RemoveKillProcess(idx));
             }
@@ -3378,7 +3437,7 @@ impl AppState {
             if menu.is_null() {
                 return;
             }
-            let open_lbl = to_wide_null("Ouvrir gamemode-rs");
+            let open_lbl = to_wide_null("Ouvrir DFWOptimizer");
             let act_lbl = to_wide_null("Activer maintenant");
             let res_lbl = to_wide_null("Restaurer");
             let clean_lbl = to_wide_null("Nettoyer la RAM maintenant");
@@ -3843,7 +3902,7 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
 
         let hinstance = GetModuleHandleW(null());
         let class_name = to_wide_null(WINDOW_CLASS);
-        let title = to_wide_null("gamemode-rs");
+        let title = to_wide_null("DFWOptimizer");
         let big_size = GetSystemMetrics(SM_CXICON)
             .max(GetSystemMetrics(SM_CYICON))
             .max(32);
@@ -3921,7 +3980,7 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
             if !mutex.is_null() {
                 CloseHandle(mutex);
             }
-            return Err("Impossible de créer la fenêtre Win32 gamemode-gui.".to_string());
+            return Err("Impossible de créer la fenêtre Win32 DFWOptimizer.".to_string());
         }
 
         let dark: i32 = 1;

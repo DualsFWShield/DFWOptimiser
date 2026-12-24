@@ -337,7 +337,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "gamemode_rs_state_{label}_{}_{nanos}.json",
+            "dfw_optimizer_state_{label}_{}_{nanos}.json",
             std::process::id()
         ))
     }

@@ -76,16 +76,16 @@ jobs:
           }
 
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          & $iscc "/DAppVersion=$appVersion" installer\gamemode-rs.iss
+          & $iscc "/DAppVersion=$appVersion" installer\DFWOptimizer.iss
           if ($LASTEXITCODE -ne 0) {
             throw "ISCC a échoué avec le code $LASTEXITCODE"
           }
 
-          Copy-Item -Path target\release\gamemode-rs.exe -Destination dist\gamemode-rs.exe -Force
-          Copy-Item -Path target\release\gamemode-gui.exe -Destination dist\gamemode-gui.exe -Force
+          Copy-Item -Path target\release\DFWOptimizer-cli.exe -Destination dist\DFWOptimizer-cli.exe -Force
+          Copy-Item -Path target\release\DFWOptimizer.exe -Destination dist\DFWOptimizer.exe -Force
 
           $hashes = @()
-          foreach ($file in @('gamemode-rs.exe', 'gamemode-gui.exe', 'gamemode-rs-setup.exe')) {
+          foreach ($file in @('DFWOptimizer-cli.exe', 'DFWOptimizer.exe', 'DFWOptimizer-setup.exe')) {
             $hash = (Get-FileHash -Path "dist\$file" -Algorithm SHA256).Hash.ToLowerInvariant()
             $hashes += "$hash  $file"
           }
@@ -104,12 +104,12 @@ jobs:
           $displayVersion = '${{ steps.installer.outputs.display_version }}'
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
           $notes = @"
-          Build automatique de **gamemode-rs** ($displayVersion, commit ``$shortSha``).
+          Build automatique de **DFWOptimizer** ($displayVersion, commit ``$shortSha``).
 
           ### Fichiers inclus
-          - ``gamemode-rs-setup.exe`` : installateur Windows 11 avec les deux exécutables (CLI + GUI) et démarrage automatique de la GUI dans la zone de notification (tâche planifiée administrateur).
-          - ``gamemode-gui.exe`` : application de bureau native Win32 ultra-légère (sans WebView2 ni Electron, 0 Mo VRAM, console absente, zone de notification).
-          - ``gamemode-rs.exe`` : binaire CLI portable autonome.
+          - ``DFWOptimizer-setup.exe`` : installateur Windows 11 avec les deux exécutables (CLI + GUI) et démarrage automatique de la GUI dans la zone de notification (tâche planifiée administrateur).
+          - ``DFWOptimizer.exe`` : application de bureau native Win32 ultra-légère (sans WebView2 ni Electron, 0 Mo VRAM, console absente, zone de notification).
+          - ``DFWOptimizer-cli.exe`` : binaire CLI portable autonome.
           - ``SHA256SUMS.txt`` : empreintes SHA-256.
           "@
 
@@ -117,9 +117,9 @@ jobs:
           Set-Content -Path $notesFile -Value $notes -Encoding utf8NoBOM
 
           $assets = @(
-            'dist\gamemode-rs.exe',
-            'dist\gamemode-gui.exe',
-            'dist\gamemode-rs-setup.exe',
+            'dist\DFWOptimizer-cli.exe',
+            'dist\DFWOptimizer.exe',
+            'dist\DFWOptimizer-setup.exe',
             'dist\SHA256SUMS.txt'
           )
 
@@ -130,7 +130,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $prevNative
 
           if ($tagName -eq 'latest') {
-            $title = 'gamemode-rs (latest)'
+            $title = 'DFWOptimizer (latest)'
             if ($releaseExists) {
               gh api --method PATCH "repos/$env:GITHUB_REPOSITORY/git/refs/tags/latest" -f "sha=$env:GITHUB_SHA" -F "force=true" | Out-Null
               gh release upload latest @assets --clobber
@@ -139,7 +139,7 @@ jobs:
               gh release create latest @assets --target "$env:GITHUB_SHA" --title $title --latest --notes-file $notesFile
             }
           } else {
-            $title = "gamemode-rs $displayVersion"
+            $title = "DFWOptimizer $displayVersion"
             if ($releaseExists) {
               gh release upload $tagName @assets --clobber
               gh release edit $tagName --title $title --latest --notes-file $notesFile

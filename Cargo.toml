@@ -1,20 +1,20 @@
 [package]
-name = "gamemode-rs"
+name = "dfw-optimizer"
 version = "0.1.0"
 edition = "2021"
 description = "Outil CLI et GUI native ultra-léger qui libère RAM/CPU/VRAM pendant un jeu Steam ou Valorant puis restaure automatiquement l'état précédent."
 
 [lib]
-name = "gamemode_rs"
+name = "dfw_optimizer"
 path = "src/lib.rs"
 
 [[bin]]
-name = "gamemode-rs"
-path = "src/bin/gamemode-rs.rs"
+name = "DFWOptimizer-cli"
+path = "src/bin/dfw-optimizer-cli.rs"
 
 [[bin]]
-name = "gamemode-gui"
-path = "src/bin/gamemode-gui.rs"
+name = "DFWOptimizer"
+path = "src/bin/dfw-optimizer-gui.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -38,6 +38,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

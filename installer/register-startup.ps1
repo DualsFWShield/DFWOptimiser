@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('Install', 'Uninstall')]
     [string]$Action,
@@ -9,10 +9,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$TaskName = 'gamemode-rs'
+$TaskName = 'DFWOptimizer'
+$LegacyTaskName = 'gamemode-rs'
 
 if ($Action -eq 'Uninstall') {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
     exit 0
 }
 
@@ -22,8 +24,9 @@ if ([string]::IsNullOrWhiteSpace($ExePath)) {
 
 $WorkDir = Split-Path -Parent $ExePath
 
-# Remplace proprement une tâche existante lors d'une mise à jour
+# Remplace proprement une tâche existante lors d'une mise à jour / migration
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
 
 $TaskAction = New-ScheduledTaskAction -Execute $ExePath -Argument $Arguments -WorkingDirectory $WorkDir
 $TaskTrigger = New-ScheduledTaskTrigger -AtLogOn
@@ -43,5 +46,5 @@ Register-ScheduledTask `
     -Trigger $TaskTrigger `
     -Principal $TaskPrincipal `
     -Settings $TaskSettings `
-    -Description 'Surveillance passive gamemode-rs / gamemode-gui (libère RAM/CPU/VRAM en jeu et restaure automatiquement).' `
+    -Description 'Surveillance passive DFWOptimizer (libère RAM/CPU/VRAM en jeu et restaure automatiquement).' `
     -Force | Out-Null

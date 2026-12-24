@@ -8,7 +8,7 @@ mod win32_ui;
 
 use std::path::PathBuf;
 
-/// Options de lancement de `gamemode-gui`.
+/// Options de lancement de `DFWOptimizer`.
 #[derive(Debug, Clone)]
 pub struct GuiOptions {
     pub config_path: PathBuf,
@@ -24,5 +24,5 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn run(_opts: GuiOptions) -> Result<(), String> {
-    Err("L'interface graphique native gamemode-gui est disponible uniquement sous Windows.".to_string())
+    Err("L'interface graphique native DFWOptimizer est disponible uniquement sous Windows.".to_string())
 }
