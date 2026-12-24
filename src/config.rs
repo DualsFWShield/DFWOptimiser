@@ -100,6 +100,13 @@ pub struct Config {
     /// Whitelists d'applications conditionnées à la détection d'un jeu précis.
     #[serde(default)]
     pub game_whitelists: Vec<GameWhitelist>,
+    /// Jeux identifiés dynamiquement par la surveillance (rempli automatiquement).
+    #[serde(default)]
+    pub detected_games: Vec<String>,
+    /// Applications observées ouvertes pendant un jeu détecté (rempli automatiquement,
+    /// sert uniquement à suggérer des entrées dans la whitelist par jeu).
+    #[serde(default)]
+    pub observed_game_apps: Vec<GameWhitelist>,
     #[serde(default)]
     pub stop_services: Vec<ServiceRule>,
     #[serde(default)]
@@ -147,6 +154,8 @@ impl Default for Config {
             game_power_plan_guid: default_power_plan_guid(),
             relaunch_all_closed_apps: true,
             relaunch_exclusions: Vec::new(),
+            detected_games: Vec::new(),
+            observed_game_apps: Vec::new(),
             kill_processes: vec![
                 // Activés par défaut (faible risque, utiles à fermer en jeu)
                 ProcessRule {
@@ -323,6 +332,68 @@ impl ValidationReport {
 }
 
 impl Config {
+    /// Enregistre un jeu détecté dynamiquement par la surveillance.
+    /// Retourne `true` si la liste a changé.
+    pub fn record_detected_game(&mut self, game: &str) -> bool {
+        let trimmed = game.trim();
+        let norm = safety::normalize_process_name(trimmed);
+        if norm.is_empty()
+            || self
+                .detected_games
+                .iter()
+                .any(|g| safety::normalize_process_name(g) == norm)
+        {
+            return false;
+        }
+        self.detected_games.push(trimmed.to_string());
+        true
+    }
+
+    /// Enregistre les applications observées ouvertes pendant un jeu détecté
+    /// (stockées à titre de suggestions pour la whitelist par jeu, plafonnées).
+    /// Retourne `true` si la liste a changé.
+    pub fn record_observed_apps(&mut self, game: &str, app_names: &[String]) -> bool {
+        const MAX_APPS_PER_GAME: usize = 12;
+        let game_trimmed = game.trim();
+        let game_norm = safety::normalize_process_name(game_trimmed);
+        if game_norm.is_empty() || app_names.is_empty() {
+            return false;
+        }
+        let entry = match self
+            .observed_game_apps
+            .iter_mut()
+            .find(|e| safety::normalize_process_name(&e.game) == game_norm)
+        {
+            Some(existing) => existing,
+            None => {
+                self.observed_game_apps.push(GameWhitelist {
+                    game: game_trimmed.to_string(),
+                    processes: Vec::new(),
+                });
+                self.observed_game_apps.last_mut().unwrap()
+            }
+        };
+        let mut changed = false;
+        for name in app_names {
+            let name_trimmed = name.trim();
+            let norm = safety::normalize_process_name(name_trimmed);
+            if norm.is_empty() || norm == game_norm || entry.processes.len() >= MAX_APPS_PER_GAME
+            {
+                continue;
+            }
+            if entry
+                .processes
+                .iter()
+                .any(|p| safety::normalize_process_name(p) == norm)
+            {
+                continue;
+            }
+            entry.processes.push(name_trimmed.to_string());
+            changed = true;
+        }
+        changed
+    }
+
     /// Valide la cohérence de la configuration et signale les entrées bloquées par la denylist.
     /// Les entrées en denylist ne font pas échouer le chargement : elles restent simplement
     /// ignorées de manière inconditionnelle à l'exécution.

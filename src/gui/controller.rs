@@ -149,6 +149,8 @@ pub struct UiSnapshot {
     pub last_memory_clean: Option<MemoryCleanReport>,
     pub memory_clean_in_progress: bool,
     pub disk_entries: Vec<DiskEntryView>,
+    /// Préréglage dont la sélection courante correspond exactement (None = personnalisée).
+    pub disk_active_preset: Option<disk_cleaner::DiskCleanPreset>,
     pub disk_loaded: bool,
     pub disk_busy: bool,
     pub disk_status: String,
@@ -185,6 +187,7 @@ impl UiSnapshot {
             last_memory_clean: None,
             memory_clean_in_progress: false,
             disk_entries: Vec::new(),
+            disk_active_preset: None,
             disk_loaded: false,
             disk_busy: false,
             disk_status: "Ouvrez cet onglet pour charger les règles Winapp2 / Winsys.".to_string(),
@@ -1219,7 +1222,15 @@ fn run_restore(
     }
 }
 
-fn build_disk_views(cache: &DiskRuntimeCache, cfg: &Config) -> (Vec<DiskEntryView>, u64) {
+fn build_disk_views(
+    cache: &DiskRuntimeCache,
+    cfg: &Config,
+) -> (
+    Vec<DiskEntryView>,
+    u64,
+    Option<disk_cleaner::DiskCleanPreset>,
+) {
+    let active_preset = cfg.disk_cleaner.active_preset(&cache.entries);
     let mut views = Vec::with_capacity(cache.entries.len());
     let mut total = 0u64;
     for entry in &cache.entries {
@@ -1258,7 +1269,7 @@ fn build_disk_views(cache: &DiskRuntimeCache, cfg: &Config) -> (Vec<DiskEntryVie
             bytes,
         });
     }
-    (views, total)
+    (views, total, active_preset)
 }
 
 fn spawn_disk_load(
@@ -1281,7 +1292,7 @@ fn spawn_disk_load(
         .name("dfw-optimizer-disk-load".to_string())
         .spawn(move || {
             let db = disk_cleaner::load_installed_entries(&cfg.disk_cleaner, win_utils::is_elevated());
-            let (views, total) = {
+            let (views, total, active_preset) = {
                 let mut c = cache.lock().unwrap();
                 c.entries = db.entries;
                 c.scans.clear();
@@ -1291,6 +1302,7 @@ fn spawn_disk_load(
             {
                 let mut s = shared.lock().unwrap();
                 s.disk_entries = views;
+                s.disk_active_preset = active_preset;
                 s.disk_loaded = true;
                 s.disk_busy = false;
                 s.disk_reclaimable_bytes = total;
@@ -1375,13 +1387,14 @@ fn spawn_disk_scan(
             }
 
             let cancelled = cancel.load(Ordering::Relaxed);
-            let (views, total_bytes) = {
+            let (views, total_bytes, active_preset) = {
                 let c = cache.lock().unwrap();
                 build_disk_views(&c, &cfg)
             };
             {
                 let mut s = shared.lock().unwrap();
                 s.disk_entries = views;
+                s.disk_active_preset = active_preset;
                 s.disk_busy = false;
                 s.disk_reclaimable_bytes = total_bytes;
                 let status_line = if cancelled {
@@ -1438,7 +1451,7 @@ fn spawn_disk_clean(
                     &cfg.disk_cleaner,
                     win_utils::is_elevated(),
                 );
-                let (views, total) = {
+                let (views, total, active_preset) = {
                     let mut c = cache.lock().unwrap();
                     c.entries = db.entries;
                     c.scans.clear();
@@ -1448,6 +1461,7 @@ fn spawn_disk_clean(
                 {
                     let mut s = shared.lock().unwrap();
                     s.disk_entries = views;
+                    s.disk_active_preset = active_preset;
                     s.disk_loaded = true;
                     s.disk_reclaimable_bytes = total;
                     s.disk_source_summary = db.source_summary.clone();
@@ -1515,7 +1529,7 @@ fn spawn_disk_clean(
             }
 
             let cancelled = cancel.load(Ordering::Relaxed);
-            let (views, remaining_bytes) = {
+            let (views, remaining_bytes, active_preset) = {
                 let c = cache.lock().unwrap();
                 build_disk_views(&c, &cfg)
             };
@@ -1528,6 +1542,7 @@ fn spawn_disk_clean(
             {
                 let mut s = shared.lock().unwrap();
                 s.disk_entries = views;
+                s.disk_active_preset = active_preset;
                 s.disk_busy = false;
                 s.disk_reclaimable_bytes = remaining_bytes;
                 s.disk_last_freed_bytes = Some(freed_total);
@@ -1875,13 +1890,14 @@ fn worker_loop(
                     if let Some(entry) = target_opt {
                         let next_sel = active_config.disk_cleaner.toggle_entry(&entry);
                         let _ = active_config.save_to_path(&opts.config_path);
-                        let (views, total) = {
+                        let (views, total, active_preset) = {
                             let c = disk_cache.lock().unwrap();
                             build_disk_views(&c, &active_config)
                         };
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.config = active_config.clone();
                             s.disk_entries = views;
+                            s.disk_active_preset = active_preset;
                             s.disk_reclaimable_bytes = total;
                             s.push_log(format!(
                                 "[DISQUE] '{}' : {}",
@@ -1903,7 +1919,7 @@ fn worker_loop(
                     } else {
                         active_config.disk_cleaner.apply_preset(&entries, preset);
                         let _ = active_config.save_to_path(&opts.config_path);
-                        let (views, total) = {
+                        let (views, total, active_preset) = {
                             let c = disk_cache.lock().unwrap();
                             build_disk_views(&c, &active_config)
                         };
@@ -1911,6 +1927,7 @@ fn worker_loop(
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.config = active_config.clone();
                             s.disk_entries = views;
+                            s.disk_active_preset = active_preset;
                             s.disk_reclaimable_bytes = total;
                             s.push_log(format!(
                                 "[DISQUE] Préréglage « {} » appliqué ({selected}/{} règles cochées).",
@@ -1929,13 +1946,14 @@ fn worker_loop(
                         active_config.disk_cleaner.set_entry_selected(e, false);
                     }
                     let _ = active_config.save_to_path(&opts.config_path);
-                    let (views, total) = {
+                    let (views, total, active_preset) = {
                         let c = disk_cache.lock().unwrap();
                         build_disk_views(&c, &active_config)
                     };
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.config = active_config.clone();
                         s.disk_entries = views;
+                        s.disk_active_preset = active_preset;
                         s.disk_reclaimable_bytes = total;
                         s.push_log("[DISQUE] Toutes les règles disque décochées.");
                     });
@@ -2305,9 +2323,43 @@ fn worker_loop(
                 live_metrics.net =
                     refresh_live_net(&mut net_monitor, &mut last_live_ping, &mut last_ping_at);
                 let live_apps = analyzer.sample(&active_config);
+
+                // Apprentissage dynamique : jeux réellement détectés + applis observées
+                // ouvertes pendant ces jeux (suggestions pour la whitelist par jeu).
+                let mut learned_config_changed = false;
+                if let Some(ref game_name) = detected_process {
+                    if active_config.record_detected_game(game_name) {
+                        learned_config_changed = true;
+                    }
+                    let observed: Vec<String> = live_apps
+                        .iter()
+                        .filter(|a| a.stoppable)
+                        .filter(|a| {
+                            a.normalized_name != safety::normalize_process_name(game_name)
+                                && !detect::is_known_game_process(&a.name)
+                        })
+                        .take(12)
+                        .map(|a| a.name.clone())
+                        .collect();
+                    if active_config.record_observed_apps(game_name, &observed) {
+                        learned_config_changed = true;
+                    }
+                }
+                if learned_config_changed {
+                    let _ = active_config.save_to_path(&opts.config_path);
+                }
+                let learned_snapshot = if learned_config_changed {
+                    Some(active_config.clone())
+                } else {
+                    None
+                };
+
                 update_and_notify(&shared, notify.as_ref(), |s| {
                     s.detected_game = detected_label;
                     s.detected_game_process = detected_process;
+                    if let Some(ref cfg_snapshot) = learned_snapshot {
+                        s.config = cfg_snapshot.clone();
+                    }
                     s.debounce_state = if manual_active {
                         "manual"
                     } else if watching {

@@ -2236,15 +2236,25 @@ impl PeakApp {
             theme.text_dim,
             Align::Left,
         );
-        let count_w = 170.0;
+        let active_preset = snap.disk_active_preset;
+        let count_w = 250.0;
         let count_r = Rect::new(inner.right() - count_w, presets_y + 6.0, count_w, 20.0);
         let selected_total = snap.disk_entries.iter().filter(|e| e.selected).count();
+        let preset_label = match active_preset {
+            Some(p) => format!("Préréglage « {} »", p.label_fr()),
+            None => "Sélection personnalisée".to_string(),
+        };
         ui.text_in(
             count_r,
-            &format!("{selected_total} / {} règles cochées", snap.disk_entries.len()),
+            &format!(
+                "{preset_label} · {selected_total} / {} règles cochées",
+                snap.disk_entries.len()
+            ),
             12.0,
             Weight::Medium,
-            if selected_total > 0 {
+            if active_preset.is_some() {
+                theme.accent
+            } else if selected_total > 0 {
                 theme.text_dim
             } else {
                 theme.text_faint
@@ -2255,27 +2265,38 @@ impl PeakApp {
         let mut preset_tips: Vec<(Rect, String, String, String)> = Vec::new();
         for preset in disk_cleaner::DiskCleanPreset::all() {
             let label = preset.label_fr();
-            let w = (measure(label, 12.0, Weight::Semibold) + 28.0).max(54.0);
+            let is_active = active_preset == Some(preset);
+            let icon_w = if is_active { 18.0 } else { 0.0 };
+            let w = (measure(label, 12.0, Weight::Semibold) + 28.0 + icon_w).max(54.0);
             if px + w > count_r.x - 8.0 {
                 break;
             }
             let pr = Rect::new(px, presets_y, w, 32.0);
             let resp = ui.at(pr, |ui| {
-                Button::new(label)
-                    .small()
-                    .pill()
-                    .secondary()
-                    .full_width()
-                    .show(ui)
+                let mut btn = Button::new(label).small().pill().full_width();
+                if is_active {
+                    btn = btn.trailing_icon(Icon::Check);
+                } else {
+                    btn = btn.secondary();
+                }
+                btn.show(ui)
             });
             if resp.clicked {
                 actions.push(UiAction::Command(WorkerCommand::ApplyDiskPreset(preset)));
             }
+            let mut tip = preset.hint_fr().to_string();
+            if is_active {
+                tip.push_str("\nPréréglage actif : la sélection correspond exactement à ce préréglage.");
+            }
             preset_tips.push((
                 pr,
                 format!("dc_preset_{}", label),
-                format!("Préréglage « {} »", label),
-                preset.hint_fr().to_string(),
+                format!(
+                    "Préréglage « {} »{}",
+                    label,
+                    if is_active { " · actif" } else { "" }
+                ),
+                tip,
             ));
             px += w + 6.0;
         }
@@ -3214,33 +3235,43 @@ impl PeakApp {
                         Align::Left,
                     );
                     ui.caption(
-                        "Applications à ne pas fermer uniquement quand le jeu sélectionné est détecté. Cliquez un jeu puis les apps à protéger (surlignées = protégées) ; hors de ce jeu, ces apps suivent les règles normales.",
+                        "Applications à ne pas fermer uniquement quand le jeu sélectionné est détecté. Jeux et apps sont détectés dynamiquement (jeu en cours, jeux déjà détectés par la surveillance, apps observées pendant le jeu et apps ouvertes). Cliquez un jeu puis les apps à protéger (surlignées = protégées) ; hors de ce jeu, ces apps suivent les règles normales.",
                     );
 
-                    // 1) Jeux suggérés : jeu détecté, jeux déjà configurés puis jeux courants.
+                    // 1) Jeux dynamiques uniquement : jeu détecté maintenant, jeux détectés
+                    // précédemment (appris automatiquement) et jeux déjà configurés.
+                    // Aucune liste de jeux n'est préencodée dans l'interface.
+                    let display_label = |proc_name: &str| -> String {
+                        let norm = safety::normalize_process_name(proc_name);
+                        snap.analyzed_apps
+                            .iter()
+                            .find(|a| {
+                                a.normalized_name == norm
+                                    && !a.display_name.trim().is_empty()
+                                    && safety::normalize_process_name(&a.display_name) != ""
+                            })
+                            .map(|a| a.display_name.clone())
+                            .unwrap_or_else(|| pretty_app_name(proc_name))
+                    };
                     let mut games: Vec<(String, String)> = Vec::new();
                     {
                         let mut seen: Vec<String> = Vec::new();
-                        let mut add_game = |proc_name: &str, label: Option<&str>| {
+                        let mut add_game = |proc_name: &str| {
                             let norm = safety::normalize_process_name(proc_name);
                             if norm.is_empty() || seen.iter().any(|s| s == &norm) {
                                 return;
                             }
                             seen.push(norm);
-                            let lbl = match label {
-                                Some(l) if !l.trim().is_empty() => l.trim().to_string(),
-                                _ => pretty_app_name(proc_name),
-                            };
-                            games.push((proc_name.trim().to_string(), lbl));
+                            games.push((proc_name.trim().to_string(), display_label(proc_name)));
                         };
                         if let Some(ref p) = snap.detected_game_process {
-                            add_game(p, None);
+                            add_game(p);
+                        }
+                        for g in &snap.config.detected_games {
+                            add_game(g);
                         }
                         for entry in &snap.config.game_whitelists {
-                            add_game(&entry.game, None);
-                        }
-                        for (proc_name, label) in COMMON_GAMES {
-                            add_game(proc_name, Some(label));
+                            add_game(&entry.game);
                         }
                     }
 
@@ -3345,6 +3376,16 @@ impl PeakApp {
                         .find(|e| safety::normalize_process_name(&e.game) == selected_norm)
                         .map(|e| e.processes.clone())
                         .unwrap_or_default();
+                    // Applications dynamiques uniquement : entrées déjà configurées,
+                    // applis observées ouvertes pendant ce jeu (auto-apprises) et applis
+                    // actuellement ouvertes/stoppables. Aucune liste d'applis n'est préencodée.
+                    let observed_procs: Vec<String> = snap
+                        .config
+                        .observed_game_apps
+                        .iter()
+                        .find(|e| safety::normalize_process_name(&e.game) == selected_norm)
+                        .map(|e| e.processes.clone())
+                        .unwrap_or_default();
                     let mut apps: Vec<(String, String)> = Vec::new();
                     {
                         let mut seen: Vec<String> = Vec::new();
@@ -3356,19 +3397,59 @@ impl PeakApp {
                             seen.push(norm);
                             let lbl = match label {
                                 Some(l) if !l.trim().is_empty() => l.trim().to_string(),
-                                _ => pretty_app_name(proc_name),
+                                _ => display_label(proc_name),
                             };
                             apps.push((proc_name.trim().to_string(), lbl));
                         };
                         for p in &existing_procs {
                             add_app(p, None);
                         }
-                        for (proc_name, label) in suggested_apps_for_game(&sel_game_raw) {
-                            add_app(proc_name, Some(label));
+                        for p in &observed_procs {
+                            add_app(p, None);
                         }
-                        for app in snap.analyzed_apps.iter().filter(|a| a.stoppable).take(10) {
-                            add_app(&app.name, Some(&app.display_name));
+                    }
+                    // Applis actuellement ouvertes et stoppables (hors jeu et doublons).
+                    {
+                        let mut seen_names: Vec<String> = existing_procs
+                            .iter()
+                            .chain(observed_procs.iter())
+                            .map(|p| safety::normalize_process_name(p))
+                            .collect();
+                        seen_names.push(selected_norm.clone());
+                        let mut live_candidates: Vec<(String, String)> = Vec::new();
+                        for app in snap.analyzed_apps.iter().filter(|a| a.stoppable) {
+                            let norm = safety::normalize_process_name(&app.name);
+                            if norm.is_empty() || seen_names.contains(&norm) {
+                                continue;
+                            }
+                            seen_names.push(norm);
+                            live_candidates.push((app.name.clone(), app.display_name.clone()));
+                            if live_candidates.len() >= 12 {
+                                break;
+                            }
                         }
+                        for (name, label) in live_candidates {
+                            let norm = safety::normalize_process_name(&name);
+                            if apps
+                                .iter()
+                                .any(|(p, _)| safety::normalize_process_name(p) == norm)
+                            {
+                                continue;
+                            }
+                            apps.push((
+                                name.trim().to_string(),
+                                if label.trim().is_empty() {
+                                    display_label(&name)
+                                } else {
+                                    label
+                                },
+                            ));
+                        }
+                    }
+                    if games.is_empty() {
+                        ui.caption(
+                            "Aucun jeu détecté pour l'instant : lancez un jeu pour qu'il soit détecté automatiquement, ou ajoutez-le ci-dessous.",
+                        );
                     }
                     if selected_norm.is_empty() {
                         ui.caption("Aucun jeu sélectionné : ajoutez un jeu ci-dessous.");
@@ -3421,7 +3502,7 @@ impl PeakApp {
                             self.note_tip(ui, r, k, t, b);
                         }
                         ui.caption(
-                            "Astuce : les apps actuellement ouvertes et stoppables sont proposées automatiquement.",
+                            "Les apps proposées sont celles observées ouvertes pendant ce jeu et celles actuellement ouvertes/stoppables (détection dynamique).",
                         );
                     }
 
@@ -3810,175 +3891,9 @@ impl PeakApp {
     }
 }
 
-/// Jeux courants proposés dans la whitelist par jeu (processus, libellé lisible).
-const COMMON_GAMES: &[(&str, &str)] = &[
-    ("League of Legends.exe", "League of Legends"),
-    ("VALORANT-Win64-Shipping.exe", "VALORANT"),
-    ("cs2.exe", "Counter-Strike 2"),
-    ("FortniteClient-Win64-Shipping.exe", "Fortnite"),
-    ("r5apex.exe", "Apex Legends"),
-    ("GTA5.exe", "GTA V"),
-    ("RocketLeague.exe", "Rocket League"),
-    ("Overwatch.exe", "Overwatch 2"),
-    ("Dota2.exe", "Dota 2"),
-    ("RobloxPlayerBeta.exe", "Roblox"),
-    ("Minecraft.Windows.exe", "Minecraft"),
-    ("marvelrivals-Win64-Shipping.exe", "Marvel Rivals"),
-    ("helldivers2.exe", "Helldivers 2"),
-    ("EscapeFromTarkov.exe", "Escape from Tarkov"),
-    ("RainbowSix.exe", "Rainbow Six Siege"),
-    ("tslgame.exe", "PUBG"),
-    ("BaldursGate3.exe", "Baldur's Gate 3"),
-    ("eldenring.exe", "Elden Ring"),
-    ("Cyberpunk2077.exe", "Cyberpunk 2077"),
-    ("PathOfExile.exe", "Path of Exile"),
-    ("Warframe.x64.exe", "Warframe"),
-    ("destiny2.exe", "Destiny 2"),
-    ("wow.exe", "World of Warcraft"),
-];
-
-/// Applications courantes (libellé lisible + couleur de marque).
-const COMMON_APPS: &[(&str, &str)] = &[
-    ("Discord.exe", "Discord"),
-    ("Spotify.exe", "Spotify"),
-    ("Medal.exe", "Medal.tv"),
-    ("Overwolf.exe", "Overwolf"),
-    ("obs64.exe", "OBS Studio"),
-    ("Blitz.exe", "Blitz"),
-    ("RiotClientServices.exe", "Riot Client"),
-    ("ValoTracker.exe", "Valo Tracker"),
-    ("CurseForge.exe", "CurseForge"),
-    ("chrome.exe", "Google Chrome"),
-    ("firefox.exe", "Mozilla Firefox"),
-    ("msedge.exe", "Microsoft Edge"),
-    ("opera.exe", "Opera"),
-    ("brave.exe", "Brave"),
-    ("steam.exe", "Steam"),
-    ("EpicGamesLauncher.exe", "Epic Games"),
-];
-
-/// Apps couramment utiles à garder ouvertes selon le jeu (processus, libellé).
-fn suggested_apps_for_game(game: &str) -> &'static [(&'static str, &'static str)] {
-    let g = safety::normalize_process_name(game);
-    if g.contains("league") {
-        &[
-            ("Blitz.exe", "Blitz"),
-            ("Spotify.exe", "Spotify"),
-            ("Discord.exe", "Discord"),
-            ("Medal.exe", "Medal.tv"),
-            ("obs64.exe", "OBS Studio"),
-        ]
-    } else if g.contains("valorant") {
-        &[
-            ("Medal.exe", "Medal.tv"),
-            ("Overwolf.exe", "Overwolf"),
-            ("ValoTracker.exe", "Valo Tracker"),
-            ("Discord.exe", "Discord"),
-            ("Spotify.exe", "Spotify"),
-        ]
-    } else if g.contains("cs2") {
-        &[
-            ("Medal.exe", "Medal.tv"),
-            ("Overwolf.exe", "Overwolf"),
-            ("Discord.exe", "Discord"),
-            ("Spotify.exe", "Spotify"),
-            ("obs64.exe", "OBS Studio"),
-        ]
-    } else if g.contains("minecraft") {
-        &[
-            ("Discord.exe", "Discord"),
-            ("Spotify.exe", "Spotify"),
-            ("obs64.exe", "OBS Studio"),
-            ("CurseForge.exe", "CurseForge"),
-        ]
-    } else if g.contains("wow") {
-        &[
-            ("Discord.exe", "Discord"),
-            ("Spotify.exe", "Spotify"),
-            ("CurseForge.exe", "CurseForge"),
-            ("Overwolf.exe", "Overwolf"),
-        ]
-    } else {
-        &[
-            ("Discord.exe", "Discord"),
-            ("Spotify.exe", "Spotify"),
-            ("Medal.exe", "Medal.tv"),
-            ("Overwolf.exe", "Overwolf"),
-            ("obs64.exe", "OBS Studio"),
-        ]
-    }
-}
-
-/// Couleur du badge d'une app/jeu : couleur de marque connue, sinon palette dérivée du nom.
+/// Couleur du badge d'une app/jeu : palette déterministe dérivée du nom (aucune liste préencodée).
 fn app_color(process: &str) -> Color {
     let norm = safety::normalize_process_name(process);
-    let contains_any = |needles: &[&str]| needles.iter().any(|n| norm.contains(n));
-    let brand: Option<u32> = if contains_any(&["league of legends"]) {
-        Some(0xD13639)
-    } else if contains_any(&["valorant"]) {
-        Some(0xFF4655)
-    } else if contains_any(&["cs2"]) {
-        Some(0xDE9B35)
-    } else if contains_any(&["fortnite"]) {
-        Some(0x8B5CF6)
-    } else if contains_any(&["discord"]) {
-        Some(0x5865F2)
-    } else if contains_any(&["spotify"]) {
-        Some(0x1DB954)
-    } else if contains_any(&["chrome"]) {
-        Some(0x4285F4)
-    } else if contains_any(&["firefox"]) {
-        Some(0xFF7139)
-    } else if contains_any(&["msedge"]) {
-        Some(0x0F9BD7)
-    } else if contains_any(&["opera"]) {
-        Some(0xFF1B2D)
-    } else if contains_any(&["brave"]) {
-        Some(0xFB542B)
-    } else if contains_any(&["steam"]) {
-        Some(0x1B77D4)
-    } else if contains_any(&["epicgames"]) {
-        Some(0x6B7280)
-    } else if contains_any(&["blitz"]) {
-        Some(0x7C3AED)
-    } else if contains_any(&["medal"]) {
-        Some(0xE11D48)
-    } else if contains_any(&["overwolf"]) {
-        Some(0xF59E0B)
-    } else if contains_any(&["obs"]) {
-        Some(0x5B5BD6)
-    } else if contains_any(&["tracker"]) {
-        Some(0xFF4655)
-    } else if contains_any(&["riot"]) {
-        Some(0xD13639)
-    } else if contains_any(&["overwatch"]) {
-        Some(0xF99E1A)
-    } else if contains_any(&["gta"]) {
-        Some(0xE8A33D)
-    } else if contains_any(&["rocketleague"]) {
-        Some(0x2563EB)
-    } else if contains_any(&["dota"]) {
-        Some(0xC23C2A)
-    } else if contains_any(&["roblox"]) {
-        Some(0xE2231A)
-    } else if contains_any(&["minecraft"]) {
-        Some(0x5B8731)
-    } else if contains_any(&["apex"]) {
-        Some(0xDA292A)
-    } else if contains_any(&["rainbow"]) {
-        Some(0x3B82F6)
-    } else if contains_any(&["tarkov"]) {
-        Some(0x6B7280)
-    } else if contains_any(&["tslgame"]) {
-        Some(0xF2A900)
-    } else if contains_any(&["curseforge"]) {
-        Some(0xF97316)
-    } else {
-        None
-    };
-    if let Some(hex) = brand {
-        return Color::hex(hex);
-    }
     const PALETTE: [u32; 10] = [
         0x3B82F6, 0x8B5CF6, 0xEC4899, 0xF97316, 0x10B981, 0x06B6D4, 0xEAB308, 0xEF4444, 0x6366F1,
         0x14B8A6,
@@ -3991,17 +3906,12 @@ fn app_color(process: &str) -> Color {
     Color::hex(PALETTE[(h % PALETTE.len() as u64) as usize])
 }
 
-/// Nom lisible d'un processus (sans `.exe`, libellés connus, suffixes techniques retirés).
+/// Nom lisible d'un processus : sans `.exe` ni suffixes techniques (le nom d'affichage réel
+/// vient de l'analyseur quand le processus est ouvert).
 fn pretty_app_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
-    }
-    let norm = safety::normalize_process_name(trimmed);
-    for (proc_name, label) in COMMON_GAMES.iter().chain(COMMON_APPS.iter()) {
-        if safety::normalize_process_name(proc_name) == norm {
-            return (*label).to_string();
-        }
     }
     let base = if trimmed.to_ascii_lowercase().ends_with(".exe") {
         &trimmed[..trimmed.len() - 4]
@@ -4022,24 +3932,12 @@ fn pretty_app_name(raw: &str) -> String {
     }
 }
 
-/// Initiales courtes affichées dans le badge vectoriel.
-fn app_initial(process: &str, label: &str) -> String {
-    let norm = safety::normalize_process_name(process);
-    let alias: &[(&str, &str)] = &[
-        ("league of legends", "LoL"),
-        ("rocketleague", "RL"),
-        ("dota2", "D2"),
-        ("cs2", "CS"),
-    ];
-    for (needle, short) in alias {
-        if norm.contains(needle) {
-            return (*short).to_string();
-        }
-    }
+/// Initiale affichée dans le badge vectoriel (première lettre/chiffre du libellé).
+fn app_initial(_process: &str, label: &str) -> String {
     let src = if !label.trim().is_empty() {
         label
     } else {
-        process
+        _process
     };
     let cleaned = src.trim();
     let cleaned = cleaned
@@ -4053,7 +3951,6 @@ fn app_initial(process: &str, label: &str) -> String {
     }
     "?".to_string()
 }
-
 /// Badge vectoriel (tuile arrondie colorée + initiale), sans extraction d'image bitmap.
 fn draw_app_badge(ui: &mut Ui<'_>, rect: Rect, process: &str, label: &str) {
     let color = app_color(process);
@@ -4213,6 +4110,14 @@ mod tests {
             game: "League of Legends.exe".to_string(),
             processes: vec!["Blitz.exe".to_string(), "Spotify.exe".to_string()],
         }];
+        cfg.detected_games = vec![
+            "League of Legends.exe".to_string(),
+            "SomeDetectedGame-Win64-Shipping.exe".to_string(),
+        ];
+        cfg.observed_game_apps = vec![GameWhitelist {
+            game: "League of Legends.exe".to_string(),
+            processes: vec!["Discord.exe".to_string()],
+        }];
         let mut snap = UiSnapshot {
             elevated: true,
             watching: true,
@@ -4314,6 +4219,7 @@ mod tests {
                 }],
             }),
             memory_clean_in_progress: false,
+            disk_active_preset: Some(disk_cleaner::DiskCleanPreset::Default),
             disk_entries: vec![
                 DiskEntryView {
                     name: "Windows Temp Files".to_string(),

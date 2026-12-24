@@ -226,6 +226,18 @@ impl DiskCleanerConfig {
         self.disabled_entries.clear();
     }
 
+    /// Retourne le préréglage dont la sélection correspond exactement à la configuration actuelle.
+    pub fn active_preset(&self, entries: &[CleanerEntry]) -> Option<DiskCleanPreset> {
+        if entries.is_empty() {
+            return None;
+        }
+        DiskCleanPreset::all().into_iter().find(|preset| {
+            entries
+                .iter()
+                .all(|entry| self.is_selected(entry) == preset_selects(entry, *preset))
+        })
+    }
+
     /// Applique un préréglage de sélection sur l'ensemble des règles chargées.
     /// Seuls les écarts par rapport au défaut intégré sont stockés dans `enabled_entries`
     /// et `disabled_entries`.
@@ -488,6 +500,17 @@ mod tests {
         cfg.apply_preset(&entries, DiskCleanPreset::Default);
         assert!(cfg.enabled_entries.is_empty());
         assert!(cfg.disabled_entries.is_empty());
+
+        // Chaque préréglage appliqué est reconnu comme préréglage actif.
+        for preset in DiskCleanPreset::all() {
+            cfg.apply_preset(&entries, preset);
+            assert_eq!(cfg.active_preset(&entries), Some(preset));
+        }
+        // Une sélection modifiée à la main n'est plus reconnue comme un préréglage.
+        cfg.apply_preset(&entries, DiskCleanPreset::Default);
+        cfg.toggle_entry(shaders);
+        assert_eq!(cfg.active_preset(&entries), None);
+        assert_eq!(cfg.active_preset(&[]), None);
     }
 
     fn safe_all(entries: &[CleanerEntry]) -> &CleanerEntry {
