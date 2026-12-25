@@ -742,6 +742,9 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         },
         Message::WindowOpened(id) => {
             app.window_id = Some(id);
+            app.snap = app.controller.snapshot();
+            app.was_game_active = app.snap.active;
+            app.sync_tray();
             app.refresh_view_caches();
             app.sync_pinned_order(true);
             window::raw_id::<u64>(id).map(move |raw| Message::RawWindowId(id, raw))
@@ -2481,15 +2484,104 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         column![prot_card, quick_card].spacing(14).into()
     };
 
+    let partial_restore_banner: Option<Element<'a, Message>> =
+        (!app.snap.active && !app.snap.pending_restore_failures.is_empty()).then(|| {
+            let count = app.snap.pending_restore_failures.len();
+            let mut details = column![].spacing(2);
+            for line in app.snap.pending_restore_failures.iter().take(3) {
+                details = details.push(text(line.clone()).size(11.5).color(p.text_dim));
+            }
+            if count > 3 {
+                details = details.push(
+                    text(format!(
+                        "+{} {}",
+                        count - 3,
+                        tr(lang, "autre(s) élément(s)", "more item(s)")
+                    ))
+                    .size(11.5)
+                    .color(p.text_dim),
+                );
+            }
+            container(
+                row![
+                    column![
+                        row![
+                            widgets::pill_badge(
+                                p,
+                                tr(lang, "Restauration partielle", "Partial restore").to_string(),
+                                Tone::Warning,
+                                true,
+                            ),
+                            text(if lang == Lang::En {
+                                format!(
+                                    "Game Mode is off, but {count} item(s) could not be restored."
+                                )
+                            } else {
+                                format!(
+                                    "Le mode jeu est désactivé, mais {count} élément(s) n'ont pas pu être restaurés."
+                                )
+                            })
+                            .size(12.5)
+                            .color(p.text),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .wrap(),
+                        details,
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    row![
+                        text_btn(
+                            p,
+                            tr(lang, "Réessayer", "Retry"),
+                            None,
+                            BtnKind::Restore,
+                            BtnSize::Regular,
+                            false,
+                            Some(Message::SendWorker(WorkerCommand::RestoreNow)),
+                            tr(
+                                lang,
+                                "Relancer la restauration des éléments restants.",
+                                "Retry restoring the remaining items.",
+                            ),
+                        ),
+                        text_btn(
+                            p,
+                            tr(lang, "Ignorer", "Dismiss"),
+                            None,
+                            BtnKind::Ghost,
+                            BtnSize::Regular,
+                            false,
+                            Some(Message::SendWorker(WorkerCommand::DismissPendingRestore)),
+                            tr(
+                                lang,
+                                "Masquer cet avertissement et nettoyer l'état résiduel.",
+                                "Hide this warning and clear the residual state.",
+                            ),
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding([12, 16])
+            .width(Length::Fill)
+            .style(move |_| theme::alert(p, Tone::Warning))
+            .into()
+        });
+
     let snapshot_card: Option<Element<'a, Message>> = app.snap.active_snapshot.as_ref().map(|snap| {
         let mut chips = row![].spacing(6);
         for a in &snap.apps {
             let (tag, tone) = if a.excluded_from_relaunch {
-                ("exclu relance", Tone::Warning)
+                (tr(lang, "exclu relance", "no relaunch"), Tone::Warning)
             } else if a.had_visible_window {
-                ("fenêtre", Tone::Success)
+                (tr(lang, "fenêtre", "window"), Tone::Success)
             } else {
-                ("arrière-plan", Tone::Restore)
+                (tr(lang, "arrière-plan", "background"), Tone::Restore)
             };
             chips = chips.push(widgets::pill_badge(
                 p,
@@ -2509,18 +2601,31 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         container(
             column![
                 row![
-                    text("Snapshot de session active").size(14).color(p.text).width(Length::Fill),
+                    text(tr(lang, "Snapshot de session active", "Active session snapshot"))
+                        .size(14)
+                        .color(p.text)
+                        .width(Length::Fill),
                     widgets::pill_badge(
                         p,
-                        format!("{} app(s) · {} service(s)", snap.apps.len(), snap.services.len()),
+                        format!(
+                            "{} {} · {} {}",
+                            snap.apps.len(),
+                            tr(lang, "app(s)", "app(s)"),
+                            snap.services.len(),
+                            tr(lang, "service(s)", "service(s)")
+                        ),
                         Tone::Success,
                         true,
                     ),
                 ]
                 .align_y(Alignment::Center),
-                text("Tout ce qui était ouvert ou actif avant le mode jeu est figé ici et sera restauré exactement à l'arrêt (hors exclusions « Ne pas relancer »).")
-                    .size(11.5)
-                    .color(p.text_dim),
+                text(tr(
+                    lang,
+                    "Tout ce qui était ouvert ou actif avant le mode jeu est figé ici et sera restauré exactement à l'arrêt (hors exclusions « Ne pas relancer »).",
+                    "Everything running before Game Mode is captured here and will be restored when it ends (except \"Do not relaunch\" exclusions).",
+                ))
+                .size(11.5)
+                .color(p.text_dim),
                 chips.wrap(),
             ]
             .spacing(10),
@@ -2535,7 +2640,11 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
     if let Some(banner) = view_update_banner(app, p) {
         page = page.push(banner);
     }
-    page = page.push(hero).push(kpis);
+    page = page.push(hero);
+    if let Some(warn) = partial_restore_banner {
+        page = page.push(warn);
+    }
+    page = page.push(kpis);
     if let Some(sc) = snapshot_card {
         page = page.push(sc);
     }

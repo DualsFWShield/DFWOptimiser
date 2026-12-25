@@ -422,3 +422,47 @@ fn language_minimize_to_tray_game_kill_scan_and_manual_gamer_fix_rejection() {
             .any(|n| n.tone == NoticeTone::Warning)
     });
 }
+
+#[test]
+fn partial_restore_deactivates_ui_and_dismiss_clears_state() {
+    let h = Harness::new("partial_restore_ui", |_| {});
+    h.wait_ready();
+
+    let st = dfw_optimizer::state::SessionState {
+        created_at_unix: 100,
+        updated_at_unix: 100,
+        reason: "test partial".to_string(),
+        stopped_services: Vec::new(),
+        original_power_plan_guid: None,
+        relaunch_processes: vec![dfw_optimizer::state::RelaunchEntry {
+            name: "MissingTestApp.exe".to_string(),
+            executable_path: r"Z:\nonexistent_dfw_test_xyz\missing.exe".to_string(),
+            aumid: None,
+            args: Vec::new(),
+        }],
+        network_rollback: None,
+        snapshot: Some(dfw_optimizer::state::SessionSnapshot::default()),
+    };
+    let state_path = h.dir.join("state.json");
+    dfw_optimizer::state::save_atomic(&state_path, &st).unwrap();
+
+    let seq0 = h.snapshot().notification_seq;
+    h.ctrl.send(WorkerCommand::RestoreNow);
+    let snap = h.wait_until("partial restore reported", Duration::from_secs(15), |s| {
+        !s.pending_restore_failures.is_empty()
+            && Harness::notices_since(s, seq0)
+                .iter()
+                .any(|n| n.title == "DFWOptimizer — Restauration partielle")
+    });
+    assert!(!snap.active, "Game Mode must be inactive after restore");
+    assert!(snap.active_snapshot.is_none());
+    assert!(snap.baseline_ram_used_mb.is_none());
+    assert!(state_path.exists());
+
+    h.ctrl.send(WorkerCommand::DismissPendingRestore);
+    let snap = h.wait_until("pending restore dismissed", Duration::from_secs(10), |s| {
+        s.pending_restore_failures.is_empty()
+    });
+    assert!(!snap.active);
+    assert!(!state_path.exists(), "DismissPendingRestore must remove state.json");
+}

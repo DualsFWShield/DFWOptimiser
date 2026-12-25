@@ -62,6 +62,7 @@ pub enum WorkerCommand {
     },
     ActivateNow,
     RestoreNow,
+    DismissPendingRestore,
     OptimizeAll,
     RunDryRun,
     ToggleAutoOptimizeOnGameStart,
@@ -251,6 +252,7 @@ pub struct UiSnapshot {
     pub net_analysis: Option<Arc<NetworkAnalysisReport>>,
     pub live_services: Arc<Vec<optimizer::LiveWindowsService>>,
     pub active_snapshot: Option<state::SessionSnapshot>,
+    pub pending_restore_failures: Vec<String>,
     pub session_history: Arc<Vec<state::SessionHistoryEntry>>,
     pub gamer_report: Option<Arc<GamerCheckReport>>,
     pub gamer_busy: bool,
@@ -299,6 +301,7 @@ impl UiSnapshot {
             net_analysis: None,
             live_services: Arc::new(Vec::new()),
             active_snapshot: None,
+            pending_restore_failures: Vec::new(),
             session_history: Arc::new(Vec::new()),
             gamer_report: None,
             gamer_busy: false,
@@ -1558,6 +1561,7 @@ fn run_activation_with(
                 // « Optimiser » ne doit jamais afficher « Mode jeu actif ».
                 if close_apps {
                     s.active = true;
+                    s.pending_restore_failures.clear();
                     s.active_snapshot = state::load(state_path)
                         .ok()
                         .flatten()
@@ -1783,14 +1787,11 @@ fn run_restore(
             let relaunched_names = report.relaunched_names.clone();
             let after = metrics::capture_metrics();
             let failures = report.failures.len();
-            let remaining_snap = if failures == 0 {
-                None
-            } else {
-                state::load(state_path)
-                    .ok()
-                    .flatten()
-                    .and_then(|st| st.snapshot)
-            };
+            let failure_lines: Vec<String> = report
+                .failures
+                .iter()
+                .map(|f| format!("{} ({}) : {}", f.target, f.kind, f.error))
+                .collect();
             let ended_at_unix = win_utils::unix_timestamp_secs();
             let (started_at_unix, reason, game_name, profile_applied, ram_freed_mb, apps_closed, services_stopped) =
                 match session_meta {
@@ -1830,13 +1831,13 @@ fn run_restore(
             let updated_history = state::append_session_history_atomic(history_path, entry).ok();
             let send_notif = manual || (cfg.memory_cleaner.show_notifications && failures > 0);
             update_and_notify(shared, notify, |s| {
-                s.active = failures > 0;
-                s.active_snapshot = remaining_snap;
+                s.active = false;
+                s.active_snapshot = None;
+                s.baseline_ram_used_mb = None;
+                s.net_active = false;
+                s.pending_restore_failures = failure_lines;
                 if let Some(hist) = updated_history {
                     s.session_history = Arc::new(hist);
-                }
-                if failures == 0 {
-                    s.baseline_ram_used_mb = None;
                 }
                 s.metrics = after;
                 for line in summary.lines() {
@@ -1873,6 +1874,8 @@ fn run_restore(
                 s.active = false;
                 s.active_snapshot = None;
                 s.baseline_ram_used_mb = None;
+                s.net_active = false;
+                s.pending_restore_failures.clear();
                 s.push_log(format!("{label} : aucun state.json actif à restaurer."));
                 if manual {
                     notify_user(
@@ -1886,6 +1889,11 @@ fn run_restore(
         }
         Err(err) => {
             update_and_notify(shared, notify, |s| {
+                s.active = false;
+                s.active_snapshot = None;
+                s.baseline_ram_used_mb = None;
+                s.net_active = false;
+                s.pending_restore_failures = vec![err.clone()];
                 s.push_log(format!("[ERREUR] {label} : {err}"));
                 if manual {
                     notify_user(
@@ -2815,7 +2823,16 @@ fn worker_loop(
                     if let Ok(mut rt) = net_runtime.lock() {
                         rt.stop_all();
                     }
-                    if manual_active || auto_session_active || debounce.is_active() || opts.state_path.exists() {
+                    let has_unacknowledged_partial = !shared
+                        .lock()
+                        .unwrap()
+                        .pending_restore_failures
+                        .is_empty();
+                    if manual_active
+                        || auto_session_active
+                        || debounce.is_active()
+                        || (opts.state_path.exists() && !has_unacknowledged_partial)
+                    {
                         run_restore(
                             &opts.state_path,
                             &history_path,
@@ -3098,6 +3115,15 @@ fn worker_loop(
                         } else {
                             "paused"
                         };
+                    });
+                }
+                WorkerCommand::DismissPendingRestore => {
+                    if !manual_active && !auto_session_active {
+                        let _ = state::remove_if_exists(&opts.state_path);
+                    }
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.pending_restore_failures.clear();
+                        s.push_log("Avertissement de restauration partielle ignoré.");
                     });
                 }
                 WorkerCommand::RunDryRun => {
@@ -4770,5 +4796,64 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(cfg.minimize_to_tray_on_game_mode);
+    }
+
+    #[test]
+    fn partial_restore_still_deactivates_game_mode_and_records_failures() {
+        let dir = std::env::temp_dir().join(format!(
+            "dfw_ctrl_partial_restore_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("state.json");
+        let history_path = dir.join("history.json");
+
+        let st = state::SessionState {
+            created_at_unix: 100,
+            updated_at_unix: 100,
+            reason: "test".to_string(),
+            stopped_services: Vec::new(),
+            original_power_plan_guid: None,
+            relaunch_processes: vec![state::RelaunchEntry {
+                name: "MissingApp.exe".to_string(),
+                executable_path: r"Z:\nonexistent_dfw_test_xyz\missing.exe".to_string(),
+                aumid: None,
+                args: Vec::new(),
+            }],
+            network_rollback: None,
+            snapshot: Some(state::SessionSnapshot::default()),
+        };
+        state::save_atomic(&state_path, &st).unwrap();
+
+        let cfg = Config::default();
+        let mut snap = UiSnapshot::new(cfg.clone(), false);
+        snap.active = true;
+        snap.baseline_ram_used_mb = Some(8000);
+        snap.net_active = true;
+        snap.active_snapshot = Some(state::SessionSnapshot::default());
+        let shared = Arc::new(Mutex::new(snap));
+
+        run_restore(
+            &state_path,
+            &history_path,
+            None,
+            &cfg,
+            &shared,
+            &|| {},
+            "Test",
+            false,
+        );
+
+        let after = shared.lock().unwrap();
+        assert!(!after.active);
+        assert!(after.active_snapshot.is_none());
+        assert!(after.baseline_ram_used_mb.is_none());
+        assert!(!after.net_active);
+        assert_eq!(after.pending_restore_failures.len(), 1);
+        assert!(after.pending_restore_failures[0].contains("MissingApp.exe"));
+
+        drop(after);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

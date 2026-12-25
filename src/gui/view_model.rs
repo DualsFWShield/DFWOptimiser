@@ -1021,6 +1021,7 @@ mod tests {
             net_analysis: None,
             live_services: std::sync::Arc::new(Vec::new()),
             active_snapshot: None,
+            pending_restore_failures: Vec::new(),
             session_history: std::sync::Arc::new(Vec::new()),
             gamer_report: None,
             gamer_busy: false,

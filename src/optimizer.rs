@@ -1367,6 +1367,36 @@ fn stop_service_win32(service_name: &str) -> Result<bool, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceStartPoll {
+    Running,
+    CleanSelfExit,
+    Failed(u32, u32),
+    Pending,
+}
+
+fn classify_service_start_poll(
+    current_state: u32,
+    win32_exit_code: u32,
+    service_exit_code: u32,
+    elapsed_ms: u64,
+) -> ServiceStartPoll {
+    const SERVICE_STOPPED: u32 = 1;
+    const SERVICE_RUNNING: u32 = 4;
+
+    if current_state == SERVICE_RUNNING {
+        ServiceStartPoll::Running
+    } else if current_state == SERVICE_STOPPED && elapsed_ms >= 300 {
+        if win32_exit_code == 0 && service_exit_code == 0 {
+            ServiceStartPoll::CleanSelfExit
+        } else {
+            ServiceStartPoll::Failed(win32_exit_code, service_exit_code)
+        }
+    } else {
+        ServiceStartPoll::Pending
+    }
+}
+
 #[cfg(windows)]
 fn start_service_win32(service_name: &str) -> Result<(), String> {
     use std::thread;
@@ -1376,6 +1406,8 @@ fn start_service_win32(service_name: &str) -> Result<(), String> {
         SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
         SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS_PROCESS,
     };
+
+    const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
 
     let wide_name = win_utils::to_wide_null(service_name);
     unsafe {
@@ -1412,13 +1444,19 @@ fn start_service_win32(service_name: &str) -> Result<(), String> {
             let err = std::io::Error::last_os_error();
             CloseServiceHandle(service);
             CloseServiceHandle(scm);
+            if err.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING) {
+                return Ok(());
+            }
             return Err(format!("StartServiceW a échoué pour '{service_name}' : {err}"));
         }
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut running = false;
-        while !running && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(250));
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        let mut result: Result<(), String> = Err(format!(
+            "Le service '{service_name}' n'a pas atteint SERVICE_RUNNING dans le délai imparti"
+        ));
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
             let ok = QueryServiceStatusEx(
                 service,
                 SC_STATUS_PROCESS_INFO,
@@ -1426,21 +1464,31 @@ fn start_service_win32(service_name: &str) -> Result<(), String> {
                 std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
                 &mut bytes_needed,
             );
-            if ok != 0 && ssp.dwCurrentState == SERVICE_RUNNING {
-                running = true;
+            if ok != 0 {
+                match classify_service_start_poll(
+                    ssp.dwCurrentState,
+                    ssp.dwWin32ExitCode,
+                    ssp.dwServiceSpecificExitCode,
+                    started.elapsed().as_millis() as u64,
+                ) {
+                    ServiceStartPoll::Running | ServiceStartPoll::CleanSelfExit => {
+                        result = Ok(());
+                        break;
+                    }
+                    ServiceStartPoll::Failed(win32_code, svc_code) => {
+                        result = Err(format!(
+                            "Le service '{service_name}' s'est arrêté au redémarrage (win32={win32_code}, svc={svc_code})"
+                        ));
+                        break;
+                    }
+                    ServiceStartPoll::Pending => {}
+                }
             }
         }
 
         CloseServiceHandle(service);
         CloseServiceHandle(scm);
-
-        if running {
-            Ok(())
-        } else {
-            Err(format!(
-                "Le service '{service_name}' n'a pas atteint SERVICE_RUNNING dans le délai imparti"
-            ))
-        }
+        result
     }
 }
 
@@ -2596,5 +2644,25 @@ mod tests {
         assert!(!is_windows_os_service_image_path(
             r#""C:\Program Files\WindowsApps\Microsoft.GamingServices_39.120.8001.0_x64__8wekyb3d8bbwe\GamingServices.exe""#
         ));
+    }
+
+    #[test]
+    fn classifies_service_start_poll_states_accurately() {
+        assert_eq!(classify_service_start_poll(4, 0, 0, 0), ServiceStartPoll::Running);
+        assert_eq!(classify_service_start_poll(4, 1067, 0, 500), ServiceStartPoll::Running);
+        assert_eq!(classify_service_start_poll(2, 0, 0, 500), ServiceStartPoll::Pending);
+        assert_eq!(classify_service_start_poll(1, 0, 0, 150), ServiceStartPoll::Pending);
+        assert_eq!(
+            classify_service_start_poll(1, 0, 0, 300),
+            ServiceStartPoll::CleanSelfExit
+        );
+        assert_eq!(
+            classify_service_start_poll(1, 1066, 42, 400),
+            ServiceStartPoll::Failed(1066, 42)
+        );
+        assert_eq!(
+            classify_service_start_poll(1, 0, 5, 400),
+            ServiceStartPoll::Failed(0, 5)
+        );
     }
 }
