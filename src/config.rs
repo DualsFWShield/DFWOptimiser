@@ -411,6 +411,20 @@ impl Config {
         self.detected_games.len() != before_games || self.observed_game_apps.len() != before_obs
     }
 
+    /// Assure la séparation stricte entre `Applications` (`kill_processes`) et
+    /// `Système → Services` (`stop_services`). Retourne `true` si la config a été modifiée.
+    pub fn sanitize_system_vs_app_separation(&mut self) -> bool {
+        let before_procs = self.kill_processes.len();
+        self.kill_processes
+            .retain(|r| !safety::is_windows_service_backed_process(&r.name));
+        let before_svcs = self.stop_services.len();
+        self.stop_services.retain(|s| {
+            safety::is_safe_to_kill_service(&s.name)
+                || crate::optimizer::is_windows_service_by_name(&s.name)
+        });
+        self.kill_processes.len() != before_procs || self.stop_services.len() != before_svcs
+    }
+
     /// Retourne le profil configuré pour un jeu donné, s'il existe.
     pub fn find_game_profile(&self, game: &str) -> Option<&GameProfile> {
         let norm = safety::normalize_process_name(game);
@@ -1076,5 +1090,34 @@ mod tests {
         let errs = invalid.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("game_profiles")));
         assert!(errs.iter().any(|e| e.contains("processus vide")));
+    }
+
+    #[test]
+    fn sanitizes_system_vs_app_separation() {
+        let mut cfg = Config::default();
+        cfg.kill_processes.push(ProcessRule {
+            name: "SearchIndexer.exe".to_string(),
+            category: ResourceCategory::Cpu,
+            enabled: true,
+            force_kill: true,
+            relaunch_on_exit: false,
+            note: String::new(),
+        });
+        cfg.stop_services.push(ServiceRule {
+            name: "nordsec-threatprotection-service".to_string(),
+            enabled: true,
+            note: String::new(),
+        });
+        assert!(cfg.sanitize_system_vs_app_separation());
+        assert!(!cfg
+            .kill_processes
+            .iter()
+            .any(|r| r.name.eq_ignore_ascii_case("SearchIndexer.exe")));
+        assert!(!cfg
+            .stop_services
+            .iter()
+            .any(|s| s.name == "nordsec-threatprotection-service"));
+        assert!(cfg.stop_services.iter().any(|s| s.name == "WSearch"));
+        assert!(!cfg.sanitize_system_vs_app_separation());
     }
 }

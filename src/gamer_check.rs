@@ -5,8 +5,6 @@
 
 use crate::optimizer;
 use crate::win_utils;
-use std::fs;
-use std::path::PathBuf;
 
 /// Gravité / état d'un point de contrôle gamer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,31 +72,6 @@ pub fn compute_report(items: Vec<GamerCheckItem>) -> GamerCheckReport {
         checked_at_unix: win_utils::unix_timestamp_secs(),
         items,
     }
-}
-
-/// Analyse le fichier `%APPDATA%\discord\settings.json` pour savoir si l'accélération matérielle est active.
-/// Si le JSON est un objet valide sans la clé explicite, Discord l'active par défaut (`Some(true)`).
-pub fn parse_discord_hw_accel(json: &str) -> Option<bool> {
-    let val: serde_json::Value = serde_json::from_str(json).ok()?;
-    let obj = val.as_object()?;
-    Some(
-        obj.get("ENABLE_HARDWARE_ACCELERATION")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-    )
-}
-
-/// Analyse le fichier Brave `Local State` pour connaître l'état de l'accélération graphique.
-/// Si le JSON est un objet valide sans la clé explicite, Brave l'active par défaut (`Some(true)`).
-pub fn parse_brave_hw_accel(json: &str) -> Option<bool> {
-    let val: serde_json::Value = serde_json::from_str(json).ok()?;
-    let obj = val.as_object()?;
-    Some(
-        obj.get("hardware_acceleration_mode")
-            .and_then(|m| m.get("enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-    )
 }
 
 #[cfg(windows)]
@@ -214,68 +187,6 @@ fn query_primary_display_hz() -> Option<(u32, u32, u32, u32)> {
         }
         Some((width, height, current_hz, max_hz))
     }
-}
-
-fn check_discord_hw_accel() -> Option<GamerCheckItem> {
-    let appdata = std::env::var_os("APPDATA")?;
-    let path = PathBuf::from(appdata).join("discord").join("settings.json");
-    if !path.exists() {
-        return None;
-    }
-    let content = fs::read_to_string(path).ok()?;
-    let enabled = parse_discord_hw_accel(&content)?;
-    Some(if enabled {
-        GamerCheckItem {
-            id: "discord_hw_accel",
-            category: "Apps",
-            title: "Accélération matérielle Discord".to_string(),
-            current_value: "Activée".to_string(),
-            status: GamerCheckStatus::Info,
-            recommendation: "Si vous laissez Discord ouvert pendant Valorant / Steam, désactivez l'accélération matérielle (Paramètres → Avancé) pour éviter la contention GPU.".to_string(),
-        }
-    } else {
-        GamerCheckItem {
-            id: "discord_hw_accel",
-            category: "Apps",
-            title: "Accélération matérielle Discord".to_string(),
-            current_value: "Désactivée".to_string(),
-            status: GamerCheckStatus::Optimal,
-            recommendation: "Discord n'utilise pas le GPU en arrière-plan.".to_string(),
-        }
-    })
-}
-
-fn check_brave_hw_accel() -> Option<GamerCheckItem> {
-    let local_app = std::env::var_os("LOCALAPPDATA")?;
-    let path = PathBuf::from(local_app)
-        .join("BraveSoftware")
-        .join("Brave-Browser")
-        .join("User Data")
-        .join("Local State");
-    if !path.exists() {
-        return None;
-    }
-    let content = fs::read_to_string(path).ok()?;
-    let enabled = parse_brave_hw_accel(&content)?;
-    Some(if enabled {
-        GamerCheckItem {
-            id: "brave_hw_accel",
-            category: "Apps",
-            title: "Accélération graphique Brave".to_string(),
-            current_value: "Activée".to_string(),
-            status: GamerCheckStatus::Info,
-            recommendation: "Fermez Brave via le mode jeu (recommandé) ou désactivez l'accélération graphique dans Brave → Système si vous le gardez ouvert.".to_string(),
-        }
-    } else {
-        GamerCheckItem {
-            id: "brave_hw_accel",
-            category: "Apps",
-            title: "Accélération graphique Brave".to_string(),
-            current_value: "Désactivée".to_string(),
-            status: GamerCheckStatus::Optimal,
-            recommendation: "Brave n'utilise pas d'accélération GPU matérielle.".to_string(),
-        }
-    })
 }
 
 fn check_power_plan() -> GamerCheckItem {
@@ -447,7 +358,7 @@ pub fn run_gamer_diagnostics() -> GamerCheckReport {
             title: "Accélération souris Windows".to_string(),
             current_value: format!("Activée (MouseSpeed={v})"),
             status: GamerCheckStatus::Attention,
-            recommendation: "Décochez « Améliorer la précision du pointeur » (Panneau de configuration → Souris) pour un aim prévisible dans Valorant / FPS.".to_string(),
+            recommendation: "Décochez « Améliorer la précision du pointeur » (Panneau de configuration → Souris) pour une visée constante et prévisible en jeu.".to_string(),
         },
         None => GamerCheckItem {
             id: "mouse_accel",
@@ -519,7 +430,7 @@ pub fn run_gamer_diagnostics() -> GamerCheckReport {
         }
     });
 
-    // 8. Intégrité mémoire HVCI / VBS (attention Valorant / Vanguard)
+    // 8. Intégrité mémoire HVCI / VBS
     let hvci = reg_read_dword(
         HKEY_LOCAL_MACHINE,
         r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
@@ -532,7 +443,7 @@ pub fn run_gamer_diagnostics() -> GamerCheckReport {
             title: "Intégrité de la mémoire (HVCI / VBS)".to_string(),
             current_value: "Activée".to_string(),
             status: GamerCheckStatus::Info,
-            recommendation: "Coût CPU léger (~3–5 % selon les jeux), MAIS Riot Vanguard (Valorant) exige souvent HVCI/VBS actif : conservez-la si vous jouez à Valorant.".to_string(),
+            recommendation: "Coût CPU léger (~3–5 % selon les jeux), mais certains anti-cheats noyau (ex. Vanguard) exigent HVCI/VBS actif : conservez-la si un de vos jeux le demande.".to_string(),
         }
     } else {
         GamerCheckItem {
@@ -541,19 +452,9 @@ pub fn run_gamer_diagnostics() -> GamerCheckReport {
             title: "Intégrité de la mémoire (HVCI / VBS)".to_string(),
             current_value: "Désactivée".to_string(),
             status: GamerCheckStatus::Info,
-            recommendation: "Meilleure marge CPU brute, mais Riot Vanguard (Valorant) peut exiger sa réactivation selon votre configuration TPM / Secure Boot.".to_string(),
+            recommendation: "Meilleure marge CPU brute, mais certains anti-cheats noyau (ex. Vanguard) peuvent exiger sa réactivation selon votre configuration TPM / Secure Boot.".to_string(),
         }
     });
-
-    // 9. Discord hardware acceleration (lecture JSON uniquement)
-    if let Some(item) = check_discord_hw_accel() {
-        items.push(item);
-    }
-
-    // 10. Brave hardware acceleration (lecture JSON uniquement)
-    if let Some(item) = check_brave_hw_accel() {
-        items.push(item);
-    }
 
     compute_report(items)
 }
@@ -619,26 +520,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_discord_and_brave_hw_accel_safely() {
-        assert_eq!(
-            parse_discord_hw_accel(r#"{"ENABLE_HARDWARE_ACCELERATION": false}"#),
-            Some(false)
-        );
-        assert_eq!(parse_discord_hw_accel(r#"{}"#), Some(true));
-        assert_eq!(parse_discord_hw_accel("not json"), None);
-
-        assert_eq!(
-            parse_brave_hw_accel(r#"{"hardware_acceleration_mode":{"enabled":false}}"#),
-            Some(false)
-        );
-        assert_eq!(parse_brave_hw_accel(r#"{"hardware_acceleration_mode":{}}"#), Some(true));
-        assert_eq!(parse_brave_hw_accel("invalid"), None);
-    }
-
-    #[test]
-    fn run_gamer_diagnostics_returns_valid_report() {
+    fn run_gamer_diagnostics_returns_only_windows_items() {
         let rep = run_gamer_diagnostics();
         assert!(!rep.items.is_empty());
         assert!(rep.score <= 100);
+        assert!(rep.items.iter().all(|i| i.category != "Apps"));
     }
 }

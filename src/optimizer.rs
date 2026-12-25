@@ -156,6 +156,149 @@ pub struct LiveWindowsService {
     pub name: String,
     pub display_name: String,
     pub running: bool,
+    pub is_windows_service: bool,
+    pub binary_exe_name: Option<String>,
+}
+
+/// Extrait le chemin d'exécutable normalisé (minuscules, `\`) depuis un `ImagePath` SCM.
+pub fn extract_exe_path_from_image_path(image_path: &str) -> Option<String> {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()?
+    } else if let Some(pos) = trimmed.to_ascii_lowercase().find(".exe") {
+        &trimmed[..pos + 4]
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    let mut normalized = raw_exe.trim().replace('/', "\\").to_ascii_lowercase();
+    if let Some(rest) = normalized.strip_prefix("\\systemroot\\") {
+        normalized = format!(r"c:\windows\{rest}");
+    } else if let Some(rest) = normalized.strip_prefix("%systemroot%\\") {
+        normalized = format!(r"c:\windows\{rest}");
+    } else if let Some(rest) = normalized.strip_prefix("%windir%\\") {
+        normalized = format!(r"c:\windows\{rest}");
+    } else if let Some(rest) = normalized.strip_prefix("system32\\") {
+        normalized = format!(r"c:\windows\system32\{rest}");
+    } else if let Some(rest) = normalized.strip_prefix("syswow64\\") {
+        normalized = format!(r"c:\windows\syswow64\{rest}");
+    }
+    Some(normalized)
+}
+
+/// Extrait uniquement le nom du fichier exécutable (ex. `SearchIndexer.exe`).
+pub fn extract_exe_name_from_image_path(image_path: &str) -> Option<String> {
+    let path = extract_exe_path_from_image_path(image_path)?;
+    let name = path.rsplit('\\').next()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Détermine si un `ImagePath` SCM correspond à un vrai service Windows natif
+/// (exclut `Program Files`, `WindowsApps`, `DriverStore\FileRepository` et stubs tiers connus).
+pub fn is_windows_os_service_image_path(image_path: &str) -> bool {
+    let Some(path) = extract_exe_path_from_image_path(image_path) else {
+        return false;
+    };
+    let win_dir = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string())
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let win_prefix = format!("{}\\", win_dir.trim_end_matches('\\'));
+    let in_windows = path.starts_with(&win_prefix) || path.starts_with(r"c:\windows\");
+    if !in_windows {
+        return false;
+    }
+    if path.contains(r"\driverstore\filerepository\") {
+        return false;
+    }
+    let exe_name = path.rsplit('\\').next().unwrap_or("");
+    if matches!(
+        exe_name,
+        "wallpaperservice64.exe" | "wallpaperservice32.exe"
+    ) {
+        return false;
+    }
+    true
+}
+
+#[cfg(windows)]
+fn read_service_image_path(service_name: &str) -> Option<String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let subkey = format!(r"SYSTEM\CurrentControlSet\Services\{service_name}");
+    let subkey_w = win_utils::to_wide_null(&subkey);
+    let value_w = win_utils::to_wide_null("ImagePath");
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey_w.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let mut kind: u32 = 0;
+        let mut size: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            null(),
+            &mut kind,
+            null_mut(),
+            &mut size,
+        );
+        let mut result = None;
+        if rc == ERROR_SUCCESS && size > 0 && (kind == REG_SZ || kind == REG_EXPAND_SZ) {
+            let mut buf = vec![0u16; (size as usize / 2) + 2];
+            let mut real_size = (buf.len() * 2) as u32;
+            let rc2 = RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                null(),
+                &mut kind,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut real_size,
+            );
+            if rc2 == ERROR_SUCCESS {
+                let s = win_utils::from_wide_null(&buf);
+                if !s.trim().is_empty() {
+                    result = Some(s);
+                }
+            }
+        }
+        RegCloseKey(hkey);
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn read_service_image_path(_service_name: &str) -> Option<String> {
+    None
+}
+
+/// Indique si le service SCM nommé appartient à Windows (lecture registre `ImagePath`,
+/// sinon fallback sur la liste `SAFE_TO_KILL_SERVICES`).
+pub fn is_windows_service_by_name(service_name: &str) -> bool {
+    if let Some(image_path) = read_service_image_path(service_name) {
+        is_windows_os_service_image_path(&image_path)
+    } else {
+        safety::is_safe_to_kill_service(service_name)
+    }
 }
 
 #[cfg(windows)]
@@ -247,10 +390,20 @@ pub fn enumerate_windows_services() -> Vec<LiveWindowsService> {
                     name.clone()
                 };
                 let running = svc.ServiceStatusProcess.dwCurrentState == SERVICE_RUNNING;
+                let image_path = read_service_image_path(&name);
+                let is_windows_service = image_path
+                    .as_deref()
+                    .map(is_windows_os_service_image_path)
+                    .unwrap_or_else(|| safety::is_safe_to_kill_service(&name));
+                let binary_exe_name = image_path
+                    .as_deref()
+                    .and_then(extract_exe_name_from_image_path);
                 out.push(LiveWindowsService {
                     name,
                     display_name,
                     running,
+                    is_windows_service,
+                    binary_exe_name,
                 });
             }
         }
@@ -2408,5 +2561,40 @@ mod tests {
         let disabled = diagnose_relaunch("chrome.exe", &cfg);
         assert!(!disabled.ok);
         assert!(disabled.summary_fr.contains("désactivée"));
+    }
+
+    #[test]
+    fn classifies_windows_os_vs_third_party_service_paths() {
+        assert!(is_windows_os_service_image_path(
+            r"C:\WINDOWS\System32\svchost.exe -k netsvcs -p"
+        ));
+        assert!(is_windows_os_service_image_path(
+            r"C:\WINDOWS\system32\SearchIndexer.exe /Embedding"
+        ));
+        assert!(is_windows_os_service_image_path(
+            r"%SystemRoot%\System32\msdtc.exe"
+        ));
+        assert!(is_windows_os_service_image_path(
+            r"\SystemRoot\System32\spoolsv.exe"
+        ));
+
+        assert!(!is_windows_os_service_image_path(
+            r#""C:\Program Files\NordVPN\NordSec ThreatProtection\nordsec-threatprotection-service.exe" --version 8.15.13.0"#
+        ));
+        assert!(!is_windows_os_service_image_path(
+            r#""C:\Program Files\RustDesk\RustDesk.exe" --service"#
+        ));
+        assert!(!is_windows_os_service_image_path(
+            r"C:\WINDOWS\System32\DriverStore\FileRepository\logi_lamparray_usb.inf_amd64_0efdf0d8d6ee547b\logi_lamparray_service.AMD64.exe"
+        ));
+        assert!(!is_windows_os_service_image_path(
+            r#""C:\WINDOWS\system32\wallpaperservice64.exe" -p "C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe""#
+        ));
+        assert!(!is_windows_os_service_image_path(
+            r#""C:\Program Files\WSL\wslservice.exe""#
+        ));
+        assert!(!is_windows_os_service_image_path(
+            r#""C:\Program Files\WindowsApps\Microsoft.GamingServices_39.120.8001.0_x64__8wekyb3d8bbwe\GamingServices.exe""#
+        ));
     }
 }

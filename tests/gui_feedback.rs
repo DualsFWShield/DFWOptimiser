@@ -253,6 +253,7 @@ fn new_features_gamer_check_stk_test_relaunch_and_config_export_import() {
     let rep = snap.gamer_report.as_ref().unwrap();
     assert!(!rep.items.is_empty());
     assert!(rep.score <= 100);
+    assert!(rep.items.iter().all(|i| i.category != "Apps"));
     assert!(Harness::notices_since(&snap, seq0)
         .iter()
         .any(|n| n.title == "DFWOptimizer — Diagnostic Gamer"));
@@ -271,7 +272,12 @@ fn new_features_gamer_check_stk_test_relaunch_and_config_export_import() {
         .config
         .kill_processes
         .iter()
-        .any(|r| r.name == "SearchIndexer.exe" && r.enabled));
+        .any(|r| r.name == "RustDesk.exe" && r.enabled));
+    assert!(!snap
+        .config
+        .kill_processes
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case("SearchIndexer.exe")));
     assert!(!snap
         .config
         .kill_processes
@@ -328,7 +334,12 @@ fn new_features_gamer_check_stk_test_relaunch_and_config_export_import() {
         .config
         .kill_processes
         .iter()
-        .any(|r| r.name == "SearchIndexer.exe" && r.enabled));
+        .any(|r| r.name == "RustDesk.exe" && r.enabled));
+    assert!(!snap
+        .config
+        .kill_processes
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case("SearchIndexer.exe")));
 
     // Import valide : doit remplacer la config proprement
     let seq5 = snap.notification_seq;

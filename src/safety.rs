@@ -535,8 +535,45 @@ pub const FRIENDLY_APPS: &[(&str, &str, &str)] = &[
     ("photos", "Photos Windows", "Image"),
 ];
 
-/// Entrée de la préliste `STK` (Safe To Kill) pour les processus sûrs à fermer
-/// pendant une session Valorant / Steam.
+/// Exécutables propres à des services Windows gérés exclusivement dans `Système → Services`
+/// (ne doivent jamais apparaître dans `Applications`).
+pub const WINDOWS_SERVICE_BACKED_PROCESSES: &[&str] = &[
+    "searchindexer",
+    "searchprotocolhost",
+    "searchfilterhost",
+    "msdtc",
+    "spoolsv",
+    "wpcmon",
+    "tiworker",
+    "trustedinstaller",
+    "vssvc",
+    "vds",
+    "vmcompute",
+    "wbengine",
+    "wmiapsrv",
+    "alg",
+    "sppsvc",
+    "snmptrap",
+    "perfhost",
+    "refsdedupsvc",
+    "midisrv",
+    "gameinputsvc",
+    "sensordataservice",
+    "tieringengineservice",
+    "appvclient",
+    "agentservice",
+    "locator",
+    "ssh-agent",
+];
+
+/// Indique si l'exécutable appartient à un service Windows natif géré dans `Système → Services`.
+pub fn is_windows_service_backed_process(name: &str) -> bool {
+    let norm = normalize_process_name(name);
+    WINDOWS_SERVICE_BACKED_PROCESSES.contains(&norm.as_str())
+}
+
+/// Entrée de la préliste `STK` (Safe To Kill) pour les processus / apps tiers sûrs à fermer
+/// pendant une session de jeu (les services Windows natifs sont gérés dans `Système → Services`).
 #[derive(Debug, Clone, Copy)]
 pub struct SafeToKillEntry {
     pub name: &'static str,
@@ -548,7 +585,7 @@ pub struct SafeToKillEntry {
     pub reason_fr: &'static str,
 }
 
-/// Entrée de la préliste `STK` (Safe To Kill) pour les services Windows et tiers
+/// Entrée de la préliste `STK` (Safe To Kill) pour les services Windows natifs
 /// sûrs à arrêter temporairement pendant le jeu (`StartType` jamais modifié).
 #[derive(Debug, Clone, Copy)]
 pub struct SafeToKillService {
@@ -561,7 +598,7 @@ pub const SAFE_TO_KILL_PROCESSES: &[SafeToKillEntry] = {
     use crate::config::ResourceCategory::{Cpu, Gpu, Ram};
     &[
         // Navigateurs & Electron / IDE
-        SafeToKillEntry { name: "brave", exe_name: "brave.exe", display_name: "Brave Browser", role: "Navigateur", category: Gpu, force_kill: false, reason_fr: "Forte consommation RAM/VRAM/GPU en arrière-plan ; sûr à fermer pendant Valorant/Steam." },
+        SafeToKillEntry { name: "brave", exe_name: "brave.exe", display_name: "Brave Browser", role: "Navigateur", category: Gpu, force_kill: false, reason_fr: "Forte consommation RAM/VRAM/GPU en arrière-plan ; sûr à fermer en jeu." },
         SafeToKillEntry { name: "chrome", exe_name: "chrome.exe", display_name: "Google Chrome", role: "Navigateur", category: Gpu, force_kill: false, reason_fr: "Forte consommation RAM/VRAM/GPU ; sûr à fermer pendant le jeu." },
         SafeToKillEntry { name: "msedge", exe_name: "msedge.exe", display_name: "Microsoft Edge", role: "Navigateur", category: Gpu, force_kill: false, reason_fr: "Forte consommation RAM/VRAM/GPU ; sûr à fermer pendant le jeu." },
         SafeToKillEntry { name: "firefox", exe_name: "firefox.exe", display_name: "Mozilla Firefox", role: "Navigateur", category: Gpu, force_kill: false, reason_fr: "Forte consommation RAM/VRAM/GPU ; sûr à fermer pendant le jeu." },
@@ -600,7 +637,7 @@ pub const SAFE_TO_KILL_PROCESSES: &[SafeToKillEntry] = {
         SafeToKillEntry { name: "notion", exe_name: "Notion.exe", display_name: "Notion", role: "Productivité", category: Ram, force_kill: true, reason_fr: "Application Electron de notes inutile en jeu." },
         SafeToKillEntry { name: "obsidian", exe_name: "Obsidian.exe", display_name: "Obsidian", role: "Notes", category: Ram, force_kill: true, reason_fr: "Application Electron de notes inutile en jeu." },
         // Utilitaires / Sync / Accès distant / RGB / Updaters détectés sur ce PC
-        SafeToKillEntry { name: "rustdesk", exe_name: "RustDesk.exe", display_name: "RustDesk", role: "Bureau distant", category: Cpu, force_kill: true, reason_fr: "Accès bureau à distance inutile en jeu (aucun impact sur Valorant/Steam)." },
+        SafeToKillEntry { name: "rustdesk", exe_name: "RustDesk.exe", display_name: "RustDesk", role: "Bureau distant", category: Cpu, force_kill: true, reason_fr: "Accès bureau à distance inutile en jeu." },
         SafeToKillEntry { name: "kdeconnectd", exe_name: "kdeconnectd.exe", display_name: "KDE Connect Daemon", role: "Sync téléphone", category: Ram, force_kill: true, reason_fr: "Daemon de synchronisation téléphone (~73 Mo RAM) ; sûr à fermer en jeu." },
         SafeToKillEntry { name: "kdeconnect-indicator", exe_name: "kdeconnect-indicator.exe", display_name: "KDE Connect Tray", role: "Sync téléphone", category: Ram, force_kill: true, reason_fr: "Icône tray KDE Connect ; sûr à fermer en jeu." },
         SafeToKillEntry { name: "dbus-daemon", exe_name: "dbus-daemon.exe", display_name: "D-Bus Daemon", role: "Helper KDE Connect", category: Ram, force_kill: true, reason_fr: "Bus IPC compagnon de KDE Connect ; sûr à fermer en jeu." },
@@ -611,7 +648,7 @@ pub const SAFE_TO_KILL_PROCESSES: &[SafeToKillEntry] = {
         SafeToKillEntry { name: "nordupdateservice", exe_name: "NordUpdateService.exe", display_name: "NordSec Updater", role: "Mise à jour", category: Ram, force_kill: true, reason_fr: "Service de mise à jour NordVPN ; inutile pendant le jeu." },
         SafeToKillEntry { name: "lghub_updater", exe_name: "lghub_updater.exe", display_name: "Logitech G HUB Updater", role: "Mise à jour", category: Ram, force_kill: true, reason_fr: "Updater Logitech en fond ; vos réglages souris/clavier restent actifs." },
         SafeToKillEntry { name: "logi_lamparray_service.amd64", exe_name: "logi_lamparray_service.AMD64.exe", display_name: "Logitech LampArray", role: "RGB Logitech", category: Ram, force_kill: true, reason_fr: "Contrôle RGB Windows LampArray Logitech ; aucun impact gameplay." },
-        SafeToKillEntry { name: "msi.centralserver", exe_name: "MSI.CentralServer.exe", display_name: "MSI Central Server", role: "Utilitaire MSI", category: Ram, force_kill: true, reason_fr: "Serveur MSI Center en fond ; sûr à fermer pendant Valorant/Steam." },
+        SafeToKillEntry { name: "msi.centralserver", exe_name: "MSI.CentralServer.exe", display_name: "MSI Central Server", role: "Utilitaire MSI", category: Ram, force_kill: true, reason_fr: "Serveur MSI Center en fond ; sûr à fermer en jeu." },
         SafeToKillEntry { name: "msi_central_service", exe_name: "MSI_Central_Service.exe", display_name: "MSI Center Service", role: "Service MSI", category: Ram, force_kill: true, reason_fr: "Service MSI Center en fond ; sûr à arrêter pendant le jeu." },
         SafeToKillEntry { name: "msi_case_service", exe_name: "MSI_Case_Service.exe", display_name: "MSI Case Service", role: "RGB boîtier MSI", category: Ram, force_kill: true, reason_fr: "Service RGB boîtier MSI ; aucun impact gameplay." },
         SafeToKillEntry { name: "msi.terminalserver", exe_name: "MSI.TerminalServer.exe", display_name: "MSI Terminal Server", role: "Utilitaire MSI", category: Ram, force_kill: true, reason_fr: "Composant MSI Center en fond ; sûr à fermer en jeu." },
@@ -625,7 +662,7 @@ pub const SAFE_TO_KILL_PROCESSES: &[SafeToKillEntry] = {
         SafeToKillEntry { name: "lively", exe_name: "Lively.exe", display_name: "Lively Wallpaper", role: "Fond animé GPU", category: Gpu, force_kill: true, reason_fr: "Fond d'écran animé consommateur de GPU/VRAM." },
         SafeToKillEntry { name: "rainmeter", exe_name: "Rainmeter.exe", display_name: "Rainmeter", role: "Widgets bureau", category: Ram, force_kill: true, reason_fr: "Widgets bureau facultatifs pendant le jeu." },
         SafeToKillEntry { name: "translucenttb", exe_name: "TranslucentTB.exe", display_name: "TranslucentTB", role: "Barre des tâches", category: Ram, force_kill: true, reason_fr: "Personnalisation visuelle barre des tâches ; sûr à fermer en jeu." },
-        // Processus système Windows sans risque pendant Valorant / Steam
+        // Composants Windows non-services & apps tierces / Store sans risque en jeu
         SafeToKillEntry { name: "widgets", exe_name: "Widgets.exe", display_name: "Widgets Windows", role: "Widget OS", category: Gpu, force_kill: true, reason_fr: "Widgets Windows 11 (WebView2, RAM et GPU) ; sûr à fermer." },
         SafeToKillEntry { name: "widgetservice", exe_name: "WidgetService.exe", display_name: "Widgets Service", role: "Widget OS", category: Ram, force_kill: true, reason_fr: "Service compagnon Widgets Windows 11 ; sûr à fermer." },
         SafeToKillEntry { name: "widgetboard", exe_name: "WidgetBoard.exe", display_name: "Widget Board", role: "Widget OS", category: Ram, force_kill: true, reason_fr: "Panneau de widgets Windows 11 ; sûr à fermer en jeu." },
@@ -633,25 +670,20 @@ pub const SAFE_TO_KILL_PROCESSES: &[SafeToKillEntry] = {
         SafeToKillEntry { name: "phoneexperiencehost", exe_name: "PhoneExperienceHost.exe", display_name: "Mobile connecté", role: "Sync téléphone", category: Ram, force_kill: true, reason_fr: "Lien téléphone Windows ; sûr à fermer en jeu." },
         SafeToKillEntry { name: "crossdeviceservice", exe_name: "CrossDeviceService.exe", display_name: "Appareils associés", role: "Sync Windows", category: Ram, force_kill: true, reason_fr: "Synchronisation inter-appareils Windows 11 ; sûr à fermer." },
         SafeToKillEntry { name: "crossdeviceresume", exe_name: "CrossDeviceResume.exe", display_name: "Reprise inter-appareils", role: "Sync Windows", category: Ram, force_kill: true, reason_fr: "Reprise inter-appareils Windows 11 ; inutile en jeu." },
-        SafeToKillEntry { name: "searchindexer", exe_name: "SearchIndexer.exe", display_name: "Windows Search Indexer", role: "Indexation OS", category: Cpu, force_kill: true, reason_fr: "Réduit les accès disque et pics CPU ; relancé par Windows au besoin." },
-        SafeToKillEntry { name: "searchprotocolhost", exe_name: "SearchProtocolHost.exe", display_name: "Search Protocol Host", role: "Indexation OS", category: Cpu, force_kill: true, reason_fr: "Worker d'indexation Windows Search ; sûr à fermer en jeu." },
-        SafeToKillEntry { name: "searchfilterhost", exe_name: "SearchFilterHost.exe", display_name: "Search Filter Host", role: "Indexation OS", category: Cpu, force_kill: true, reason_fr: "Filtre d'indexation Windows Search ; sûr à fermer en jeu." },
         SafeToKillEntry { name: "searchhost", exe_name: "SearchHost.exe", display_name: "Windows Search Host", role: "Recherche OS", category: Ram, force_kill: true, reason_fr: "Interface de recherche barre des tâches (~83 Mo) ; relancée automatiquement à l'ouverture." },
         SafeToKillEntry { name: "gamebar", exe_name: "GameBar.exe", display_name: "Xbox Game Bar", role: "Overlay Windows", category: Gpu, force_kill: true, reason_fr: "Overlay Xbox inutile si vous n'utilisez pas Game Bar." },
         SafeToKillEntry { name: "gamebarpresencewriter", exe_name: "GameBarPresenceWriter.exe", display_name: "Game Bar Presence", role: "Overlay Windows", category: Ram, force_kill: true, reason_fr: "Processus de présence Game Bar ; sans risque à fermer." },
         SafeToKillEntry { name: "tabtip", exe_name: "TabTip.exe", display_name: "Clavier tactile Windows", role: "Système tactile", category: Ram, force_kill: true, reason_fr: "Clavier tactile/stylet Windows (~13 Mo) ; inutile sur PC fixe gamer." },
-        SafeToKillEntry { name: "wpcmon", exe_name: "WpcMon.exe", display_name: "Contrôle parental", role: "Service Windows", category: Ram, force_kill: true, reason_fr: "Moniteur contrôle parental Windows ; sûr à fermer si non utilisé." },
         SafeToKillEntry { name: "compattelrunner", exe_name: "CompatTelRunner.exe", display_name: "Télémétrie compatibilité", role: "Télémétrie OS", category: Cpu, force_kill: true, reason_fr: "Scan de télémétrie Microsoft (pics CPU/disque) ; sûr à fermer." },
         SafeToKillEntry { name: "useroobebroker", exe_name: "UserOOBEBroker.exe", display_name: "OOBE Broker", role: "Tâche Windows", category: Ram, force_kill: true, reason_fr: "Assistant post-installation Windows ; inutile en jeu." },
         SafeToKillEntry { name: "wermgr", exe_name: "wermgr.exe", display_name: "Rapport d'erreurs Windows", role: "Télémétrie OS", category: Ram, force_kill: true, reason_fr: "Envoi de rapports d'erreurs Microsoft ; sans risque à fermer." },
         SafeToKillEntry { name: "werfault", exe_name: "WerFault.exe", display_name: "Windows Error Reporting", role: "Télémétrie OS", category: Ram, force_kill: true, reason_fr: "Capture de crash Windows ; sans risque à fermer." },
-        SafeToKillEntry { name: "gamingservices", exe_name: "GamingServices.exe", display_name: "Xbox Gaming Services", role: "Service Xbox", category: Ram, force_kill: true, reason_fr: "Service Xbox / Microsoft Store ; inutile pour Valorant et Steam." },
-        SafeToKillEntry { name: "gamingservicesnet", exe_name: "GamingServicesNet.exe", display_name: "Xbox Gaming Services Net", role: "Service Xbox", category: Ram, force_kill: true, reason_fr: "Service réseau Xbox Store ; inutile pour Valorant et Steam." },
-        SafeToKillEntry { name: "xboxpcappft", exe_name: "XboxPcAppFT.exe", display_name: "Xbox App Background", role: "App Xbox", category: Ram, force_kill: true, reason_fr: "Tâche de fond Xbox App (~31 Mo) ; inutile pour Valorant/Steam." },
-        SafeToKillEntry { name: "xboxpcapp", exe_name: "XboxPcApp.exe", display_name: "Xbox App", role: "Launcher Xbox", category: Gpu, force_kill: true, reason_fr: "Launcher Xbox inutile pour Valorant et Steam." },
-        SafeToKillEntry { name: "xboxapp", exe_name: "XboxApp.exe", display_name: "Xbox App", role: "Launcher Xbox", category: Gpu, force_kill: true, reason_fr: "Launcher Xbox inutile pour Valorant et Steam." },
+        SafeToKillEntry { name: "gamingservices", exe_name: "GamingServices.exe", display_name: "Xbox Gaming Services", role: "Service Xbox", category: Ram, force_kill: true, reason_fr: "Service Xbox / Microsoft Store ; inutile hors jeux Xbox / Microsoft Store." },
+        SafeToKillEntry { name: "gamingservicesnet", exe_name: "GamingServicesNet.exe", display_name: "Xbox Gaming Services Net", role: "Service Xbox", category: Ram, force_kill: true, reason_fr: "Service réseau Xbox Store ; inutile hors jeux Xbox / Microsoft Store." },
+        SafeToKillEntry { name: "xboxpcappft", exe_name: "XboxPcAppFT.exe", display_name: "Xbox App Background", role: "App Xbox", category: Ram, force_kill: true, reason_fr: "Tâche de fond Xbox App (~31 Mo) ; inutile hors jeux Xbox / Microsoft Store." },
+        SafeToKillEntry { name: "xboxpcapp", exe_name: "XboxPcApp.exe", display_name: "Xbox App", role: "Launcher Xbox", category: Gpu, force_kill: true, reason_fr: "Launcher Xbox ; inutile hors jeux Xbox / Microsoft Store." },
+        SafeToKillEntry { name: "xboxapp", exe_name: "XboxApp.exe", display_name: "Xbox App", role: "Launcher Xbox", category: Gpu, force_kill: true, reason_fr: "Launcher Xbox ; inutile hors jeux Xbox / Microsoft Store." },
         SafeToKillEntry { name: "wslservice", exe_name: "wslservice.exe", display_name: "WSL Service", role: "Linux / WSL", category: Ram, force_kill: true, reason_fr: "Sous-système Windows pour Linux ; inutile pendant le jeu." },
-        SafeToKillEntry { name: "msdtc", exe_name: "msdtc.exe", display_name: "MSDTC", role: "Service Windows", category: Ram, force_kill: true, reason_fr: "Coordinateur de transactions distribuées ; inutile en jeu." },
         SafeToKillEntry { name: "bravecrashhandler", exe_name: "BraveCrashHandler.exe", display_name: "Brave Crash Handler", role: "Helper Brave", category: Ram, force_kill: true, reason_fr: "Gestionnaire de crash Brave ; sans risque à fermer." },
         SafeToKillEntry { name: "bravecrashhandler64", exe_name: "BraveCrashHandler64.exe", display_name: "Brave Crash Handler 64", role: "Helper Brave", category: Ram, force_kill: true, reason_fr: "Gestionnaire de crash Brave 64-bit ; sans risque à fermer." },
         SafeToKillEntry { name: "crashpad_handler", exe_name: "crashpad_handler.exe", display_name: "Crashpad Handler", role: "Helper crash", category: Ram, force_kill: true, reason_fr: "Gestionnaire de crash d'applications Chromium/Electron ; sûr à fermer." },
@@ -659,23 +691,7 @@ pub const SAFE_TO_KILL_PROCESSES: &[SafeToKillEntry] = {
 };
 
 pub const SAFE_TO_KILL_SERVICES: &[SafeToKillService] = &[
-    // Services tiers détectés sur ce PC
-    SafeToKillService { name: "nordsec-threatprotection-service", display_name: "NordSec Threat Protection", reason_fr: "Analyse web/fichiers NordVPN en fond (CPU/I/O) ; Windows Defender reste actif." },
-    SafeToKillService { name: "NordUpdaterService", display_name: "NordSec Update Service", reason_fr: "Vérification de mises à jour NordVPN inutile pendant le jeu." },
-    SafeToKillService { name: "ClickToRunSvc", display_name: "Microsoft Office Click-to-Run", reason_fr: "Service de mise à jour Microsoft Office ; sûr à arrêter temporairement." },
-    SafeToKillService { name: "FileSyncHelper", display_name: "OneDrive FileSyncHelper", reason_fr: "Synchronisation OneDrive pouvant causer des pics disque/réseau." },
-    SafeToKillService { name: "LGHUBUpdaterService", display_name: "Logitech G HUB Updater", reason_fr: "Updater Logitech en fond ; n'affecte pas le DPI ou les touches." },
-    SafeToKillService { name: "logi_lamparray_service", display_name: "Logitech LampArray Service", reason_fr: "Éclairage RGB Logitech Windows ; aucun impact sur les entrées." },
-    SafeToKillService { name: "MSI_Center_Service", display_name: "MSI Center Service", reason_fr: "Service MSI Center en fond ; sûr à arrêter temporairement." },
-    SafeToKillService { name: "MSI_Case_Service", display_name: "MSI Case Service", reason_fr: "Service RGB boîtier MSI ; aucun impact gameplay." },
-    SafeToKillService { name: "RustDesk", display_name: "RustDesk Service", reason_fr: "Service de bureau à distance inutile en jeu." },
-    SafeToKillService { name: "Wallpaper Engine Service", display_name: "Wallpaper Engine Service", reason_fr: "Fond d'écran animé ; libère GPU/VRAM pendant la session." },
-    SafeToKillService { name: "agent_ovpnconnect", display_name: "OpenVPN Agent", reason_fr: "Agent OpenVPN inutile si vous ne passez pas par OpenVPN." },
-    SafeToKillService { name: "ovpnhelper_service", display_name: "OpenVPN Helper Service", reason_fr: "Service helper OpenVPN inutile hors VPN." },
-    SafeToKillService { name: "GamingServices", display_name: "Xbox Gaming Services", reason_fr: "Service Microsoft Store / Xbox ; inutile pour Valorant et Steam." },
-    SafeToKillService { name: "GamingServicesNet", display_name: "Xbox Gaming Services Net", reason_fr: "Service réseau Xbox Store ; inutile pour Valorant et Steam." },
-    SafeToKillService { name: "WSLService", display_name: "WSL Service", reason_fr: "Sous-système Linux WSL ; inutile pendant une session de jeu." },
-    // Services Windows détectés / standards sûrs
+    // Uniquement des services Windows natifs (les services tiers sont gérés dans Applications)
     SafeToKillService { name: "WSearch", display_name: "Windows Search", reason_fr: "Indexation disque/CPU en arrière-plan ; relancée automatiquement ensuite." },
     SafeToKillService { name: "SysMain", display_name: "SysMain (Superfetch)", reason_fr: "Préchargement mémoire pouvant générer des accès disque/RAM en jeu." },
     SafeToKillService { name: "DiagTrack", display_name: "Télémétrie Windows", reason_fr: "Télémétrie et expériences connectées Microsoft (CPU/I/O)." },
@@ -685,7 +701,7 @@ pub const SAFE_TO_KILL_SERVICES: &[SafeToKillService] = &[
     SafeToKillService { name: "WdiSystemHost", display_name: "Hôte système diagnostics", reason_fr: "Processus compagnon des diagnostics Windows." },
     SafeToKillService { name: "PcaSvc", display_name: "Assistant Compatibilité", reason_fr: "Assistant compatibilité des programmes ; sûr à arrêter temporairement." },
     SafeToKillService { name: "InventorySvc", display_name: "Inventaire et compatibilité", reason_fr: "Scan d'inventaire/compatibilité Windows en fond." },
-    SafeToKillService { name: "WSAIFabricSvc", display_name: "Composants IA Windows", reason_fr: "Service IA Windows 11 facultatif pendant Valorant/Steam." },
+    SafeToKillService { name: "WSAIFabricSvc", display_name: "Composants IA Windows", reason_fr: "Service IA Windows 11 facultatif en jeu." },
     SafeToKillService { name: "UsoSvc", display_name: "Orchestrator Windows Update", reason_fr: "Empêche les vérifications de mises à jour Windows pendant le jeu." },
     SafeToKillService { name: "wuauserv", display_name: "Windows Update", reason_fr: "Empêche les téléchargements/installations Windows en pleine partie." },
     SafeToKillService { name: "DoSvc", display_name: "Optimisation de livraison", reason_fr: "Partage P2P de mises à jour Windows (bande passante/ping)." },
@@ -697,10 +713,10 @@ pub const SAFE_TO_KILL_SERVICES: &[SafeToKillService] = &[
     SafeToKillService { name: "StiSvc", display_name: "Acquisition d'image (WIA)", reason_fr: "Scanners/appareils photo USB ; inutile pendant le jeu." },
     SafeToKillService { name: "WpcMonSvc", display_name: "Contrôle parental", reason_fr: "Surveillance contrôle parental Windows ; sûr si non utilisé." },
     SafeToKillService { name: "PhoneSvc", display_name: "Service téléphonique", reason_fr: "Téléphonie Windows inutile sur PC gamer." },
-    SafeToKillService { name: "lfsvc", display_name: "Géolocalisation", reason_fr: "Service de localisation Windows inutile pour Valorant/Steam." },
+    SafeToKillService { name: "lfsvc", display_name: "Géolocalisation", reason_fr: "Service de localisation Windows inutile en jeu." },
     SafeToKillService { name: "SSDPSRV", display_name: "Découverte SSDP", reason_fr: "Découverte réseau UPnP/DLNA locale ; réduit le trafic broadcast." },
     SafeToKillService { name: "MSDTC", display_name: "MSDTC", reason_fr: "Transactions distribuées COM+ ; inutile en jeu." },
-    SafeToKillService { name: "XblAuthManager", display_name: "Xbox Live Auth Manager", reason_fr: "Authentification Xbox Live inutile pour Valorant et Steam." },
+    SafeToKillService { name: "XblAuthManager", display_name: "Xbox Live Auth Manager", reason_fr: "Authentification Xbox Live inutile hors jeux Xbox / Microsoft Store." },
     SafeToKillService { name: "DisplayEnhancementService", display_name: "Amélioration affichage", reason_fr: "Ajustement auto de luminosité écran ; inutile sur PC fixe." },
 ];
 
@@ -1029,8 +1045,28 @@ mod tests {
         assert!(is_safe_to_kill_process("nordsec-threatprotection-service.exe"));
         assert!(is_safe_to_kill_process("freecode.exe"));
         assert!(is_safe_to_kill_process("Antigravity.exe"));
-        assert!(is_safe_to_kill_process("SearchIndexer.exe"));
-        assert!(is_safe_to_kill_service("nordsec-threatprotection-service"));
+        assert!(!is_safe_to_kill_process("SearchIndexer.exe"));
+        assert!(is_windows_service_backed_process("SearchIndexer.exe"));
+        assert!(!is_safe_to_kill_service("nordsec-threatprotection-service"));
         assert!(is_safe_to_kill_service("WSearch"));
+    }
+
+    #[test]
+    fn stk_processes_and_services_are_strictly_disjoint() {
+        for entry in SAFE_TO_KILL_PROCESSES {
+            assert!(
+                !is_windows_service_backed_process(entry.exe_name),
+                "STK process '{}' ne doit pas être un service Windows",
+                entry.exe_name
+            );
+            let proc_norm = normalize_process_name(entry.exe_name);
+            assert!(
+                SAFE_TO_KILL_SERVICES
+                    .iter()
+                    .all(|s| normalize_service_name(s.name) != proc_norm),
+                "Conflit STK processus/service pour '{}'",
+                entry.exe_name
+            );
+        }
     }
 }

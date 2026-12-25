@@ -333,12 +333,34 @@ pub fn build_game_list(snap: &UiSnapshot, draft_games: &[String]) -> Vec<GameEnt
     list
 }
 
+/// Ensemble normalisé des exécutables appartenant à des services Windows natifs
+/// (exclus de `Applications` pour éviter tout doublon avec `Système → Services`).
+pub fn windows_service_exe_set(snap: &UiSnapshot) -> HashSet<String> {
+    let mut set: HashSet<String> = safety::WINDOWS_SERVICE_BACKED_PROCESSES
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for svc in snap.live_services.iter() {
+        if !svc.is_windows_service {
+            continue;
+        }
+        if let Some(ref exe) = svc.binary_exe_name {
+            let norm = safety::normalize_process_name(exe);
+            if !norm.is_empty() && !matches!(norm.as_str(), "svchost" | "dllhost" | "lsass") {
+                set.insert(norm);
+            }
+        }
+    }
+    set
+}
+
 /// Construit la liste complète, dédupliquée et sans plafond à 12 des applications
 /// pouvant être protégées dans « Whitelist par jeu ».
 /// IMPORTANT : ne jamais filtrer avec `is_game_launcher_or_non_game` afin de préserver
 /// les overlays et utilitaires (Overwolf, Medal, Blitz, etc.).
 pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
     let mut map: BTreeMap<String, ProtectableApp> = BTreeMap::new();
+    let win_svc_exes = windows_service_exe_set(snap);
     let global_wl: HashSet<String> = snap
         .config
         .whitelist_processes
@@ -379,6 +401,7 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
         let trimmed = raw_name.trim();
         let norm = safety::normalize_process_name(trimmed);
         if norm.is_empty()
+            || win_svc_exes.contains(&norm)
             || safety::is_windows_internal_process(trimmed)
             || detect::is_known_game_process(trimmed)
         {
@@ -566,9 +589,13 @@ pub fn build_analyzer_catalog(
     seen_apps: &HashMap<String, AnalyzedApp>,
 ) -> Vec<AnalyzedApp> {
     let mut map: HashMap<String, AnalyzedApp> = HashMap::new();
+    let win_svc_exes = windows_service_exe_set(snap);
 
     // 1. Live
     for app in &snap.analyzed_apps {
+        if win_svc_exes.contains(&app.normalized_name) {
+            continue;
+        }
         let mut cloned = app.clone();
         cloned.running = true;
         cloned.safe_to_kill = safety::is_safe_to_kill_process(&cloned.name);
@@ -577,7 +604,7 @@ pub fn build_analyzer_catalog(
 
     // 2. Déjà observés dans la session mais plus en cours
     for (norm, prev) in seen_apps {
-        if map.contains_key(norm) {
+        if win_svc_exes.contains(norm) || map.contains_key(norm) {
             continue;
         }
         let mut inactive = prev.clone();
@@ -596,7 +623,7 @@ pub fn build_analyzer_catalog(
     // 3. Règles kill_processes absentes du live
     for rule in &snap.config.kill_processes {
         let norm = safety::normalize_process_name(&rule.name);
-        if norm.is_empty() || map.contains_key(&norm) {
+        if norm.is_empty() || win_svc_exes.contains(&norm) || map.contains_key(&norm) {
             continue;
         }
         let (display_name, app_role) = match safety::friendly_app_info(&rule.name) {
@@ -632,7 +659,7 @@ pub fn build_analyzer_catalog(
     // 4. Entrées whitelist globale absentes du live
     for name in &snap.config.whitelist_processes {
         let norm = safety::normalize_process_name(name);
-        if norm.is_empty() || map.contains_key(&norm) {
+        if norm.is_empty() || win_svc_exes.contains(&norm) || map.contains_key(&norm) {
             continue;
         }
         let (display_name, app_role) = match safety::friendly_app_info(name) {
@@ -752,10 +779,24 @@ pub fn build_analyzer_catalog(
 pub fn build_service_rules_meta(snap: &UiSnapshot) -> Vec<ServiceRuleMeta> {
     let mut map: BTreeMap<String, ServiceRuleMeta> = BTreeMap::new();
 
-    // 1. Services configurés dans config.stop_services
+    // 1. Services Windows configurés dans config.stop_services (exclut les services tiers)
     for (idx, rule) in snap.config.stop_services.iter().enumerate() {
         let norm = safety::normalize_service_name(&rule.name);
         if norm.is_empty() {
+            continue;
+        }
+        let live_match = snap
+            .live_services
+            .iter()
+            .find(|s| safety::normalize_service_name(&s.name) == norm);
+        let is_win = match live_match {
+            Some(svc) => svc.is_windows_service,
+            None => {
+                safety::is_safe_to_kill_service(&rule.name)
+                    || optimizer::is_windows_service_by_name(&rule.name)
+            }
+        };
+        if !is_win {
             continue;
         }
         let stk = safety::safe_to_kill_service_info(&rule.name);
@@ -783,8 +824,11 @@ pub fn build_service_rules_meta(snap: &UiSnapshot) -> Vec<ServiceRuleMeta> {
         );
     }
 
-    // 2. Services live détectés via SCM
+    // 2. Services Windows live détectés via SCM (zéro service tiers)
     for svc in snap.live_services.iter() {
+        if !svc.is_windows_service {
+            continue;
+        }
         let norm = safety::normalize_service_name(&svc.name);
         if norm.is_empty() {
             continue;
@@ -1050,23 +1094,40 @@ mod tests {
         assert!(nord.safe_to_kill);
         assert!(!nord.running);
         assert_eq!(nord.status, AppStopStatus::StoppableCandidate);
+        // Les processus propres aux services Windows ne doivent jamais apparaître dans Applications
+        assert!(catalog
+            .iter()
+            .all(|a| !a.normalized_name.eq_ignore_ascii_case("searchindexer")));
     }
 
     #[test]
     fn service_catalog_merges_live_and_stk_services() {
         let mut snap = sample_snapshot(Config::default(), Vec::new());
-        snap.live_services = std::sync::Arc::new(vec![optimizer::LiveWindowsService {
-            name: "nordsec-threatprotection-service".to_string(),
-            display_name: "NordSec Threat Protection".to_string(),
-            running: true,
-        }]);
+        snap.live_services = std::sync::Arc::new(vec![
+            optimizer::LiveWindowsService {
+                name: "UsoSvc".to_string(),
+                display_name: "Update Orchestrator Service".to_string(),
+                running: true,
+                is_windows_service: true,
+                binary_exe_name: Some("svchost.exe".to_string()),
+            },
+            optimizer::LiveWindowsService {
+                name: "nordsec-threatprotection-service".to_string(),
+                display_name: "NordSec Threat Protection".to_string(),
+                running: true,
+                is_windows_service: false,
+                binary_exe_name: Some("nordsec-threatprotection-service.exe".to_string()),
+            },
+        ]);
         let list = build_service_rules_meta(&snap);
-        let nord = list
-            .iter()
-            .find(|s| s.name == "nordsec-threatprotection-service")
-            .unwrap();
-        assert!(nord.running);
-        assert!(nord.safe_to_kill);
-        assert!(!nord.denied);
+        let uso = list.iter().find(|s| s.name == "UsoSvc").unwrap();
+        assert!(uso.running);
+        assert!(uso.safe_to_kill);
+        assert!(!uso.denied);
+        assert!(
+            list.iter()
+                .all(|s| s.name != "nordsec-threatprotection-service"),
+            "Les services tiers ne doivent jamais apparaître dans Système → Services"
+        );
     }
 }

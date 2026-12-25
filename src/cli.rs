@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[command(
     name = "DFWOptimizer-cli",
     version,
-    about = "Libère RAM, CPU et VRAM pendant qu'un jeu Steam ou Valorant tourne, puis restaure l'état précédent.",
+    about = "Libère RAM, CPU et VRAM pendant qu'un jeu tourne, puis restaure l'état précédent.",
     group(
         ArgGroup::new("mode")
             .args([
@@ -32,7 +32,7 @@ use std::path::PathBuf;
     )
 )]
 pub struct Cli {
-    /// Boucle passive continue de détection Steam + watch_processes (mode par défaut).
+    /// Boucle passive continue de détection automatique des jeux (mode par défaut).
     #[arg(long)]
     pub watch: bool,
 

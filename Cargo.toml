@@ -2,7 +2,7 @@
 name = "dfw-optimizer"
 version = "0.1.0"
 edition = "2021"
-description = "Outil CLI et GUI native ultra-léger qui libère RAM/CPU/VRAM pendant un jeu Steam ou Valorant puis restaure automatiquement l'état précédent."
+description = "Outil CLI et GUI native ultra-léger qui libère RAM/CPU/VRAM pendant vos jeux puis restaure automatiquement l'état précédent."
 
 [lib]
 name = "dfw_optimizer"

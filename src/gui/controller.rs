@@ -467,6 +467,12 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                 if let Some(reason) = safety::denylist_reason_process(&rule.name) {
                     return Err(format!("'{}' protégé ({reason}).", rule.name));
                 }
+                if safety::is_windows_service_backed_process(&rule.name) {
+                    return Err(format!(
+                        "'{}' est un service Windows : gérez-le dans l'onglet Système → Services.",
+                        rule.name
+                    ));
+                }
                 if safety::is_whitelisted_process(&rule.name, &cfg.whitelist_processes) {
                     return Err(format!(
                         "'{}' est dans la whitelist. Retirez-le d'abord de la whitelist.",
@@ -614,6 +620,11 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
         WorkerCommand::ToggleKillByName { name, category } => {
             if let Some(reason) = safety::denylist_reason_process(name) {
                 return Err(format!("'{name}' est protégé ({reason})."));
+            }
+            if safety::is_windows_service_backed_process(name) {
+                return Err(format!(
+                    "'{name}' est un service Windows : gérez-le dans l'onglet Système → Services."
+                ));
             }
             if safety::is_watched_process(name, &cfg.watch_processes) {
                 return Err(format!("'{name}' est un jeu surveillé (watch_processes)."));
@@ -792,7 +803,7 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             }
             if detect::is_game_launcher_or_non_game(game_trimmed) {
                 return Err(format!(
-                    "'{game_trimmed}' est un launcher ou outil, pas un jeu. Ajoutez le processus du jeu réel (ex: League of Legends.exe, VALORANT-Win64-Shipping.exe)."
+                    "'{game_trimmed}' est un launcher ou outil, pas un jeu. Ajoutez le processus du jeu réel (ex: nom_du_jeu.exe)."
                 ));
             }
             let game_norm = safety::normalize_process_name(game_trimmed);
@@ -932,6 +943,13 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             }
             if let Some(reason) = safety::denylist_reason_service(trimmed) {
                 return Err(format!("Service '{trimmed}' protégé ({reason})."));
+            }
+            if !safety::is_safe_to_kill_service(trimmed)
+                && !optimizer::is_windows_service_by_name(trimmed)
+            {
+                return Err(format!(
+                    "'{trimmed}' est un service tiers : gérez-le dans l'onglet Applications."
+                ));
             }
             let norm = safety::normalize_service_name(trimmed);
             if let Some(rule) = cfg
@@ -2545,7 +2563,7 @@ fn worker_loop(
     let mut analyzer = ProcessAnalyzer::new();
     let mut active_config = match ensure_and_load_config(&opts.config_path) {
         Ok((mut cfg, report)) => {
-            if cfg.sanitize_detected_games() {
+            if cfg.sanitize_detected_games() | cfg.sanitize_system_vs_app_separation() {
                 let _ = cfg.save_to_path(&opts.config_path);
             }
             let warnings = warnings_from_report(&report);
@@ -3085,6 +3103,7 @@ fn worker_loop(
                 WorkerCommand::ImportConfigFromPath(src) => match Config::load_from_path(&src) {
                     Ok((mut imported, report)) => {
                         imported.sanitize_detected_games();
+                        imported.sanitize_system_vs_app_separation();
                         match imported.save_to_path(&opts.config_path) {
                             Ok(()) => {
                                 active_config = imported;
@@ -4221,10 +4240,19 @@ mod tests {
         )
         .is_err());
 
-        apply_config_command(
+        assert!(apply_config_command(
             &mut cfg,
             &WorkerCommand::ToggleServiceByName {
                 name: "nordsec-threatprotection-service".to_string(),
+                note: String::new(),
+            },
+        )
+        .is_err());
+
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::ToggleServiceByName {
+                name: "UsoSvc".to_string(),
                 note: String::new(),
             },
         )
@@ -4233,14 +4261,14 @@ mod tests {
         let entry = cfg
             .stop_services
             .iter()
-            .find(|s| s.name == "nordsec-threatprotection-service")
+            .find(|s| s.name == "UsoSvc")
             .unwrap();
         assert!(entry.enabled);
 
         apply_config_command(
             &mut cfg,
             &WorkerCommand::ToggleServiceByName {
-                name: "NORDSEC-THREATPROTECTION-SERVICE".to_string(),
+                name: "USOSVC".to_string(),
                 note: String::new(),
             },
         )
@@ -4249,7 +4277,7 @@ mod tests {
         assert!(!cfg
             .stop_services
             .iter()
-            .find(|s| s.name == "nordsec-threatprotection-service")
+            .find(|s| s.name == "UsoSvc")
             .unwrap()
             .enabled);
     }
@@ -4288,7 +4316,11 @@ mod tests {
         assert!(cfg
             .kill_processes
             .iter()
-            .any(|r| r.name == "SearchIndexer.exe" && r.enabled));
+            .any(|r| r.name == "RustDesk.exe" && r.enabled));
+        assert!(!cfg
+            .kill_processes
+            .iter()
+            .any(|r| r.name.eq_ignore_ascii_case("SearchIndexer.exe")));
     }
 
     #[test]

@@ -2858,7 +2858,7 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
             badges_row = badges_row.push(with_tooltip(
                 p,
                 widgets::pill_badge(p, "STK".to_string(), Tone::Success, false),
-                format!("Safe To Kill (Valorant / Steam) : {}", stk.reason_fr),
+                format!("Safe To Kill : {}", stk.reason_fr),
                 tooltip::Position::Top,
             ));
         }
@@ -3118,7 +3118,7 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 p,
                 widgets::pill_badge(p, "STK".to_string(), Tone::Success, false),
                 format!(
-                    "Safe To Kill (Valorant / Steam) : {}",
+                    "Safe To Kill : {}",
                     r.stk_reason.unwrap_or("Sans risque à fermer en jeu.")
                 ),
                 tooltip::Position::Top,
@@ -3248,7 +3248,7 @@ fn view_global_whitelist<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message
     let banner = widgets::alert_banner(
         p,
         &app.icons.shield,
-        "Windows, Defender, pilotes GPU, Steam, Riot, Vanguard, EAC, BattlEye et DFWOptimizer sont toujours protégés automatiquement.".to_string(),
+        "Windows, Defender, pilotes GPU, launchers de jeux, anti-cheats (Vanguard, EAC, BattlEye…) et DFWOptimizer sont toujours protégés automatiquement.".to_string(),
         Tone::Neutral,
     );
     let form = row![
@@ -3425,13 +3425,13 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
     let left_panel = container(
         column![
             text("Jeux").size(14).color(p.text),
-            text("Les launchers (Steam, Riot Client, Epic, Battle.net…) sont exclus automatiquement.")
+            text("Les launchers de jeux (Steam, Riot Client, Epic, Battle.net…) sont exclus automatiquement.")
                 .size(11.5)
                 .color(p.text_dim),
             game_rows,
             widgets::hairline_h(p),
             row![
-                text_input("Ajouter (ex: cs2.exe)", &app.new_wl_game)
+                text_input("Ajouter un jeu (ex: monjeu.exe)", &app.new_wl_game)
                     .on_input(Message::NewWlGameChanged)
                     .on_submit(Message::SubmitNewWlGame)
                     .padding([6, 9])
@@ -3465,7 +3465,7 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
     let right_panel: Element<'a, Message> = match selected {
         None => container(widgets::empty_state(
             p,
-            "Sélectionnez ou ajoutez un jeu (ex: League of Legends.exe, VALORANT-Win64-Shipping.exe) pour choisir les apps à protéger.".to_string(),
+            "Sélectionnez ou ajoutez un jeu (.exe) pour configurer son profil et ses applications protégées.".to_string(),
         ))
         .padding(16)
         .width(Length::Fill)
@@ -4375,7 +4375,7 @@ fn view_system_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a
                 "Diagnostic Gamer".to_string(),
                 app.sub_system == SystemSubTab::GamerCheck,
                 Message::SelectSystemSub(SystemSubTab::GamerCheck),
-                "Audit Windows Gamer 100 % lecture seule (HAGS, Hz, souris, HVCI/Vanguard, Discord, Brave).",
+                "Audit Windows Gamer 100 % lecture seule (HAGS, Mode Jeu, Hz, souris, Game DVR, HVCI/VBS).",
             ),
         ]
         .spacing(2)
@@ -4421,7 +4421,7 @@ fn view_gamer_check<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
             "{} optimal · {} à vérifier · {} info (aucune modification automatique)",
             r.optimal_count, r.attention_count, r.info_count
         ),
-        None => "Inspection 100 % lecture seule de Windows, de l'écran, de la souris et de Discord/Brave.".to_string(),
+        None => "Inspection 100 % lecture seule des réglages Windows, écran, souris et alimentation.".to_string(),
     };
 
     let head = container(
@@ -4568,7 +4568,7 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 "Tous".to_string(),
                 app.service_filter == ServiceFilter::All,
                 Message::ServiceFilterChanged(ServiceFilter::All),
-                "Afficher tous les services Windows et tiers détectés via SCM.",
+                "Afficher tous les services Windows détectés.",
             ),
         ]
         .spacing(2),
@@ -4664,7 +4664,7 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 p,
                 widgets::pill_badge(p, "STK".to_string(), Tone::Success, false),
                 format!(
-                    "Safe To Kill (Valorant / Steam) : {}",
+                    "Safe To Kill : {}",
                     r.stk_reason.unwrap_or("Sans risque à arrêter temporairement.")
                 ),
                 tooltip::Position::Top,
@@ -4708,7 +4708,7 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     let svc_card = container(
         column![
             row![
-                text("Services Windows & tiers temporaires")
+                text("Services Windows temporaires")
                     .size(14)
                     .color(p.text)
                     .width(Length::Fill),

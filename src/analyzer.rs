@@ -163,6 +163,10 @@ pub fn aggregate_and_classify(
         if self_descendants.contains(&proc_info.pid) {
             continue;
         }
+        // Les processus propres aux services Windows sont gérés exclusivement dans Système → Services
+        if safety::is_windows_service_backed_process(&proc_info.name) {
+            continue;
+        }
         let norm = safety::normalize_process_name(&proc_info.name);
         if norm.is_empty() {
             continue;
@@ -1178,12 +1182,10 @@ mod tests {
             .unwrap();
         assert!(nord.safe_to_kill);
         assert_eq!(nord.status, AppStopStatus::StoppableCandidate);
-        let idxer = light_apps
+        // SearchIndexer appartient à un service Windows (WSearch) : exclu d'Applications
+        assert!(light_apps
             .iter()
-            .find(|a| a.normalized_name == "searchindexer")
-            .unwrap();
-        assert!(idxer.safe_to_kill);
-        assert_eq!(idxer.status, AppStopStatus::StoppableCandidate);
+            .all(|a| a.normalized_name != "searchindexer"));
     }
 
     #[test]
