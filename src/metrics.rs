@@ -1,7 +1,9 @@
 //! Télémétrie locale avant / après : RAM, CPU global et VRAM dédiée (PDH ou fallback nvidia-smi).
 
 use crate::win_utils;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Instantané réseau passif (débit en temps réel via `GetIfTable2` + ping léger optionnel).
 #[derive(Debug, Clone, Default)]
@@ -476,6 +478,276 @@ fn read_vram_nvidia_smi_mb() -> Option<u64> {
     parse_nvidia_smi_vram_mb(&stdout)
 }
 
+/// Lit les compteurs bruts `GetSystemTimes` (idle, kernel, user) sans délai.
+#[cfg(windows)]
+fn read_raw_cpu_times() -> Option<(u64, u64, u64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+
+    let mut idle = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = idle;
+    let mut user = idle;
+    unsafe {
+        if GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0 {
+            return None;
+        }
+    }
+    Some((
+        filetime_to_u64(idle),
+        filetime_to_u64(kernel),
+        filetime_to_u64(user),
+    ))
+}
+
+#[cfg(not(windows))]
+fn read_raw_cpu_times() -> Option<(u64, u64, u64)> {
+    None
+}
+
+/// Échantillonneur temps réel non-bloquant (zéro `sleep` 500 ms, PDH persistant, ping async).
+pub struct LiveMetricsSampler {
+    prev_cpu: Option<(u64, u64, u64)>,
+    #[cfg(windows)]
+    pdh_query: isize,
+    #[cfg(windows)]
+    pdh_counter: isize,
+    #[cfg(windows)]
+    pdh_tried: bool,
+    #[cfg(windows)]
+    pdh_ready: bool,
+    last_nvidia_smi: Option<(Instant, Option<u64>)>,
+    net_monitor: NetworkThroughputMonitor,
+    last_ping_ms: Arc<Mutex<Option<f64>>>,
+    ping_in_flight: Arc<AtomicBool>,
+    last_ping_started: Option<Instant>,
+}
+
+impl Default for LiveMetricsSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveMetricsSampler {
+    pub fn new() -> Self {
+        Self {
+            prev_cpu: read_raw_cpu_times(),
+            #[cfg(windows)]
+            pdh_query: 0,
+            #[cfg(windows)]
+            pdh_counter: 0,
+            #[cfg(windows)]
+            pdh_tried: false,
+            #[cfg(windows)]
+            pdh_ready: false,
+            last_nvidia_smi: None,
+            net_monitor: NetworkThroughputMonitor::new(),
+            last_ping_ms: Arc::new(Mutex::new(None)),
+            ping_in_flight: Arc::new(AtomicBool::new(false)),
+            last_ping_started: None,
+        }
+    }
+
+    /// Réinitialise les bases CPU / débit réseau / ping au passage en arrière-plan
+    /// afin d'éviter un delta lissé sur une longue période inactive.
+    pub fn reset_baselines(&mut self) {
+        self.prev_cpu = read_raw_cpu_times();
+        self.net_monitor = NetworkThroughputMonitor::new();
+        self.last_ping_started = None;
+    }
+
+    #[cfg(windows)]
+    fn read_vram_pdh_persistent(&mut self) -> Option<u64> {
+        use windows_sys::Win32::System::Performance::{
+            PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+            PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W,
+            PDH_FMT_LARGE,
+        };
+
+        const ERROR_SUCCESS_U32: u32 = 0;
+        const PDH_MORE_DATA_U32: u32 = 0x8000_07D2;
+
+        if !self.pdh_tried {
+            self.pdh_tried = true;
+            let counter_path = win_utils::to_wide_null(r"\GPU Adapter Memory(*)\Dedicated Usage");
+            let mut query: isize = 0;
+            let mut counter: isize = 0;
+            unsafe {
+                if PdhOpenQueryW(std::ptr::null(), 0, &mut query) == ERROR_SUCCESS_U32 {
+                    if PdhAddEnglishCounterW(query, counter_path.as_ptr(), 0, &mut counter)
+                        == ERROR_SUCCESS_U32
+                    {
+                        self.pdh_query = query;
+                        self.pdh_counter = counter;
+                        self.pdh_ready = true;
+                    } else {
+                        PdhCloseQuery(query);
+                    }
+                }
+            }
+        }
+
+        if !self.pdh_ready || self.pdh_query == 0 {
+            return None;
+        }
+
+        unsafe {
+            if PdhCollectQueryData(self.pdh_query) != ERROR_SUCCESS_U32 {
+                return None;
+            }
+            let mut buf_size: u32 = 0;
+            let mut item_count: u32 = 0;
+            let probe = PdhGetFormattedCounterArrayW(
+                self.pdh_counter,
+                PDH_FMT_LARGE,
+                &mut buf_size,
+                &mut item_count,
+                std::ptr::null_mut(),
+            );
+            if probe != PDH_MORE_DATA_U32 && probe != ERROR_SUCCESS_U32 {
+                return None;
+            }
+            if buf_size == 0 {
+                return None;
+            }
+            let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            let capacity = (buf_size as usize).div_ceil(item_size).max(1);
+            let mut buffer: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = Vec::with_capacity(capacity);
+            buffer.resize(capacity, std::mem::zeroed());
+
+            let status = PdhGetFormattedCounterArrayW(
+                self.pdh_counter,
+                PDH_FMT_LARGE,
+                &mut buf_size,
+                &mut item_count,
+                buffer.as_mut_ptr(),
+            );
+            if status != ERROR_SUCCESS_U32 || item_count == 0 {
+                return None;
+            }
+            let mut total_bytes: u64 = 0;
+            for item in &buffer[..item_count as usize] {
+                if item.FmtValue.CStatus == ERROR_SUCCESS_U32 {
+                    let val = item.FmtValue.Anonymous.largeValue;
+                    if val > 0 {
+                        total_bytes = total_bytes.saturating_add(val as u64);
+                    }
+                }
+            }
+            Some(total_bytes / (1024 * 1024))
+        }
+    }
+
+    fn read_vram_nvidia_throttled(&mut self) -> Option<u64> {
+        let now = Instant::now();
+        if let Some((at, cached)) = self.last_nvidia_smi {
+            if now.saturating_duration_since(at) < Duration::from_secs(10) {
+                return cached;
+            }
+        }
+        let val = read_vram_nvidia_smi_mb();
+        self.last_nvidia_smi = Some((now, val));
+        val
+    }
+
+    fn maybe_spawn_ping(&mut self) {
+        let now = Instant::now();
+        let should_ping = self
+            .last_ping_started
+            .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(4))
+            .unwrap_or(true);
+        if !should_ping {
+            return;
+        }
+        if self.ping_in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.last_ping_started = Some(now);
+        let ping_store = Arc::clone(&self.last_ping_ms);
+        let in_flight = Arc::clone(&self.ping_in_flight);
+        let spawned = std::thread::Builder::new()
+            .name("dfw-live-ping".to_string())
+            .spawn(move || {
+                let stats = crate::network::ping_ipv4(
+                    std::net::Ipv4Addr::new(1, 1, 1, 1),
+                    "1.1.1.1",
+                    None,
+                    1,
+                    350,
+                );
+                if let Ok(mut guard) = ping_store.lock() {
+                    *guard = if stats.received > 0 {
+                        Some(stats.avg_ms)
+                    } else {
+                        None
+                    };
+                }
+                in_flight.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            self.ping_in_flight.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Capture instantanée des métriques live (RAM, CPU delta, VRAM PDH persistant, débit & ping async).
+    pub fn sample_live(&mut self) -> SystemMetrics {
+        let mem = read_memory_snapshot();
+        let curr_cpu = read_raw_cpu_times();
+        let cpu_percent = match (self.prev_cpu, curr_cpu) {
+            (Some((i1, k1, u1)), Some((i2, k2, u2))) => compute_cpu_percent(i1, k1, u1, i2, k2, u2),
+            _ => 0.0,
+        };
+        if curr_cpu.is_some() {
+            self.prev_cpu = curr_cpu;
+        }
+
+        #[cfg(windows)]
+        let (vram_used_mb, vram_source) = if let Some(mb) = self.read_vram_pdh_persistent() {
+            (Some(mb), "PDH")
+        } else if let Some(mb) = self.read_vram_nvidia_throttled() {
+            (Some(mb), "nvidia-smi")
+        } else {
+            (None, "N/A")
+        };
+
+        #[cfg(not(windows))]
+        let (vram_used_mb, vram_source) = (self.read_vram_nvidia_throttled(), "N/A (hors Windows)");
+
+        self.maybe_spawn_ping();
+        let current_ping = self.last_ping_ms.lock().ok().and_then(|g| *g);
+        let net = self.net_monitor.sample(current_ping);
+
+        SystemMetrics {
+            ram_total_mb: mem.ram_total_mb,
+            ram_used_mb: mem.ram_used_mb,
+            ram_free_mb: mem.ram_free_mb,
+            ram_load_percent: mem.ram_load_percent,
+            virtual_total_mb: mem.virtual_total_mb,
+            virtual_used_mb: mem.virtual_used_mb,
+            virtual_free_mb: mem.virtual_free_mb,
+            cpu_percent,
+            vram_used_mb,
+            vram_source,
+            net,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LiveMetricsSampler {
+    fn drop(&mut self) {
+        if self.pdh_query != 0 {
+            unsafe {
+                windows_sys::Win32::System::Performance::PdhCloseQuery(self.pdh_query);
+            }
+            self.pdh_query = 0;
+        }
+    }
+}
+
 /// Capture un snapshot complet des métriques système (RAM, CPU, VRAM).
 #[cfg(windows)]
 pub fn capture_metrics() -> SystemMetrics {
@@ -672,6 +944,34 @@ mod tests {
         assert_eq!(
             format_rate_fr((1.12 * 1024.0 * 1024.0 * 1024.0) as u64),
             "1.12 Go/s"
+        );
+    }
+
+    #[test]
+    fn live_metrics_sampler_runs_without_blocking_sleep() {
+        let mut sampler = LiveMetricsSampler::new();
+        let t_first = Instant::now();
+        let first = sampler.sample_live();
+        let first_elapsed = t_first.elapsed();
+        assert!(first.cpu_percent >= 0.0 && first.cpu_percent <= 100.0);
+        // La 1re ouverture PDH Windows charge les compteurs une seule fois ; les appels suivants
+        // réutilisent le handle persistant sans aucun sleep(500ms).
+        let t_second = Instant::now();
+        let second = sampler.sample_live();
+        let second_elapsed = t_second.elapsed();
+        assert!(second.cpu_percent >= 0.0 && second.cpu_percent <= 100.0);
+        assert!(
+            second_elapsed < Duration::from_millis(250),
+            "2e appel trop lent ({second_elapsed:?}, 1er={first_elapsed:?})"
+        );
+        sampler.reset_baselines();
+        let t_third = Instant::now();
+        let third = sampler.sample_live();
+        let third_elapsed = t_third.elapsed();
+        assert!(third.cpu_percent >= 0.0 && third.cpu_percent <= 100.0);
+        assert!(
+            third_elapsed < Duration::from_millis(250),
+            "3e appel trop lent ({third_elapsed:?}, 1er={first_elapsed:?})"
         );
     }
 }

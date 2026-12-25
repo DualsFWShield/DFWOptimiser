@@ -340,6 +340,11 @@ pub fn empty_box(p: Palette) -> container::Style {
 pub fn log_body(p: Palette) -> container::Style {
     container::Style {
         background: Some(Background::Color(p.bg)),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
         ..Default::default()
     }
 }
@@ -424,7 +429,11 @@ pub fn game_pill(p: Palette, detected: bool) -> container::Style {
 
 pub fn tooltip_box(p: Palette) -> container::Style {
     container::Style {
-        background: Some(Background::Color(p.surface)),
+        background: Some(Background::Color(if p.dark {
+            p.surface_hover
+        } else {
+            p.surface
+        })),
         border: Border {
             color: p.border_strong,
             width: 1.0,

@@ -31,6 +31,10 @@ const MAX_LOG_LINES: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerCommand {
     SetWatching(bool),
+    UpdateUiFocus {
+        hwnd: u64,
+        foreground: bool,
+    },
     ActivateNow,
     RestoreNow,
     OptimizeAll,
@@ -1797,25 +1801,31 @@ fn spawn_network_apply(
         });
 }
 
-fn refresh_live_net(
-    monitor: &mut metrics::NetworkThroughputMonitor,
-    last_ping: &mut Option<f64>,
-    last_ping_at: &mut Option<Instant>,
-) -> metrics::LiveNetworkMetrics {
-    let now = Instant::now();
-    let should_ping = last_ping_at
-        .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(6))
-        .unwrap_or(true);
-    if should_ping {
-        let stats = network::ping_ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1), "1.1.1.1", None, 1, 400);
-        *last_ping = if stats.received > 0 {
-            Some(stats.avg_ms)
-        } else {
-            None
-        };
-        *last_ping_at = Some(now);
+/// Retourne `true` uniquement si la fenêtre principale existe, est visible,
+/// non minimisée et actuellement au premier plan OS.
+pub fn is_window_open_and_foreground(hwnd: u64, focused_hint: bool) -> bool {
+    if hwnd == 0 {
+        return false;
     }
-    monitor.sample(*last_ping)
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, IsIconic, IsWindow, IsWindowVisible,
+        };
+        let _ = focused_hint;
+        let h = hwnd as HWND;
+        unsafe {
+            IsWindow(h) != 0
+                && IsWindowVisible(h) != 0
+                && IsIconic(h) == 0
+                && GetForegroundWindow() == h
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        focused_hint
+    }
 }
 
 fn worker_loop(
@@ -1838,9 +1848,14 @@ fn worker_loop(
     let startup_at = Instant::now();
     let mut auto_update_checked = false;
     let net_runtime = Arc::new(Mutex::new(NetworkRuntime::default()));
-    let mut net_monitor = metrics::NetworkThroughputMonitor::new();
-    let mut last_live_ping: Option<f64> = None;
-    let mut last_ping_at: Option<Instant> = None;
+    let mut live_sampler = metrics::LiveMetricsSampler::new();
+    let mut ui_hwnd: u64 = 0;
+    let mut ui_focused_hint: bool = !opts.start_minimized;
+    let mut was_foreground = false;
+    let mut last_live_tick = Instant::now();
+    let mut last_analyzer_tick = Instant::now();
+    let mut last_bg_poll = Instant::now();
+    let mut last_observed_game: Option<String> = None;
     let mut analyzer = ProcessAnalyzer::new();
     let mut active_config = match ensure_and_load_config(&opts.config_path) {
         Ok((mut cfg, report)) => {
@@ -1884,11 +1899,15 @@ fn worker_loop(
             s.push_log("state.json orphelin détecté : restauration automatique...");
         });
         run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Récupération");
+    } else if opts.start_minimized {
+        update_and_notify(&shared, notify.as_ref(), |s| {
+            s.push_log("Démarrage en zone de notification (télémétrie en pause).");
+        });
     } else {
-        let mut initial_metrics = metrics::capture_metrics();
-        initial_metrics.net =
-            refresh_live_net(&mut net_monitor, &mut last_live_ping, &mut last_ping_at);
+        let initial_metrics = live_sampler.sample_live();
         let initial_apps = analyzer.sample(&active_config);
+        last_live_tick = Instant::now();
+        last_analyzer_tick = last_live_tick;
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.metrics = initial_metrics;
             s.analyzed_apps = initial_apps;
@@ -1910,9 +1929,42 @@ fn worker_loop(
     let mut last_cleaned_game_key: Option<String> = None;
 
     loop {
-        let wait = Duration::from_secs(active_config.poll_interval_secs.max(1));
+        let is_fg = is_window_open_and_foreground(ui_hwnd, ui_focused_hint);
+        if !is_fg && was_foreground {
+            was_foreground = false;
+            live_sampler.reset_baselines();
+        }
+        let bg_interval = Duration::from_secs(active_config.poll_interval_secs.max(1));
+        let wait = if is_fg {
+            Duration::from_secs(1)
+                .saturating_sub(last_live_tick.elapsed())
+                .max(Duration::from_millis(50))
+        } else {
+            bg_interval
+                .saturating_sub(last_bg_poll.elapsed())
+                .max(Duration::from_millis(100))
+        };
         match rx.recv_timeout(wait) {
             Ok(cmd) => match cmd {
+                WorkerCommand::UpdateUiFocus { hwnd, foreground } => {
+                    ui_hwnd = hwnd;
+                    ui_focused_hint = foreground;
+                    let now_fg = is_window_open_and_foreground(ui_hwnd, ui_focused_hint);
+                    if now_fg && !was_foreground {
+                        was_foreground = true;
+                        let live_metrics = live_sampler.sample_live();
+                        let live_apps = analyzer.sample(&active_config);
+                        last_live_tick = Instant::now();
+                        last_analyzer_tick = last_live_tick;
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            s.metrics = live_metrics;
+                            s.analyzed_apps = live_apps;
+                        });
+                    } else if !now_fg && was_foreground {
+                        was_foreground = false;
+                        live_sampler.reset_baselines();
+                    }
+                }
                 WorkerCommand::Shutdown => {
                     disk_cancel.store(true, Ordering::SeqCst);
                     update_cancel.store(true, Ordering::SeqCst);
@@ -2306,241 +2358,282 @@ fn worker_loop(
                 },
             },
             Err(RecvTimeoutError::Timeout) => {
-                if !auto_update_checked
-                    && active_config.auto_check_updates
-                    && startup_at.elapsed() >= Duration::from_secs(4)
-                {
-                    auto_update_checked = true;
-                    spawn_update_check(
-                        false,
-                        Arc::clone(&update_busy),
-                        Arc::clone(&shared),
-                        Arc::clone(&notify),
+                if last_bg_poll.elapsed() >= bg_interval {
+                    last_bg_poll = Instant::now();
+                    if !auto_update_checked
+                        && active_config.auto_check_updates
+                        && startup_at.elapsed() >= Duration::from_secs(4)
+                    {
+                        auto_update_checked = true;
+                        spawn_update_check(
+                            false,
+                            Arc::clone(&update_busy),
+                            Arc::clone(&shared),
+                            Arc::clone(&notify),
+                        );
+                    }
+                    let detection = detect::detect_game_with_options(
+                        &active_config.watch_processes,
+                        active_config.detect_known_games,
+                        active_config.detect_fullscreen_d3d,
                     );
-                }
-                let detection = detect::detect_game_with_options(
-                    &active_config.watch_processes,
-                    active_config.detect_known_games,
-                    active_config.detect_fullscreen_d3d,
-                );
-                let current_session_key = if detection.is_detected() {
-                    Some(detection.session_key())
-                } else {
-                    None
-                };
-                let detected_label = if detection.is_detected() {
-                    detection.describe()
-                } else {
-                    "Aucun jeu détecté".to_string()
-                };
-                let detected_process = detection
-                    .matched_process
-                    .clone()
-                    .or_else(|| detection.fullscreen_game.clone());
-                let signal = if detection.is_detected() {
-                    Some(detection)
-                } else {
-                    None
-                };
+                    let current_session_key = if detection.is_detected() {
+                        Some(detection.session_key())
+                    } else {
+                        None
+                    };
+                    let detected_label = if detection.is_detected() {
+                        detection.describe()
+                    } else {
+                        "Aucun jeu détecté".to_string()
+                    };
+                    let detected_process = detection
+                        .matched_process
+                        .clone()
+                        .or_else(|| detection.fullscreen_game.clone());
+                    let signal = if detection.is_detected() {
+                        Some(detection)
+                    } else {
+                        None
+                    };
 
-                if watching && !manual_active {
-                    match debounce.update(signal, Instant::now()) {
-                        DebounceAction::None => {
-                            if debounce.is_active() {
-                                if let Some(ref key) = current_session_key {
-                                    if last_cleaned_game_key.as_deref() != Some(key.as_str()) {
-                                        last_cleaned_game_key = Some(key.clone());
-                                        if win_utils::is_elevated()
-                                            && active_config.memory_cleaner.clean_on_game_start
-                                            && active_config.memory_cleaner.areas.any_enabled()
-                                        {
-                                            run_memory_clean(
-                                                &active_config,
-                                                true,
-                                                &format!("lancement jeu : {detected_label}"),
-                                                &stats_path,
-                                                &shared,
-                                                notify.as_ref(),
-                                            );
+                    if watching && !manual_active {
+                        match debounce.update(signal, Instant::now()) {
+                            DebounceAction::None => {
+                                if debounce.is_active() {
+                                    if let Some(ref key) = current_session_key {
+                                        if last_cleaned_game_key.as_deref() != Some(key.as_str()) {
+                                            last_cleaned_game_key = Some(key.clone());
+                                            if win_utils::is_elevated()
+                                                && active_config.memory_cleaner.clean_on_game_start
+                                                && active_config.memory_cleaner.areas.any_enabled()
+                                            {
+                                                run_memory_clean(
+                                                    &active_config,
+                                                    true,
+                                                    &format!("lancement jeu : {detected_label}"),
+                                                    &stats_path,
+                                                    &shared,
+                                                    notify.as_ref(),
+                                                );
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        DebounceAction::Activate(sig) => {
-                            let reason = sig.describe();
-                            last_cleaned_game_key = Some(sig.session_key());
-                            if active_config.auto_optimize_on_game_start {
-                                run_game_mode(
-                                    &active_config,
-                                    &opts.state_path,
-                                    &stats_path,
-                                    &net_runtime,
-                                    &reason,
-                                    true,
-                                    &shared,
-                                    &notify,
-                                );
-                                auto_session_active = true;
-                            } else {
-                                auto_session_active = false;
-                                update_and_notify(&shared, notify.as_ref(), |s| {
-                                    s.push_log(format!(
-                                        "Jeu détecté ({reason}) : mode jeu automatique désactivé dans Paramètres."
-                                    ));
-                                });
-                            }
-                        }
-                        DebounceAction::Deactivate(sig) => {
-                            last_cleaned_game_key = None;
-                            if auto_session_active {
-                                auto_session_active = false;
-                                if let Ok(mut rt) = net_runtime.lock() {
-                                    rt.stop_all();
+                            DebounceAction::Activate(sig) => {
+                                let reason = sig.describe();
+                                last_cleaned_game_key = Some(sig.session_key());
+                                if active_config.auto_optimize_on_game_start {
+                                    run_game_mode(
+                                        &active_config,
+                                        &opts.state_path,
+                                        &stats_path,
+                                        &net_runtime,
+                                        &reason,
+                                        true,
+                                        &shared,
+                                        &notify,
+                                    );
+                                    auto_session_active = true;
+                                } else {
+                                    auto_session_active = false;
+                                    update_and_notify(&shared, notify.as_ref(), |s| {
+                                        s.push_log(format!(
+                                            "Jeu détecté ({reason}) : mode jeu automatique désactivé dans Paramètres."
+                                        ));
+                                    });
                                 }
-                                update_and_notify(&shared, notify.as_ref(), |s| {
-                                    s.net_active = false;
-                                    s.push_log(format!(
-                                        "Jeu fermé ({}) : restauration automatique...",
-                                        sig.describe()
-                                    ));
-                                });
-                                run_restore(
-                                    &opts.state_path,
-                                    &active_config,
-                                    &shared,
-                                    notify.as_ref(),
-                                    "Fin de session",
-                                );
+                            }
+                            DebounceAction::Deactivate(sig) => {
+                                last_cleaned_game_key = None;
+                                if auto_session_active {
+                                    auto_session_active = false;
+                                    if let Ok(mut rt) = net_runtime.lock() {
+                                        rt.stop_all();
+                                    }
+                                    update_and_notify(&shared, notify.as_ref(), |s| {
+                                        s.net_active = false;
+                                        s.push_log(format!(
+                                            "Jeu fermé ({}) : restauration automatique...",
+                                            sig.describe()
+                                        ));
+                                    });
+                                    run_restore(
+                                        &opts.state_path,
+                                        &active_config,
+                                        &shared,
+                                        notify.as_ref(),
+                                        "Fin de session",
+                                    );
+                                }
                             }
                         }
                     }
-                }
 
-                if win_utils::is_elevated() && active_config.memory_cleaner.areas.any_enabled() {
-                    let now = Instant::now();
-                    let in_game = manual_active || debounce.is_active();
-                    let mem = metrics::read_memory_snapshot();
-                    let free_pct = if mem.ram_total_mb > 0 {
-                        (mem.ram_free_mb as f64 / mem.ram_total_mb as f64) * 100.0
-                    } else {
-                        100.0
-                    };
+                    if win_utils::is_elevated() && active_config.memory_cleaner.areas.any_enabled() {
+                        let now = Instant::now();
+                        let in_game = manual_active || debounce.is_active();
+                        let mem = metrics::read_memory_snapshot();
+                        let free_pct = if mem.ram_total_mb > 0 {
+                            (mem.ram_free_mb as f64 / mem.ram_total_mb as f64) * 100.0
+                        } else {
+                            100.0
+                        };
 
-                    let in_game_cooldown_ok = last_in_game_standby_clean
-                        .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(180))
-                        .unwrap_or(true);
-                    if in_game
-                        && active_config.memory_cleaner.clean_while_gaming
-                        && free_pct < 20.0
-                        && in_game_cooldown_ok
-                    {
-                        run_in_game_standby_clean(
-                            &active_config,
-                            &format!("anti-stutter en jeu (RAM libre {free_pct:.0}%)"),
-                            &stats_path,
-                            &shared,
-                            notify.as_ref(),
-                        );
-                        last_in_game_standby_clean = Some(now);
-                    } else {
-                        let interval_mins = active_config.memory_cleaner.auto_clean_interval_mins;
-                        if interval_mins != last_interval_setting {
-                            // Réglage modifié : on repart d'un cycle complet.
-                            last_interval_setting = interval_mins;
-                            last_auto_clean_interval = now;
-                        }
-                        if interval_mins > 0
-                            && now.saturating_duration_since(last_auto_clean_interval)
-                                >= Duration::from_secs(interval_mins as u64 * 60)
+                        let in_game_cooldown_ok = last_in_game_standby_clean
+                            .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(180))
+                            .unwrap_or(true);
+                        if in_game
+                            && active_config.memory_cleaner.clean_while_gaming
+                            && free_pct < 20.0
+                            && in_game_cooldown_ok
                         {
-                            run_memory_clean(
+                            run_in_game_standby_clean(
                                 &active_config,
-                                in_game,
-                                "auto (intervalle)",
+                                &format!("anti-stutter en jeu (RAM libre {free_pct:.0}%)"),
                                 &stats_path,
                                 &shared,
                                 notify.as_ref(),
                             );
-                            last_auto_clean_interval = now;
+                            last_in_game_standby_clean = Some(now);
                         } else {
-                            let threshold =
-                                active_config.memory_cleaner.auto_clean_below_free_percent;
-                            let cooldown = Duration::from_secs(
-                                active_config.memory_cleaner.low_memory_cooldown_mins.max(1)
-                                    as u64
-                                    * 60,
-                            );
-                            let cooldown_ok = last_auto_clean_low_ram
-                                .map(|t| now.saturating_duration_since(t) >= cooldown)
-                                .unwrap_or(true);
-                            if threshold > 0 && cooldown_ok && free_pct < threshold as f64 {
+                            let interval_mins = active_config.memory_cleaner.auto_clean_interval_mins;
+                            if interval_mins != last_interval_setting {
+                                // Réglage modifié : on repart d'un cycle complet.
+                                last_interval_setting = interval_mins;
+                                last_auto_clean_interval = now;
+                            }
+                            if interval_mins > 0
+                                && now.saturating_duration_since(last_auto_clean_interval)
+                                    >= Duration::from_secs(interval_mins as u64 * 60)
+                            {
                                 run_memory_clean(
                                     &active_config,
                                     in_game,
-                                    &format!("auto (RAM libre {free_pct:.0}% < {threshold}%)"),
+                                    "auto (intervalle)",
                                     &stats_path,
                                     &shared,
                                     notify.as_ref(),
                                 );
-                                last_auto_clean_low_ram = Some(now);
+                                last_auto_clean_interval = now;
+                            } else {
+                                let threshold =
+                                    active_config.memory_cleaner.auto_clean_below_free_percent;
+                                let cooldown = Duration::from_secs(
+                                    active_config.memory_cleaner.low_memory_cooldown_mins.max(1)
+                                        as u64
+                                        * 60,
+                                );
+                                let cooldown_ok = last_auto_clean_low_ram
+                                    .map(|t| now.saturating_duration_since(t) >= cooldown)
+                                    .unwrap_or(true);
+                                if threshold > 0 && cooldown_ok && free_pct < threshold as f64 {
+                                    run_memory_clean(
+                                        &active_config,
+                                        in_game,
+                                        &format!("auto (RAM libre {free_pct:.0}% < {threshold}%)"),
+                                        &stats_path,
+                                        &shared,
+                                        notify.as_ref(),
+                                    );
+                                    last_auto_clean_low_ram = Some(now);
+                                }
                             }
                         }
                     }
-                }
 
-                let mut live_metrics = metrics::capture_metrics();
-                live_metrics.net =
-                    refresh_live_net(&mut net_monitor, &mut last_live_ping, &mut last_ping_at);
-                let live_apps = analyzer.sample(&active_config);
-
-                // Apprentissage dynamique : jeux réellement détectés + applis observées
-                // ouvertes pendant ces jeux (suggestions pour la whitelist par jeu).
-                let mut learned_config_changed = false;
-                if let Some(ref game_name) = detected_process {
-                    if active_config.record_detected_game(game_name) {
-                        learned_config_changed = true;
+                    // Apprentissage dynamique : un seul scan à l'apparition d'un jeu.
+                    let mut learned_config_changed = false;
+                    if let Some(ref game_name) = detected_process {
+                        if last_observed_game.as_deref() != Some(game_name.as_str()) {
+                            let sample_apps = analyzer.sample(&active_config);
+                            if active_config.record_detected_game(game_name) {
+                                learned_config_changed = true;
+                            }
+                            let observed: Vec<String> = sample_apps
+                                .iter()
+                                .filter(|a| !a.is_windows_internal)
+                                .filter(|a| {
+                                    !matches!(a.status, crate::analyzer::AppStopStatus::Protected(_))
+                                })
+                                .filter(|a| {
+                                    a.normalized_name != safety::normalize_process_name(game_name)
+                                        && !detect::is_known_game_process(&a.name)
+                                })
+                                .take(64)
+                                .map(|a| a.name.clone())
+                                .collect();
+                            if active_config.record_observed_apps(game_name, &observed) {
+                                learned_config_changed = true;
+                            }
+                            last_observed_game = Some(game_name.clone());
+                        }
+                    } else {
+                        last_observed_game = None;
                     }
-                    let observed: Vec<String> = live_apps
-                        .iter()
-                        .filter(|a| !a.is_windows_internal)
-                        .filter(|a| !matches!(a.status, crate::analyzer::AppStopStatus::Protected(_)))
-                        .filter(|a| {
-                            a.normalized_name != safety::normalize_process_name(game_name)
-                                && !detect::is_known_game_process(&a.name)
-                        })
-                        .take(64)
-                        .map(|a| a.name.clone())
-                        .collect();
-                    if active_config.record_observed_apps(game_name, &observed) {
-                        learned_config_changed = true;
+                    if learned_config_changed {
+                        let _ = active_config.save_to_path(&opts.config_path);
                     }
-                }
-                if learned_config_changed {
-                    let _ = active_config.save_to_path(&opts.config_path);
-                }
-                let learned_snapshot = if learned_config_changed {
-                    Some(active_config.clone())
-                } else {
-                    None
-                };
-
-                update_and_notify(&shared, notify.as_ref(), |s| {
-                    s.detected_game = detected_label;
-                    s.detected_game_process = detected_process;
-                    if let Some(ref cfg_snapshot) = learned_snapshot {
-                        s.config = cfg_snapshot.clone();
-                    }
-                    s.debounce_state = if manual_active {
+                    let learned_snapshot = if learned_config_changed {
+                        Some(active_config.clone())
+                    } else {
+                        None
+                    };
+                    let next_debounce = if manual_active {
                         "manual"
                     } else if watching {
                         debounce.state_label()
                     } else {
                         "paused"
                     };
-                    s.metrics = live_metrics;
-                    s.analyzed_apps = live_apps;
-                });
+
+                    let mut bg_changed = false;
+                    {
+                        let mut s = shared.lock().unwrap();
+                        if s.detected_game != detected_label {
+                            s.detected_game = detected_label;
+                            bg_changed = true;
+                        }
+                        if s.detected_game_process != detected_process {
+                            s.detected_game_process = detected_process;
+                            bg_changed = true;
+                        }
+                        if s.debounce_state != next_debounce {
+                            s.debounce_state = next_debounce;
+                            bg_changed = true;
+                        }
+                        if let Some(ref cfg_snapshot) = learned_snapshot {
+                            s.config = cfg_snapshot.clone();
+                            bg_changed = true;
+                        }
+                    }
+                    if bg_changed {
+                        notify();
+                    }
+                }
+
+                // Télémétrie live : EXCLUSIVEMENT quand la fenêtre est ouverte ET au premier plan.
+                let is_fg_now = is_window_open_and_foreground(ui_hwnd, ui_focused_hint);
+                if is_fg_now && (!was_foreground || last_live_tick.elapsed() >= Duration::from_secs(1)) {
+                    let live_metrics = live_sampler.sample_live();
+                    let refresh_apps =
+                        !was_foreground || last_analyzer_tick.elapsed() >= Duration::from_secs(2);
+                    if refresh_apps {
+                        let live_apps = analyzer.sample(&active_config);
+                        last_analyzer_tick = Instant::now();
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            s.metrics = live_metrics;
+                            s.analyzed_apps = live_apps;
+                        });
+                    } else {
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            s.metrics = live_metrics;
+                        });
+                    }
+                    was_foreground = true;
+                    last_live_tick = Instant::now();
+                }
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -3093,5 +3186,11 @@ mod tests {
         .is_ok());
         assert_eq!(cfg.game_whitelists.len(), 1);
         assert_eq!(cfg.game_whitelists[0].processes, vec!["Overwolf.exe".to_string()]);
+    }
+
+    #[test]
+    fn closed_window_is_never_foreground() {
+        assert!(!is_window_open_and_foreground(0, true));
+        assert!(!is_window_open_and_foreground(0, false));
     }
 }

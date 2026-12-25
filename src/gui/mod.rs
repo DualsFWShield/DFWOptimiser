@@ -1,4 +1,4 @@
-//! Interface graphique native pure-Rust (`iced 0.14` + `tiny-skia` CPU, 0 Mo VRAM,
+//! Interface graphique native pure-Rust (`iced 0.14`, `wgpu` DirectX 12 + repli `tiny-skia`,
 //! zéro WebView2/Electron) avec daemon en arrière-plan et zone de notification Win32.
 
 pub mod controller;
