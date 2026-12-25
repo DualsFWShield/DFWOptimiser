@@ -127,6 +127,30 @@ pub fn avatar_tile<'a, M: 'a>(name: &str, label: &str, size: f32) -> Element<'a,
     .into()
 }
 
+/// Affiche la vraie icône extraite d'un jeu si disponible, sinon une tuile lettre colorée.
+pub fn game_icon_tile<'a, M: 'a>(
+    icon_handle: Option<&iced::widget::image::Handle>,
+    name: &str,
+    label: &str,
+    size: f32,
+) -> Element<'a, M> {
+    if let Some(handle) = icon_handle {
+        container(
+            iced::widget::image(handle.clone())
+                .width(size)
+                .height(size),
+        )
+        .width(size)
+        .height(size)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .clip(true)
+        .into()
+    } else {
+        avatar_tile(name, label, size)
+    }
+}
+
 pub fn pill_badge<'a, M: 'a>(p: Palette, label: String, tone: Tone, with_dot: bool) -> Element<'a, M> {
     let (_, _, fg) = tone.colors(p);
     let inner: Element<'a, M> = if with_dot {

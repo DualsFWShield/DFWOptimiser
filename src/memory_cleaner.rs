@@ -39,48 +39,78 @@ impl MemoryArea {
         MemoryArea::RegistryCache,
     ];
 
+    /// Nom localisé (FR/EN).
+    pub fn label(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::tr;
+        match self {
+            MemoryArea::WorkingSet => tr(lang, "Ensemble de travail (Working Set)", "Working Set"),
+            MemoryArea::SystemFileCache => tr(lang, "Cache de fichiers système", "System File Cache"),
+            MemoryArea::ModifiedFileCache => tr(lang, "Cache de fichiers modifiés", "Modified File Cache"),
+            MemoryArea::ModifiedPageList => tr(lang, "Liste de pages modifiées", "Modified Page List"),
+            MemoryArea::StandbyList => tr(lang, "Liste d'attente (Standby List)", "Standby List"),
+            MemoryArea::StandbyListLowPriority => {
+                tr(lang, "Liste d'attente (basse priorité)", "Standby List (Low Priority)")
+            }
+            MemoryArea::CombinedPageList => tr(lang, "Liste de pages combinées", "Combined Page List"),
+            MemoryArea::RegistryCache => tr(lang, "Cache du registre", "Registry Cache"),
+        }
+    }
+
     /// Nom lisible en français.
     pub fn label_fr(self) -> &'static str {
+        self.label(crate::i18n::Lang::Fr)
+    }
+
+    /// Description localisée (FR/EN).
+    pub fn description(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::tr;
         match self {
-            MemoryArea::WorkingSet => "Ensemble de travail (Working Set)",
-            MemoryArea::SystemFileCache => "Cache de fichiers système",
-            MemoryArea::ModifiedFileCache => "Cache de fichiers modifiés",
-            MemoryArea::ModifiedPageList => "Liste de pages modifiées",
-            MemoryArea::StandbyList => "Liste d'attente (Standby List)",
-            MemoryArea::StandbyListLowPriority => "Liste d'attente (basse priorité)",
-            MemoryArea::CombinedPageList => "Liste de pages combinées",
-            MemoryArea::RegistryCache => "Cache du registre",
+            MemoryArea::WorkingSet => tr(
+                lang,
+                "Libère la RAM non essentielle retenue par les processus actifs. Respecte les exclusions, la whitelist et les jeux/anti-cheats quand la protection est active.",
+                "Frees non-essential RAM held by active processes while respecting exclusions, whitelist, and games/anti-cheats.",
+            ),
+            MemoryArea::SystemFileCache => tr(
+                lang,
+                "Réduit le cache des fichiers système maintenu par le noyau Windows afin de restituer immédiatement de la RAM physique disponible.",
+                "Trims the Windows kernel system file cache to immediately return available physical RAM.",
+            ),
+            MemoryArea::ModifiedFileCache => tr(
+                lang,
+                "Force l'écriture sur disque des caches de fichiers en attente sur chaque lecteur fixe (FlushFileBuffers), sans perte de données.",
+                "Flushes pending file caches to disk on every fixed drive (FlushFileBuffers) without data loss.",
+            ),
+            MemoryArea::ModifiedPageList => tr(
+                lang,
+                "Écrit sur disque les pages mémoire modifiées puis les transfère vers la Standby List avant sa purge. Améliore nettement le gain global.",
+                "Writes modified memory pages to disk and moves them to the Standby List before purging.",
+            ),
+            MemoryArea::StandbyList => tr(
+                lang,
+                "Purge intégralement le cache d'applications récemment fermées (Standby List). Libère le maximum de RAM avant un jeu. Mutuellement exclusif avec la basse priorité.",
+                "Purges the full cache of recently closed apps (Standby List). Mutually exclusive with low priority.",
+            ),
+            MemoryArea::StandbyListLowPriority => tr(
+                lang,
+                "Purge uniquement les pages de moindre priorité de la Standby List. Plus doux : conserve en cache les données les plus fréquemment utilisées.",
+                "Purges only low-priority pages from the Standby List, keeping frequently used data cached.",
+            ),
+            MemoryArea::CombinedPageList => tr(
+                lang,
+                "Vide la liste des pages mémoire fusionnées (page combining) de Windows 8+/11 afin de réorganiser la mémoire physique.",
+                "Clears Windows merged memory pages (page combining) to reorganize physical memory.",
+            ),
+            MemoryArea::RegistryCache => tr(
+                lang,
+                "Décharge et réconcilie les ruches du registre Windows inutilisées en mémoire (Windows 8.1+/11).",
+                "Unloads and reconciles unused Windows registry hives in memory.",
+            ),
         }
     }
 
     /// Description détaillée pour les tooltips UI et l'aide CLI.
     pub fn description_fr(self) -> &'static str {
-        match self {
-            MemoryArea::WorkingSet => {
-                "Libère la RAM non essentielle retenue par les processus actifs. Respecte les exclusions, la whitelist et les jeux/anti-cheats quand la protection est active."
-            }
-            MemoryArea::SystemFileCache => {
-                "Réduit le cache des fichiers système maintenu par le noyau Windows afin de restituer immédiatement de la RAM physique disponible."
-            }
-            MemoryArea::ModifiedFileCache => {
-                "Force l'écriture sur disque des caches de fichiers en attente sur chaque lecteur fixe (FlushFileBuffers), sans perte de données."
-            }
-            MemoryArea::ModifiedPageList => {
-                "Écrit sur disque les pages mémoire modifiées puis les transfère vers la Standby List avant sa purge. Améliore nettement le gain global."
-            }
-            MemoryArea::StandbyList => {
-                "Purge intégralement le cache d'applications récemment fermées (Standby List). Libère le maximum de RAM avant un jeu. Mutuellement exclusif avec la basse priorité."
-            }
-            MemoryArea::StandbyListLowPriority => {
-                "Purge uniquement les pages de moindre priorité de la Standby List. Plus doux : conserve en cache les données les plus fréquemment utilisées."
-            }
-            MemoryArea::CombinedPageList => {
-                "Vide la liste des pages mémoire fusionnées (page combining) de Windows 8+/11 afin de réorganiser la mémoire physique."
-            }
-            MemoryArea::RegistryCache => {
-                "Décharge et réconcilie les ruches du registre Windows inutilisées en mémoire (Windows 8.1+/11)."
-            }
-        }
+        self.description(crate::i18n::Lang::Fr)
     }
 
     /// Clé canonique CLI / JSON.

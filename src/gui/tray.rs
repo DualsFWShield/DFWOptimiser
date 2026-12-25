@@ -83,6 +83,7 @@ struct TraySnapshot {
     watching: bool,
     detected_game: String,
     hotkey_enabled: bool,
+    lang: crate::i18n::Lang,
 }
 
 struct TrayShared {
@@ -132,12 +133,13 @@ impl TrayWndState {
         } else {
             self.icon_idle
         };
-        let status = if snap.active {
-            "Mode Jeu ACTIF"
-        } else if snap.watching {
-            "Surveillance active"
-        } else {
-            "En pause"
+        let status = match (snap.lang, snap.active, snap.watching) {
+            (crate::i18n::Lang::Fr, true, _) => "Mode Jeu ACTIF",
+            (crate::i18n::Lang::Fr, false, true) => "Surveillance active",
+            (crate::i18n::Lang::Fr, false, false) => "En pause",
+            (crate::i18n::Lang::En, true, _) => "Game Mode ACTIVE",
+            (crate::i18n::Lang::En, false, true) => "Watching",
+            (crate::i18n::Lang::En, false, false) => "Paused",
         };
         let tip = format!("DFWOptimizer — {status} ({})", snap.detected_game);
         let tip_wide = to_wide_null(&tip);
@@ -200,19 +202,23 @@ impl TrayWndState {
     }
 
     fn show_menu(&self) {
-        let watching = self.shared.lock().unwrap().snapshot.watching;
+        let (watching, lang) = {
+            let g = self.shared.lock().unwrap();
+            (g.snapshot.watching, g.snapshot.lang)
+        };
+        let tr = crate::i18n::tr;
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
             }
-            let open_lbl = to_wide_null("Ouvrir DFWOptimizer");
-            let act_lbl = to_wide_null("Activer le mode jeu");
-            let res_lbl = to_wide_null("Restaurer");
-            let clean_lbl = to_wide_null("Nettoyer la RAM maintenant");
-            let watch_lbl = to_wide_null("Surveillance auto");
-            let cfg_lbl = to_wide_null("Ouvrir config.json");
-            let quit_lbl = to_wide_null("Quitter (et restaurer)");
+            let open_lbl = to_wide_null(tr(lang, "Ouvrir DFWOptimizer", "Open DFWOptimizer"));
+            let act_lbl = to_wide_null(tr(lang, "Activer le mode jeu", "Enable Game Mode"));
+            let res_lbl = to_wide_null(tr(lang, "Restaurer", "Restore"));
+            let clean_lbl = to_wide_null(tr(lang, "Nettoyer la RAM maintenant", "Clean RAM now"));
+            let watch_lbl = to_wide_null(tr(lang, "Surveillance auto", "Auto-watch"));
+            let cfg_lbl = to_wide_null(tr(lang, "Ouvrir config.json", "Open config.json"));
+            let quit_lbl = to_wide_null(tr(lang, "Quitter (et restaurer)", "Quit (and restore)"));
 
             AppendMenuW(menu, MF_STRING, MENU_OPEN, open_lbl.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -421,6 +427,7 @@ impl TrayHandle {
                     watching: true,
                     detected_game: "Aucun jeu détecté".to_string(),
                     hotkey_enabled: initial_hotkey,
+                    lang: crate::i18n::Lang::Fr,
                 },
                 pending_balloon: None,
             }));
@@ -531,13 +538,21 @@ impl TrayHandle {
         }
     }
 
-    pub fn update(&self, active: bool, watching: bool, detected_game: &str, hotkey_enabled: bool) {
+    pub fn update(
+        &self,
+        active: bool,
+        watching: bool,
+        detected_game: &str,
+        hotkey_enabled: bool,
+        lang: crate::i18n::Lang,
+    ) {
         {
             let mut guard = self.shared.lock().unwrap();
             guard.snapshot.active = active;
             guard.snapshot.watching = watching;
             guard.snapshot.detected_game = detected_game.to_string();
             guard.snapshot.hotkey_enabled = hotkey_enabled;
+            guard.snapshot.lang = lang;
         }
         unsafe {
             PostMessageW(self.hwnd_raw as HWND, WM_APP_UPDATE, 0, 0);
@@ -590,9 +605,9 @@ pub fn apply_dwm_dark_mode(hwnd_raw: u64, dark: bool) {
     const DWMWA_CAPTION_COLOR: u32 = 35;
     const DWMWA_TEXT_COLOR: u32 = 36;
     let dark_val: i32 = if dark { 1 } else { 0 };
-    // COLORREF = 0x00BBGGRR assorti à bg_elevated (#0F141E / #FFFFFF) et text (#F1F5F9 / #0F172A)
-    let caption_color: u32 = if dark { 0x001E_140F } else { 0x00FF_FFFF };
-    let text_color: u32 = if dark { 0x00F9_F5F1 } else { 0x002A_170F };
+    // COLORREF = 0x00BBGGRR assorti à bg_elevated (#0F141E / #CCD7E5) et text (#F1F5F9 / #0C1420)
+    let caption_color: u32 = if dark { 0x001E_140F } else { 0x00E5_D7CC };
+    let text_color: u32 = if dark { 0x00F9_F5F1 } else { 0x0020_140C };
     unsafe {
         let hwnd = hwnd_raw as HWND;
         let _ = DwmSetWindowAttribute(

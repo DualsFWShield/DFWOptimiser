@@ -9,7 +9,9 @@ use crate::config::{self, Config, ProcessRule, ResourceCategory, ValidationRepor
 use crate::detect::{self, DebounceAction, DebounceMachine};
 use crate::disk_cleaner::{self, CleanerEntry, ScanResult};
 use crate::gamer_check::{self, GamerCheckReport};
+use crate::games_library::{self, InstalledGame};
 use crate::gui::GuiOptions;
+use crate::i18n::{tr, Lang};
 use crate::memory_cleaner::{self, MemoryArea, MemoryCleanReport};
 use crate::metrics::{self, ActionCounts, SystemMetrics};
 use crate::network::{self, DnsPreset, NetworkAnalysisReport, NetworkRoutingMode, NetworkRuntime};
@@ -26,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const MAX_LOG_LINES: usize = 200;
+const MAX_LOG_LINES: usize = 120;
 /// Nombre maximal de notifications conservées dans la file du snapshot.
 const MAX_NOTICES: usize = 24;
 
@@ -64,6 +66,8 @@ pub enum WorkerCommand {
     RunDryRun,
     ToggleAutoOptimizeOnGameStart,
     ToggleAutoCheckUpdates,
+    SetLanguage(Lang),
+    ToggleMinimizeToTrayOnGameMode,
     CheckForUpdates {
         manual: bool,
     },
@@ -99,10 +103,21 @@ pub enum WorkerCommand {
         game: String,
         process: String,
     },
+    AddGameKill {
+        game: String,
+        process: String,
+    },
+    RemoveGameKill {
+        game: String,
+        process: String,
+    },
+    ScanInstalledGames,
     UpsertGameProfile(config::GameProfile),
     RemoveGameProfile(String),
     RemoveDetectedGame(String),
     RunGamerDiagnostics,
+    ApplyGamerCheckFix(String),
+    ReleaseUiMemory,
     ClearSessionHistory,
     ExportConfigToPath(std::path::PathBuf),
     ImportConfigFromPath(std::path::PathBuf),
@@ -215,7 +230,7 @@ pub struct UiSnapshot {
     pub last_power_plan: Option<String>,
     pub config: Config,
     pub blocked_warnings: Vec<String>,
-    pub analyzed_apps: Vec<AnalyzedApp>,
+    pub analyzed_apps: Arc<Vec<AnalyzedApp>>,
     pub last_memory_clean: Option<MemoryCleanReport>,
     pub memory_clean_in_progress: bool,
     pub disk_entries: Arc<Vec<DiskEntryView>>,
@@ -233,12 +248,14 @@ pub struct UiSnapshot {
     pub net_busy: bool,
     pub net_active: bool,
     pub net_status: String,
-    pub net_analysis: Option<NetworkAnalysisReport>,
+    pub net_analysis: Option<Arc<NetworkAnalysisReport>>,
     pub live_services: Arc<Vec<optimizer::LiveWindowsService>>,
     pub active_snapshot: Option<state::SessionSnapshot>,
-    pub session_history: Vec<state::SessionHistoryEntry>,
-    pub gamer_report: Option<GamerCheckReport>,
+    pub session_history: Arc<Vec<state::SessionHistoryEntry>>,
+    pub gamer_report: Option<Arc<GamerCheckReport>>,
     pub gamer_busy: bool,
+    pub installed_games: Arc<Vec<InstalledGame>>,
+    pub games_scanning: bool,
     pub notification_seq: u64,
     /// File ordonnée des notifications émises depuis le dernier rafraîchissement UI.
     pub notices: VecDeque<UiNotice>,
@@ -263,7 +280,7 @@ impl UiSnapshot {
             last_power_plan: None,
             config,
             blocked_warnings: Vec::new(),
-            analyzed_apps: Vec::new(),
+            analyzed_apps: Arc::new(Vec::new()),
             last_memory_clean: None,
             memory_clean_in_progress: false,
             disk_entries: Arc::new(Vec::new()),
@@ -282,9 +299,11 @@ impl UiSnapshot {
             net_analysis: None,
             live_services: Arc::new(Vec::new()),
             active_snapshot: None,
-            session_history: Vec::new(),
+            session_history: Arc::new(Vec::new()),
             gamer_report: None,
             gamer_busy: false,
+            installed_games: Arc::new(Vec::new()),
+            games_scanning: false,
             notification_seq: 0,
             notices: VecDeque::new(),
             update_status: UpdateStatus::Idle,
@@ -829,10 +848,100 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             {
                 entry.processes.push(proc_trimmed.to_string());
             }
+            if let Some(prof) = cfg
+                .game_profiles
+                .iter_mut()
+                .find(|p| safety::normalize_process_name(&p.game) == game_norm)
+            {
+                prof.extra_kill_processes
+                    .retain(|p| safety::normalize_process_name(p) != proc_norm);
+            }
+            cfg.game_profiles
+                .retain(|p| !(safety::normalize_process_name(&p.game) == game_norm && p.is_empty()));
             Ok(Some(format!(
                 "'{proc_trimmed}' préservé pour '{}' uniquement.",
                 entry.game
             )))
+        }
+        WorkerCommand::AddGameKill { game, process } => {
+            let game_trimmed = game.trim();
+            let proc_trimmed = process.trim();
+            if game_trimmed.is_empty() {
+                return Err("Nom du jeu vide.".to_string());
+            }
+            if proc_trimmed.is_empty() {
+                return Err("Nom d'application vide.".to_string());
+            }
+            if detect::is_game_launcher_or_non_game(game_trimmed) {
+                return Err(format!(
+                    "'{game_trimmed}' est un launcher ou outil, pas un jeu."
+                ));
+            }
+            if let Some(reason) = safety::denylist_reason_process(proc_trimmed) {
+                return Err(format!("'{proc_trimmed}' est protégé ({reason})."));
+            }
+            if safety::is_windows_service_backed_process(proc_trimmed) {
+                return Err(format!(
+                    "'{proc_trimmed}' est un service Windows : gérez-le dans Système → Services."
+                ));
+            }
+            let game_norm = safety::normalize_process_name(game_trimmed);
+            let proc_norm = safety::normalize_process_name(proc_trimmed);
+            let prof = match cfg
+                .game_profiles
+                .iter_mut()
+                .find(|p| safety::normalize_process_name(&p.game) == game_norm)
+            {
+                Some(existing) => existing,
+                None => {
+                    cfg.game_profiles
+                        .push(config::GameProfile::empty_for(game_trimmed));
+                    cfg.game_profiles.last_mut().unwrap()
+                }
+            };
+            if !prof
+                .extra_kill_processes
+                .iter()
+                .any(|p| safety::normalize_process_name(p) == proc_norm)
+            {
+                prof.extra_kill_processes.push(proc_trimmed.to_string());
+            }
+            cfg.game_whitelists.retain_mut(|gw| {
+                if safety::normalize_process_name(&gw.game) == game_norm {
+                    gw.processes
+                        .retain(|p| safety::normalize_process_name(p) != proc_norm);
+                }
+                !gw.processes.is_empty()
+            });
+            Ok(Some(format!(
+                "'{proc_trimmed}' sera fermé uniquement pour '{game_trimmed}'."
+            )))
+        }
+        WorkerCommand::RemoveGameKill { game, process } => {
+            let game_norm = safety::normalize_process_name(game);
+            let proc_norm = safety::normalize_process_name(process);
+            let mut changed = false;
+            cfg.game_profiles.retain_mut(|prof| {
+                if safety::normalize_process_name(&prof.game) != game_norm {
+                    return true;
+                }
+                let before = prof.extra_kill_processes.len();
+                prof.extra_kill_processes
+                    .retain(|p| safety::normalize_process_name(p) != proc_norm);
+                if prof.extra_kill_processes.len() < before {
+                    changed = true;
+                }
+                !prof.is_empty()
+            });
+            if changed {
+                Ok(Some(format!(
+                    "'{}' retiré des apps à fermer pour '{}'.",
+                    process.trim(),
+                    game.trim()
+                )))
+            } else {
+                Ok(None)
+            }
         }
         WorkerCommand::RemoveGameWhitelist { game, process } => {
             let game_norm = safety::normalize_process_name(game);
@@ -1020,6 +1129,24 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                     "activée"
                 } else {
                     "désactivée"
+                }
+            )))
+        }
+        WorkerCommand::SetLanguage(lang) => {
+            cfg.language = *lang;
+            Ok(Some(match lang {
+                Lang::Fr => "Langue : Français.".to_string(),
+                Lang::En => "Language: English.".to_string(),
+            }))
+        }
+        WorkerCommand::ToggleMinimizeToTrayOnGameMode => {
+            cfg.minimize_to_tray_on_game_mode = !cfg.minimize_to_tray_on_game_mode;
+            Ok(Some(format!(
+                "Réduire dans la zone de notification au mode jeu : {}",
+                if cfg.minimize_to_tray_on_game_mode {
+                    "activé"
+                } else {
+                    "désactivé"
                 }
             )))
         }
@@ -1706,7 +1833,7 @@ fn run_restore(
                 s.active = failures > 0;
                 s.active_snapshot = remaining_snap;
                 if let Some(hist) = updated_history {
-                    s.session_history = hist;
+                    s.session_history = Arc::new(hist);
                 }
                 if failures == 0 {
                     s.baseline_ram_used_mb = None;
@@ -2335,7 +2462,7 @@ fn spawn_network_analyze(
                     }
                 }
                 s.push_log(format!("[RÉSEAU] {status_line}"));
-                s.net_analysis = Some(report);
+                s.net_analysis = Some(Arc::new(report));
                 notify_user(
                     &mut s,
                     if score >= 60 {
@@ -2541,7 +2668,7 @@ fn worker_loop(
         let history = state::load_session_history(&history_path);
         if let Ok(mut s) = shared.lock() {
             s.lifetime_stats = loaded;
-            s.session_history = history;
+            s.session_history = Arc::new(history);
         }
     }
     let disk_cache = Arc::new(Mutex::new(DiskRuntimeCache::default()));
@@ -2625,7 +2752,7 @@ fn worker_loop(
         last_services_tick = last_live_tick;
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.metrics = initial_metrics;
-            s.analyzed_apps = initial_apps;
+            s.analyzed_apps = Arc::new(initial_apps);
             s.live_services = initial_services;
             s.push_log("Surveillance passive et analyseur temps réel prêts.");
         });
@@ -2675,7 +2802,7 @@ fn worker_loop(
                         last_analyzer_tick = last_live_tick;
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.metrics = live_metrics;
-                            s.analyzed_apps = live_apps;
+                            s.analyzed_apps = Arc::new(live_apps);
                         });
                     } else if !now_fg && was_foreground {
                         was_foreground = false;
@@ -2908,7 +3035,7 @@ fn worker_loop(
                     let refreshed_svcs = Arc::new(optimizer::enumerate_windows_services());
                     last_services_tick = Instant::now();
                     update_and_notify(&shared, notify.as_ref(), |s| {
-                        s.analyzed_apps = refreshed;
+                        s.analyzed_apps = Arc::new(refreshed);
                         s.live_services = refreshed_svcs;
                     });
                 }
@@ -2935,7 +3062,7 @@ fn worker_loop(
                     let refreshed_svcs = Arc::new(optimizer::enumerate_windows_services());
                     last_services_tick = Instant::now();
                     update_and_notify(&shared, notify.as_ref(), |s| {
-                        s.analyzed_apps = refreshed;
+                        s.analyzed_apps = Arc::new(refreshed);
                         s.live_services = refreshed_svcs;
                     });
                 }
@@ -2964,7 +3091,7 @@ fn worker_loop(
                     last_services_tick = Instant::now();
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.net_active = false;
-                        s.analyzed_apps = refreshed;
+                        s.analyzed_apps = Arc::new(refreshed);
                         s.live_services = refreshed_svcs;
                         s.debounce_state = if watching {
                             debounce.state_label()
@@ -3046,14 +3173,51 @@ fn worker_loop(
                         );
                     });
                 }
+                WorkerCommand::ScanInstalledGames => {
+                    spawn_installed_games_scan(Arc::clone(&shared), Arc::clone(&notify));
+                }
                 WorkerCommand::RunGamerDiagnostics => {
-                    spawn_gamer_diagnostics(Arc::clone(&shared), Arc::clone(&notify));
+                    spawn_gamer_diagnostics(
+                        active_config.language,
+                        Arc::clone(&shared),
+                        Arc::clone(&notify),
+                    );
+                }
+                WorkerCommand::ApplyGamerCheckFix(id) => {
+                    spawn_gamer_fix(
+                        id,
+                        active_config.language,
+                        Arc::clone(&shared),
+                        Arc::clone(&notify),
+                    );
+                }
+                WorkerCommand::ReleaseUiMemory => {
+                    let released_disk = {
+                        let s = shared.lock().unwrap();
+                        !s.disk_busy
+                    };
+                    if released_disk {
+                        let mut c = disk_cache.lock().unwrap();
+                        c.entries.clear();
+                        c.entries.shrink_to_fit();
+                        c.scans.clear();
+                        c.scans.shrink_to_fit();
+                    }
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.analyzed_apps = Arc::new(Vec::new());
+                        s.live_services = Arc::new(Vec::new());
+                        if released_disk {
+                            s.disk_entries = Arc::new(Vec::new());
+                            s.disk_loaded = false;
+                        }
+                    });
+                    win_utils::trim_current_process_working_set();
                 }
                 WorkerCommand::ClearSessionHistory => {
                     let res = state::clear_session_history(&history_path);
                     update_and_notify(&shared, notify.as_ref(), |s| match res {
                         Ok(()) => {
-                            s.session_history.clear();
+                            s.session_history = Arc::new(Vec::new());
                             s.push_log("[HISTORIQUE] Historique des sessions effacé.");
                             notify_user(
                                 s,
@@ -3117,7 +3281,7 @@ fn worker_loop(
                                 update_and_notify(&shared, notify.as_ref(), |s| {
                                     s.config = active_config.clone();
                                     s.blocked_warnings = warnings.clone();
-                                    s.analyzed_apps = refreshed;
+                                    s.analyzed_apps = Arc::new(refreshed);
                                     s.push_log(format!("[CONFIG] Importée depuis {label}"));
                                     for w in warnings {
                                         s.push_log(format!("[SECURITE] {w}"));
@@ -3157,6 +3321,8 @@ fn worker_loop(
                 },
                 WorkerCommand::ToggleAutoOptimizeOnGameStart
                 | WorkerCommand::ToggleAutoCheckUpdates
+                | WorkerCommand::SetLanguage(_)
+                | WorkerCommand::ToggleMinimizeToTrayOnGameMode
                 | WorkerCommand::ToggleProcess(_)
                 | WorkerCommand::ToggleForceKill(_)
                 | WorkerCommand::ToggleRelaunch(_)
@@ -3171,6 +3337,8 @@ fn worker_loop(
                 | WorkerCommand::RemoveFromWhitelist { .. }
                 | WorkerCommand::AddGameWhitelist { .. }
                 | WorkerCommand::RemoveGameWhitelist { .. }
+                | WorkerCommand::AddGameKill { .. }
+                | WorkerCommand::RemoveGameKill { .. }
                 | WorkerCommand::UpsertGameProfile(_)
                 | WorkerCommand::RemoveGameProfile(_)
                 | WorkerCommand::RemoveDetectedGame(_)
@@ -3209,10 +3377,15 @@ fn worker_loop(
                                     .unwrap_or_default();
                                 let refreshed = analyzer.sample(&active_config);
                                 let is_arm_stk = matches!(cmd, WorkerCommand::ArmAllStk { .. });
+                                let should_refresh_gamer = matches!(cmd, WorkerCommand::SetLanguage(_))
+                                    && {
+                                        let s = shared.lock().unwrap();
+                                        s.gamer_report.is_some() && !s.gamer_busy
+                                    };
                                 update_and_notify(&shared, notify.as_ref(), |s| {
                                     s.config = active_config.clone();
                                     s.blocked_warnings = warnings;
-                                    s.analyzed_apps = refreshed;
+                                    s.analyzed_apps = Arc::new(refreshed);
                                     s.push_log(format!("Config enregistrée — {note}"));
                                     if is_arm_stk {
                                         notify_user(
@@ -3223,6 +3396,13 @@ fn worker_loop(
                                         );
                                     }
                                 });
+                                if should_refresh_gamer {
+                                    spawn_gamer_diagnostics(
+                                        active_config.language,
+                                        Arc::clone(&shared),
+                                        Arc::clone(&notify),
+                                    );
+                                }
                             }
                             Err(err) => {
                                 update_and_notify(&shared, notify.as_ref(), |s| {
@@ -3250,7 +3430,7 @@ fn worker_loop(
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.config = active_config.clone();
                             s.blocked_warnings = warnings.clone();
-                            s.analyzed_apps = refreshed;
+                            s.analyzed_apps = Arc::new(refreshed);
                             s.push_log("Configuration rechargée depuis le disque.");
                             for w in warnings {
                                 s.push_log(format!("[SECURITE] {w}"));
@@ -3384,7 +3564,7 @@ fn worker_loop(
 
                     if win_utils::is_elevated() && active_config.memory_cleaner.areas.any_enabled() {
                         let now = Instant::now();
-                        let in_game = manual_active || debounce.is_active();
+                        let in_game = manual_active || auto_session_active || debounce.is_active();
                         let mem = metrics::read_memory_snapshot();
                         let free_pct = if mem.ram_total_mb > 0 {
                             (mem.ram_free_mb as f64 / mem.ram_total_mb as f64) * 100.0
@@ -3392,36 +3572,49 @@ fn worker_loop(
                             100.0
                         };
 
+                        let interval_mins = active_config.memory_cleaner.auto_clean_interval_mins;
+                        if interval_mins != last_interval_setting || in_game {
+                            last_interval_setting = interval_mins;
+                            last_auto_clean_interval = now;
+                        }
                         let in_game_cooldown_ok = last_in_game_standby_clean
                             .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(180))
                             .unwrap_or(true);
-                        if in_game
-                            && active_config.memory_cleaner.clean_while_gaming
-                            && free_pct < 20.0
-                            && in_game_cooldown_ok
-                        {
-                            run_in_game_standby_clean(
-                                &active_config,
-                                &format!("anti-stutter en jeu (RAM libre {free_pct:.0}%)"),
-                                &stats_path,
-                                &shared,
-                                notify.as_ref(),
-                            );
-                            last_in_game_standby_clean = Some(now);
-                        } else {
-                            let interval_mins = active_config.memory_cleaner.auto_clean_interval_mins;
-                            if interval_mins != last_interval_setting {
-                                // Réglage modifié : on repart d'un cycle complet.
-                                last_interval_setting = interval_mins;
-                                last_auto_clean_interval = now;
+                        let threshold =
+                            active_config.memory_cleaner.auto_clean_below_free_percent;
+                        let cooldown = Duration::from_secs(
+                            active_config.memory_cleaner.low_memory_cooldown_mins.max(1) as u64 * 60,
+                        );
+                        let low_ram_cooldown_ok = last_auto_clean_low_ram
+                            .map(|t| now.saturating_duration_since(t) >= cooldown)
+                            .unwrap_or(true);
+                        let interval_due = interval_mins > 0
+                            && now.saturating_duration_since(last_auto_clean_interval)
+                                >= Duration::from_secs(interval_mins as u64 * 60);
+
+                        match decide_auto_ram_clean(
+                            in_game,
+                            active_config.memory_cleaner.clean_while_gaming,
+                            free_pct,
+                            in_game_cooldown_ok,
+                            interval_due,
+                            threshold,
+                            low_ram_cooldown_ok,
+                        ) {
+                            AutoRamCleanDecision::InGameStandby => {
+                                run_in_game_standby_clean(
+                                    &active_config,
+                                    &format!("anti-stutter en jeu (RAM libre {free_pct:.0}%)"),
+                                    &stats_path,
+                                    &shared,
+                                    notify.as_ref(),
+                                );
+                                last_in_game_standby_clean = Some(now);
                             }
-                            if interval_mins > 0
-                                && now.saturating_duration_since(last_auto_clean_interval)
-                                    >= Duration::from_secs(interval_mins as u64 * 60)
-                            {
+                            AutoRamCleanDecision::PeriodicInterval => {
                                 run_memory_clean(
                                     &active_config,
-                                    in_game,
+                                    false,
                                     "auto (intervalle)",
                                     false,
                                     &stats_path,
@@ -3429,30 +3622,20 @@ fn worker_loop(
                                     notify.as_ref(),
                                 );
                                 last_auto_clean_interval = now;
-                            } else {
-                                let threshold =
-                                    active_config.memory_cleaner.auto_clean_below_free_percent;
-                                let cooldown = Duration::from_secs(
-                                    active_config.memory_cleaner.low_memory_cooldown_mins.max(1)
-                                        as u64
-                                        * 60,
-                                );
-                                let cooldown_ok = last_auto_clean_low_ram
-                                    .map(|t| now.saturating_duration_since(t) >= cooldown)
-                                    .unwrap_or(true);
-                                if threshold > 0 && cooldown_ok && free_pct < threshold as f64 {
-                                    run_memory_clean(
-                                        &active_config,
-                                        in_game,
-                                        &format!("auto (RAM libre {free_pct:.0}% < {threshold}%)"),
-                                        false,
-                                        &stats_path,
-                                        &shared,
-                                        notify.as_ref(),
-                                    );
-                                    last_auto_clean_low_ram = Some(now);
-                                }
                             }
+                            AutoRamCleanDecision::LowRamThreshold => {
+                                run_memory_clean(
+                                    &active_config,
+                                    false,
+                                    &format!("auto (RAM libre {free_pct:.0}% < {threshold}%)"),
+                                    false,
+                                    &stats_path,
+                                    &shared,
+                                    notify.as_ref(),
+                                );
+                                last_auto_clean_low_ram = Some(now);
+                            }
+                            AutoRamCleanDecision::None => {}
                         }
                     }
 
@@ -3550,7 +3733,7 @@ fn worker_loop(
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.metrics = live_metrics;
                             if let Some(apps) = live_apps {
-                                s.analyzed_apps = apps;
+                                s.analyzed_apps = Arc::new(apps);
                             }
                             if let Some(svcs) = live_svcs {
                                 s.live_services = svcs;
@@ -3570,7 +3753,81 @@ fn worker_loop(
     }
 }
 
+/// Décision pure de nettoyage RAM automatique.
+/// Pendant le mode jeu, seuls les nettoyages Anti-stutter sont autorisés :
+/// les nettoyages périodiques et sur seuil % sont suspendus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoRamCleanDecision {
+    None,
+    InGameStandby,
+    PeriodicInterval,
+    LowRamThreshold,
+}
+
+pub fn decide_auto_ram_clean(
+    in_game: bool,
+    clean_while_gaming: bool,
+    free_pct: f64,
+    in_game_cooldown_ok: bool,
+    interval_due: bool,
+    low_ram_threshold_pct: u8,
+    low_ram_cooldown_ok: bool,
+) -> AutoRamCleanDecision {
+    if in_game {
+        if clean_while_gaming && free_pct < 20.0 && in_game_cooldown_ok {
+            AutoRamCleanDecision::InGameStandby
+        } else {
+            AutoRamCleanDecision::None
+        }
+    } else if interval_due {
+        AutoRamCleanDecision::PeriodicInterval
+    } else if low_ram_threshold_pct > 0
+        && low_ram_cooldown_ok
+        && free_pct < low_ram_threshold_pct as f64
+    {
+        AutoRamCleanDecision::LowRamThreshold
+    } else {
+        AutoRamCleanDecision::None
+    }
+}
+
+fn spawn_installed_games_scan(
+    shared: Arc<Mutex<UiSnapshot>>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
+) {
+    {
+        let mut s = shared.lock().unwrap();
+        if s.games_scanning {
+            return;
+        }
+        s.games_scanning = true;
+    }
+    notify();
+
+    let shared_err = Arc::clone(&shared);
+    let notify_err = Arc::clone(&notify);
+    let spawn_res = thread::Builder::new()
+        .name("dfw-optimizer-games-scan".to_string())
+        .spawn(move || {
+            let list = games_library::scan_installed_games();
+            let count = list.len();
+            update_and_notify(&shared, notify.as_ref(), |s| {
+                s.games_scanning = false;
+                s.installed_games = Arc::new(list);
+                s.push_log(format!("[JEUX] {count} jeu(x) détecté(s) sur ce PC."));
+            });
+            win_utils::trim_current_process_working_set();
+        });
+    if let Err(err) = spawn_res {
+        update_and_notify(&shared_err, notify_err.as_ref(), |s| {
+            s.games_scanning = false;
+            s.push_log(format!("[ERREUR] Scan jeux : {err}"));
+        });
+    }
+}
+
 fn spawn_gamer_diagnostics(
+    lang: Lang,
     shared: Arc<Mutex<UiSnapshot>>,
     notify: Arc<dyn Fn() + Send + Sync + 'static>,
 ) {
@@ -3588,17 +3845,25 @@ fn spawn_gamer_diagnostics(
     let spawn_res = thread::Builder::new()
         .name("dfw-optimizer-gamer-check".to_string())
         .spawn(move || {
-            let report = gamer_check::run_gamer_diagnostics();
+            let report = gamer_check::run_gamer_diagnostics_lang(lang);
             let score = report.score;
             let attention = report.attention_count;
             let summary = if attention == 0 {
-                format!("Score gamer {score}/100 — aucun point à vérifier.")
+                format!(
+                    "{} {score}/100 — {}",
+                    tr(lang, "Score", "Score"),
+                    tr(lang, "aucun point à vérifier.", "nothing to check.")
+                )
             } else {
-                format!("Score gamer {score}/100 — {attention} point(s) à vérifier.")
+                format!(
+                    "{} {score}/100 — {attention} {}",
+                    tr(lang, "Score", "Score"),
+                    tr(lang, "point(s) à vérifier.", "item(s) to check.")
+                )
             };
             update_and_notify(&shared, notify.as_ref(), |s| {
                 s.gamer_busy = false;
-                s.gamer_report = Some(report);
+                s.gamer_report = Some(Arc::new(report));
                 s.push_log(format!("[DIAGNOSTIC] {summary}"));
                 notify_user(
                     s,
@@ -3607,15 +3872,64 @@ fn spawn_gamer_diagnostics(
                     } else {
                         NoticeTone::Warning
                     },
-                    "DFWOptimizer — Diagnostic Gamer",
+                    tr(lang, "Diagnostic Gamer", "Gaming Diagnostics"),
                     summary,
                 );
             });
+            win_utils::trim_current_process_working_set();
         });
     if let Err(err) = spawn_res {
         update_and_notify(&shared_err, notify_err.as_ref(), |s| {
             s.gamer_busy = false;
             s.push_log(format!("[ERREUR] Diagnostic Gamer : {err}"));
+        });
+    }
+}
+
+fn spawn_gamer_fix(
+    id: String,
+    lang: Lang,
+    shared: Arc<Mutex<UiSnapshot>>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
+) {
+    {
+        let mut s = shared.lock().unwrap();
+        if s.gamer_busy {
+            return;
+        }
+        s.gamer_busy = true;
+    }
+    notify();
+
+    let shared_err = Arc::clone(&shared);
+    let notify_err = Arc::clone(&notify);
+    let id_thread = id.clone();
+    let spawn_res = thread::Builder::new()
+        .name("dfw-optimizer-gamer-fix".to_string())
+        .spawn(move || {
+            let outcome = gamer_check::apply_single_gamer_fix(&id_thread, lang);
+            let report = gamer_check::run_gamer_diagnostics_lang(lang);
+            update_and_notify(&shared, notify.as_ref(), |s| {
+                s.gamer_busy = false;
+                s.gamer_report = Some(Arc::new(report));
+                s.push_log(format!("[DIAGNOSTIC] ({id_thread}) {}", outcome.message));
+                notify_user(
+                    s,
+                    if outcome.ok {
+                        NoticeTone::Success
+                    } else {
+                        NoticeTone::Warning
+                    },
+                    tr(lang, "Diagnostic Gamer", "Gaming Diagnostics"),
+                    outcome.message,
+                );
+            });
+            win_utils::trim_current_process_working_set();
+        });
+    if let Err(err) = spawn_res {
+        update_and_notify(&shared_err, notify_err.as_ref(), |s| {
+            s.gamer_busy = false;
+            s.push_log(format!("[ERREUR] Correction Gamer ({id}) : {err}"));
         });
     }
 }
@@ -4370,5 +4684,91 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(cfg.game_profiles.is_empty());
+    }
+
+    #[test]
+    fn auto_ram_clean_disables_periodic_and_threshold_during_game_mode() {
+        assert_eq!(
+            decide_auto_ram_clean(true, true, 15.0, true, true, 30, true),
+            AutoRamCleanDecision::InGameStandby
+        );
+        assert_eq!(
+            decide_auto_ram_clean(true, true, 45.0, true, true, 60, true),
+            AutoRamCleanDecision::None
+        );
+        assert_eq!(
+            decide_auto_ram_clean(true, false, 10.0, true, true, 30, true),
+            AutoRamCleanDecision::None
+        );
+        assert_eq!(
+            decide_auto_ram_clean(false, true, 50.0, true, true, 30, true),
+            AutoRamCleanDecision::PeriodicInterval
+        );
+        assert_eq!(
+            decide_auto_ram_clean(false, true, 15.0, true, false, 30, true),
+            AutoRamCleanDecision::LowRamThreshold
+        );
+    }
+
+    #[test]
+    fn per_game_kill_and_whitelist_stay_mutually_exclusive() {
+        let mut cfg = Config::default();
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::AddGameWhitelist {
+                game: "VALORANT-Win64-Shipping.exe".to_string(),
+                process: "dfw-audio.exe".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(cfg.game_whitelists[0]
+            .processes
+            .iter()
+            .any(|p| p == "dfw-audio.exe"));
+
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::AddGameKill {
+                game: "VALORANT-Win64-Shipping.exe".to_string(),
+                process: "dfw-audio.exe".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(cfg.game_whitelists.is_empty());
+        assert_eq!(
+            cfg.game_profiles[0].extra_kill_processes,
+            vec!["dfw-audio.exe".to_string()]
+        );
+
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::AddGameWhitelist {
+                game: "VALORANT-Win64-Shipping.exe".to_string(),
+                process: "dfw-audio.exe".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(cfg.game_profiles.is_empty());
+        assert_eq!(
+            cfg.game_whitelists[0].processes,
+            vec!["dfw-audio.exe".to_string()]
+        );
+    }
+
+    #[test]
+    fn language_and_minimize_to_tray_toggles_work() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.language, Lang::Fr);
+        assert!(!cfg.minimize_to_tray_on_game_mode);
+
+        apply_config_command(&mut cfg, &WorkerCommand::SetLanguage(Lang::En))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.language, Lang::En);
+
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleMinimizeToTrayOnGameMode)
+            .unwrap()
+            .unwrap();
+        assert!(cfg.minimize_to_tray_on_game_mode);
     }
 }

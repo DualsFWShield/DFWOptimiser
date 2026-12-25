@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     Dashboard,
+    Games,
     Apps,
     Cleaning,
     System,
@@ -25,7 +26,6 @@ pub enum AppsSubTab {
     Analyze,
     Kill,
     Whitelist,
-    GameWhitelist,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +148,9 @@ pub struct GameEntry {
     pub name: String,
     pub norm: String,
     pub label: String,
+    pub source: &'static str,
+    pub icon_source: Option<String>,
+    pub exe_path: Option<String>,
 }
 
 const AVATAR_PALETTE: [[u8; 3]; 10] = [
@@ -228,43 +231,67 @@ pub fn avatar_color_rgb(name: &str) -> [u8; 3] {
     AVATAR_PALETTE[(h as usize) % AVATAR_PALETTE.len()]
 }
 
-pub fn format_bytes_fr(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64, lang: crate::i18n::Lang) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let b = bytes as f64;
+    let (ub, uk, um, ug) = match lang {
+        crate::i18n::Lang::Fr => ("o", "Ko", "Mo", "Go"),
+        crate::i18n::Lang::En => ("B", "KB", "MB", "GB"),
+    };
     if bytes < 1024 {
-        format!("{bytes} o")
+        format!("{bytes} {ub}")
     } else if b < MIB {
-        format!("{:.1} Ko", b / KIB)
+        format!("{:.1} {uk}", b / KIB)
     } else if b < GIB {
-        format!("{:.1} Mo", b / MIB)
+        format!("{:.1} {um}", b / MIB)
     } else {
-        format!("{:.2} Go", b / GIB)
+        format!("{:.2} {ug}", b / GIB)
+    }
+}
+
+pub fn format_bytes_fr(bytes: u64) -> String {
+    format_bytes(bytes, crate::i18n::Lang::Fr)
+}
+
+pub fn format_mb(mb: u64, lang: crate::i18n::Lang) -> String {
+    let (um, ug) = match lang {
+        crate::i18n::Lang::Fr => ("Mo", "Go"),
+        crate::i18n::Lang::En => ("MB", "GB"),
+    };
+    if mb >= 1024 {
+        format!("{:.1} {ug}", mb as f64 / 1024.0)
+    } else {
+        format!("{mb} {um}")
     }
 }
 
 pub fn format_mb_fr(mb: u64) -> String {
-    if mb >= 1024 {
-        format!("{:.1} Go", mb as f64 / 1024.0)
+    format_mb(mb, crate::i18n::Lang::Fr)
+}
+
+pub fn format_rate(bps: u64, lang: crate::i18n::Lang) -> String {
+    let (uk, um, ug) = match lang {
+        crate::i18n::Lang::Fr => ("Ko/s", "Mo/s", "Go/s"),
+        crate::i18n::Lang::En => ("KB/s", "MB/s", "GB/s"),
+    };
+    if bps == 0 {
+        format!("0 {uk}")
+    } else if bps < 1024 * 1024 {
+        format!("{} {uk}", (bps / 1024).max(1))
+    } else if bps < 1024 * 1024 * 1024 {
+        format!("{:.1} {um}", bps as f64 / (1024.0 * 1024.0))
     } else {
-        format!("{mb} Mo")
+        format!("{:.2} {ug}", bps as f64 / (1024.0 * 1024.0 * 1024.0))
     }
 }
 
 pub fn format_rate_fr(bps: u64) -> String {
-    if bps == 0 {
-        "0 Ko/s".to_string()
-    } else if bps < 1024 * 1024 {
-        format!("{} Ko/s", (bps / 1024).max(1))
-    } else if bps < 1024 * 1024 * 1024 {
-        format!("{:.1} Mo/s", bps as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{:.2} Go/s", bps as f64 / (1024.0 * 1024.0 * 1024.0))
-    }
+    format_rate(bps, crate::i18n::Lang::Fr)
 }
 
-pub fn format_duration_fr(secs: u64) -> String {
+pub fn format_duration(secs: u64, lang: crate::i18n::Lang) -> String {
     if secs < 60 {
         format!("{secs} s")
     } else if secs < 3600 {
@@ -272,8 +299,15 @@ pub fn format_duration_fr(secs: u64) -> String {
     } else {
         let h = secs / 3600;
         let m = (secs % 3600) / 60;
-        format!("{h} h {m:02}")
+        match lang {
+            crate::i18n::Lang::Fr => format!("{h} h {m:02}"),
+            crate::i18n::Lang::En => format!("{h}h {m:02}m"),
+        }
     }
+}
+
+pub fn format_duration_fr(secs: u64) -> String {
+    format_duration(secs, crate::i18n::Lang::Fr)
 }
 
 pub fn is_blocked_launcher_input(raw: &str) -> bool {
@@ -292,44 +326,90 @@ pub fn is_blocked_launcher_input(raw: &str) -> bool {
 }
 
 pub fn build_game_list(snap: &UiSnapshot, draft_games: &[String]) -> Vec<GameEntry> {
-    let mut seen = HashSet::new();
-    let mut list = Vec::new();
-    let mut push_game = |raw: &str| {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut list: Vec<GameEntry> = Vec::new();
+    let mut upsert_game = |raw: &str,
+                           label_opt: Option<&str>,
+                           source: &'static str,
+                           icon_source: Option<&str>,
+                           exe_path: Option<&str>| {
         let trimmed = raw.trim();
         let norm = safety::normalize_process_name(trimmed);
-        if norm.is_empty() || !seen.insert(norm.clone()) {
+        if norm.is_empty() {
             return;
         }
+        if let Some(&idx) = seen.get(&norm) {
+            let entry = &mut list[idx];
+            if entry.icon_source.is_none() && icon_source.is_some() {
+                entry.icon_source = icon_source.map(ToString::to_string);
+            }
+            if entry.exe_path.is_none() && exe_path.is_some() {
+                entry.exe_path = exe_path.map(ToString::to_string);
+            }
+            if entry.source == "Manuel" && source != "Manuel" {
+                entry.source = source;
+            }
+            if let Some(lbl) = label_opt {
+                if !lbl.trim().is_empty() {
+                    entry.label = lbl.trim().to_string();
+                }
+            }
+            return;
+        }
+        let idx = list.len();
+        seen.insert(norm.clone(), idx);
         list.push(GameEntry {
             name: trimmed.to_string(),
             norm,
-            label: pretty_game_name(trimmed),
+            label: label_opt
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| pretty_game_name(trimmed)),
+            source,
+            icon_source: icon_source.map(ToString::to_string),
+            exe_path: exe_path.map(ToString::to_string),
         });
     };
 
+    for g in snap.installed_games.iter() {
+        if !detect::is_game_launcher_or_non_game(&g.exe_name) {
+            upsert_game(
+                &g.exe_name,
+                Some(&g.name),
+                g.source,
+                g.icon_source.as_deref(),
+                g.exe_path.as_deref(),
+            );
+        }
+    }
     if let Some(ref det) = snap.detected_game_process {
         if !detect::is_game_launcher_or_non_game(det) {
-            push_game(det);
+            upsert_game(det, None, "Détecté", None, None);
         }
     }
     for g in &snap.config.detected_games {
         if !detect::is_game_launcher_or_non_game(g) {
-            push_game(g);
+            upsert_game(g, None, "Détecté", None, None);
         }
     }
     for gw in &snap.config.game_whitelists {
         if !detect::is_game_launcher_or_non_game(&gw.game) {
-            push_game(&gw.game);
+            upsert_game(&gw.game, None, "Config", None, None);
         }
     }
     for gp in &snap.config.game_profiles {
         if !detect::is_game_launcher_or_non_game(&gp.game) {
-            push_game(&gp.game);
+            upsert_game(&gp.game, None, "Config", None, None);
         }
     }
     for dg in draft_games {
-        push_game(dg);
+        upsert_game(dg, None, "Manuel", None, None);
     }
+    list.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+    });
     list
 }
 
@@ -469,7 +549,7 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
         }
     }
 
-    for app in &snap.analyzed_apps {
+    for app in snap.analyzed_apps.iter() {
         if app.is_windows_internal || matches!(app.status, AppStopStatus::Protected(_)) {
             continue;
         }
@@ -592,7 +672,7 @@ pub fn build_analyzer_catalog(
     let win_svc_exes = windows_service_exe_set(snap);
 
     // 1. Live
-    for app in &snap.analyzed_apps {
+    for app in snap.analyzed_apps.iter() {
         if win_svc_exes.contains(&app.normalized_name) {
             continue;
         }
@@ -922,7 +1002,7 @@ mod tests {
             last_power_plan: None,
             config: cfg,
             blocked_warnings: Vec::new(),
-            analyzed_apps,
+            analyzed_apps: std::sync::Arc::new(analyzed_apps),
             last_memory_clean: None,
             memory_clean_in_progress: false,
             disk_entries: std::sync::Arc::new(Vec::new()),
@@ -941,9 +1021,11 @@ mod tests {
             net_analysis: None,
             live_services: std::sync::Arc::new(Vec::new()),
             active_snapshot: None,
-            session_history: Vec::new(),
+            session_history: std::sync::Arc::new(Vec::new()),
             gamer_report: None,
             gamer_busy: false,
+            installed_games: std::sync::Arc::new(Vec::new()),
+            games_scanning: false,
             notification_seq: 0,
             notices: Default::default(),
             update_status: crate::gui::controller::UpdateStatus::Idle,
@@ -1030,9 +1112,9 @@ mod tests {
         let snap = sample_snapshot(cfg, Vec::new());
         let games = build_game_list(&snap, &["CS2.exe".to_string(), "eldenring.exe".to_string()]);
         assert_eq!(games.len(), 3);
-        assert_eq!(games[0].label, "League of Legends");
-        assert_eq!(games[1].label, "cs2");
-        assert_eq!(games[2].label, "eldenring");
+        assert_eq!(games[0].label, "cs2");
+        assert_eq!(games[1].label, "eldenring");
+        assert_eq!(games[2].label, "League of Legends");
     }
 
     #[test]

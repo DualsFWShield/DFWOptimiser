@@ -23,7 +23,7 @@ serde_json = "1"
 ctrlc = "3"
 
 [target.'cfg(windows)'.dependencies]
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "thread-pool", "svg", "canvas"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "thread-pool", "svg", "canvas", "image-without-codecs"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

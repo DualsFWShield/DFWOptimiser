@@ -10,6 +10,7 @@ use crate::analyzer::{AnalyzedApp, AppStopStatus};
 use crate::config::{GameProfile, ResourceCategory};
 use crate::disk_cleaner::DiskCleanPreset;
 use crate::gamer_check::GamerCheckStatus;
+use crate::games_library;
 use crate::gui::controller::{
     GuiController, NoticeTone, UiNotice, UiSnapshot, UpdateStatus, WorkerCommand,
 };
@@ -23,6 +24,7 @@ use crate::gui::view_model::{
 };
 use crate::gui::widgets::{self, IconHandles, ScoreRing, FONT_MONO};
 use crate::gui::GuiOptions;
+use crate::i18n::{tr, Lang};
 use crate::memory_cleaner::MemoryArea;
 use crate::network::{DnsPreset, NetworkRoutingMode};
 use crate::safety;
@@ -128,6 +130,12 @@ struct Toast {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GamesAppsMode {
+    Protect,
+    Kill,
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     External(AppEvent),
@@ -186,7 +194,9 @@ enum Message {
     SubmitRelaunchExcl,
     StartExportConfig,
     StartImportConfig,
-    // Profils par jeu
+    // Profils & Jeux
+    GamesSearchChanged(String),
+    GamesAppsModeChanged(GamesAppsMode),
     UpdateGameProfilePower(String, Option<bool>),
     UpdateGameProfileRam(String, Option<bool>),
     UpdateGameProfileNet(String, Option<bool>),
@@ -215,6 +225,11 @@ struct DfwApp {
     cached_service_rules: Vec<ServiceRuleMeta>,
     cached_analyzer_catalog: Vec<AnalyzedApp>,
     seen_apps: HashMap<String, AnalyzedApp>,
+    game_icons: HashMap<String, Option<iced::widget::image::Handle>>,
+    games_scan_requested: bool,
+    games_search: String,
+    games_apps_mode: GamesAppsMode,
+    was_game_active: bool,
     cached_armed_kill: usize,
     dark: bool,
     tab: NavTab,
@@ -263,13 +278,18 @@ impl DfwApp {
             || self.snap.memory_clean_in_progress
     }
 
+    fn lang(&self) -> Lang {
+        self.snap.config.language
+    }
+
     fn status_meta(&self) -> (&'static str, Tone) {
+        let lang = self.lang();
         if self.is_busy() {
-            ("Optimisation en cours", Tone::Warning)
+            (tr(lang, "Optimisation en cours", "Optimizing"), Tone::Warning)
         } else if self.snap.active {
-            ("Mode jeu activé", Tone::Success)
+            (tr(lang, "Mode jeu activé", "Game Mode active"), Tone::Success)
         } else {
-            ("Mode jeu désactivé", Tone::Neutral)
+            (tr(lang, "Mode jeu désactivé", "Game Mode off"), Tone::Neutral)
         }
     }
 
@@ -295,17 +315,54 @@ impl DfwApp {
             self.snap.watching,
             &self.snap.detected_game,
             self.snap.config.memory_cleaner.enable_hotkey,
+            self.lang(),
         );
     }
 
+    fn sync_game_icons(&mut self) {
+        if self.tab != NavTab::Games {
+            return;
+        }
+        for g in &self.cached_games {
+            if self.game_icons.contains_key(&g.norm) {
+                continue;
+            }
+            let handle = g
+                .icon_source
+                .as_deref()
+                .and_then(games_library::extract_icon_rgba_32)
+                .filter(|rgba| rgba.len() == 32 * 32 * 4)
+                .map(|rgba| iced::widget::image::Handle::from_rgba(32, 32, rgba));
+            self.game_icons.insert(g.norm.clone(), handle);
+        }
+    }
+
+    fn release_hidden_ui_caches(&mut self) {
+        self.seen_apps.clear();
+        self.seen_apps.shrink_to_fit();
+        self.cached_analyzer_catalog.clear();
+        self.cached_analyzer_catalog.shrink_to_fit();
+        self.cached_protectable.clear();
+        self.cached_protectable.shrink_to_fit();
+        self.pinned_order.clear();
+        self.pinned_order.shrink_to_fit();
+        self.game_icons.clear();
+        self.game_icons.shrink_to_fit();
+        self.disk_requested = false;
+    }
+
     fn refresh_view_caches(&mut self) {
-        for app in &self.snap.analyzed_apps {
+        if self.window_id.is_none() {
+            return;
+        }
+        for app in self.snap.analyzed_apps.iter() {
             if !matches!(app.status, AppStopStatus::Protected(_)) {
                 self.seen_apps
                     .insert(app.normalized_name.clone(), app.clone());
             }
         }
         self.cached_games = view_model::build_game_list(&self.snap, &self.draft_games);
+        self.sync_game_icons();
         self.cached_protectable = view_model::build_protectable_apps(&self.snap);
         self.cached_kill_rules = view_model::build_kill_rules_meta(&self.snap);
         self.cached_service_rules = view_model::build_service_rules_meta(&self.snap);
@@ -522,6 +579,11 @@ fn boot() -> (DfwApp, Task<Message>) {
         cached_service_rules: Vec::new(),
         cached_analyzer_catalog: Vec::new(),
         seen_apps: HashMap::new(),
+        game_icons: HashMap::new(),
+        games_scan_requested: false,
+        games_search: String::new(),
+        games_apps_mode: GamesAppsMode::Protect,
+        was_game_active: false,
         cached_armed_kill: 0,
         dark: prefs.dark,
         tab: NavTab::Dashboard,
@@ -624,15 +686,28 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             if app.snap.update_restart_pending {
                 return app.shutdown_and_exit();
             }
+            let entering_game_mode = !app.was_game_active && app.snap.active;
+            app.was_game_active = app.snap.active;
             app.sync_tray();
-            app.refresh_view_caches();
-            app.sync_pinned_order(false);
             app.drain_notices();
-            // Acquitte la demande de chargement des règles disque dès que le worker
-            // l'a prise en compte (disk_busy), pour pouvoir la réémettre si besoin.
             if app.snap.disk_busy {
                 app.disk_requested = false;
             }
+            if entering_game_mode && app.snap.config.minimize_to_tray_on_game_mode {
+                if let Some(id) = app.window_id.take() {
+                    app.window_raw_hwnd = 0;
+                    app.window_focused = false;
+                    app.release_hidden_ui_caches();
+                    app.controller.send(WorkerCommand::UpdateUiFocus {
+                        hwnd: 0,
+                        foreground: false,
+                    });
+                    app.controller.send(WorkerCommand::ReleaseUiMemory);
+                    return window::close(id);
+                }
+            }
+            app.refresh_view_caches();
+            app.sync_pinned_order(false);
             if let Some(id) = app.window_id {
                 if app.last_active_icon != app.snap.active {
                     app.last_active_icon = app.snap.active;
@@ -667,6 +742,8 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         },
         Message::WindowOpened(id) => {
             app.window_id = Some(id);
+            app.refresh_view_caches();
+            app.sync_pinned_order(true);
             window::raw_id::<u64>(id).map(move |raw| Message::RawWindowId(id, raw))
         }
         Message::RawWindowId(_id, raw) => {
@@ -694,10 +771,12 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                 app.window_id = None;
                 app.window_raw_hwnd = 0;
                 app.window_focused = false;
+                app.release_hidden_ui_caches();
                 app.controller.send(WorkerCommand::UpdateUiFocus {
                     hwnd: 0,
                     foreground: false,
                 });
+                app.controller.send(WorkerCommand::ReleaseUiMemory);
             }
             Task::none()
         }
@@ -706,23 +785,33 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                 app.window_id = None;
                 app.window_raw_hwnd = 0;
                 app.window_focused = false;
+                app.release_hidden_ui_caches();
                 app.controller.send(WorkerCommand::UpdateUiFocus {
                     hwnd: 0,
                     foreground: false,
                 });
+                app.controller.send(WorkerCommand::ReleaseUiMemory);
             }
             window::close(id)
         }
         Message::SelectTab(tab) => {
             app.tab = tab;
+            if tab == NavTab::Games {
+                let _ = app.ensure_selected_game();
+                app.sync_game_icons();
+                if app.snap.installed_games.is_empty()
+                    && !app.snap.games_scanning
+                    && !app.games_scan_requested
+                {
+                    app.games_scan_requested = true;
+                    app.controller.send(WorkerCommand::ScanInstalledGames);
+                }
+            }
             app.maybe_load_disk();
             Task::none()
         }
         Message::SelectAppsSub(sub) => {
             app.sub_apps = sub;
-            if sub == AppsSubTab::GameWhitelist {
-                let _ = app.ensure_selected_game();
-            }
             Task::none()
         }
         Message::SelectCleanSub(sub) => {
@@ -751,8 +840,16 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             if let Some(v) = ss {
                 app.sub_system = v;
             }
-            if tab == NavTab::Apps && app.sub_apps == AppsSubTab::GameWhitelist {
+            if tab == NavTab::Games {
                 let _ = app.ensure_selected_game();
+                app.sync_game_icons();
+                if app.snap.installed_games.is_empty()
+                    && !app.snap.games_scanning
+                    && !app.games_scan_requested
+                {
+                    app.games_scan_requested = true;
+                    app.controller.send(WorkerCommand::ScanInstalledGames);
+                }
             }
             if tab == NavTab::System
                 && app.sub_system == SystemSubTab::GamerCheck
@@ -801,6 +898,9 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SendWorker(cmd) => {
+            if matches!(cmd, WorkerCommand::ScanInstalledGames) {
+                app.game_icons.clear();
+            }
             app.controller.send(cmd);
             Task::none()
         }
@@ -922,18 +1022,35 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.wl_app_filter = f;
             Task::none()
         }
-        Message::ToggleGameWlApp(proc_name, currently_protected) => {
+        Message::ToggleGameWlApp(proc_name, currently_active) => {
             if let Some(selected) = app.ensure_selected_game() {
-                if currently_protected {
-                    app.controller.send(WorkerCommand::RemoveGameWhitelist {
-                        game: selected.name,
-                        process: proc_name,
-                    });
-                } else {
-                    app.controller.send(WorkerCommand::AddGameWhitelist {
-                        game: selected.name,
-                        process: proc_name,
-                    });
+                match app.games_apps_mode {
+                    GamesAppsMode::Protect => {
+                        if currently_active {
+                            app.controller.send(WorkerCommand::RemoveGameWhitelist {
+                                game: selected.name,
+                                process: proc_name,
+                            });
+                        } else {
+                            app.controller.send(WorkerCommand::AddGameWhitelist {
+                                game: selected.name,
+                                process: proc_name,
+                            });
+                        }
+                    }
+                    GamesAppsMode::Kill => {
+                        if currently_active {
+                            app.controller.send(WorkerCommand::RemoveGameKill {
+                                game: selected.name,
+                                process: proc_name,
+                            });
+                        } else {
+                            app.controller.send(WorkerCommand::AddGameKill {
+                                game: selected.name,
+                                process: proc_name,
+                            });
+                        }
+                    }
                 }
             }
             Task::none()
@@ -946,10 +1063,20 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             let proc_name = app.new_wl_proc.trim().to_string();
             if !proc_name.is_empty() {
                 if let Some(selected) = app.ensure_selected_game() {
-                    app.controller.send(WorkerCommand::AddGameWhitelist {
-                        game: selected.name,
-                        process: proc_name,
-                    });
+                    match app.games_apps_mode {
+                        GamesAppsMode::Protect => {
+                            app.controller.send(WorkerCommand::AddGameWhitelist {
+                                game: selected.name,
+                                process: proc_name,
+                            });
+                        }
+                        GamesAppsMode::Kill => {
+                            app.controller.send(WorkerCommand::AddGameKill {
+                                game: selected.name,
+                                process: proc_name,
+                            });
+                        }
+                    }
                     app.new_wl_proc.clear();
                 }
             }
@@ -1008,6 +1135,14 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                     let _ = tx.unbounded_send(AppEvent::ImportPathPicked(picked));
                 });
             }
+            Task::none()
+        }
+        Message::GamesSearchChanged(v) => {
+            app.games_search = v;
+            Task::none()
+        }
+        Message::GamesAppsModeChanged(m) => {
+            app.games_apps_mode = m;
             Task::none()
         }
         Message::UpdateGameProfilePower(game, val) => {
@@ -1201,8 +1336,20 @@ fn btn_icon_color(p: Palette, kind: BtnKind) -> iced::Color {
         BtnKind::KillActive => iced::Color::WHITE,
         BtnKind::Protect => p.protect,
         BtnKind::ProtectActive => iced::Color::WHITE,
-        BtnKind::Optimize => iced::Color::from_rgb8(4, 19, 9),
-        BtnKind::Clean => iced::Color::from_rgb8(26, 16, 4),
+        BtnKind::Optimize => {
+            if p.dark {
+                iced::Color::from_rgb8(4, 19, 9)
+            } else {
+                iced::Color::WHITE
+            }
+        }
+        BtnKind::Clean => {
+            if p.dark {
+                iced::Color::from_rgb8(26, 16, 4)
+            } else {
+                iced::Color::WHITE
+            }
+        }
         BtnKind::CleanSoft => p.clean,
         BtnKind::Analyze => iced::Color::WHITE,
         BtnKind::AnalyzeSoft => p.analyze,
@@ -1226,19 +1373,36 @@ fn btn_style(p: Palette, kind: BtnKind) -> impl Fn(&Theme, button::Status) -> bu
         }
         BtnKind::ProtectActive => theme::btn_semantic_solid(p.protect, iced::Color::WHITE, 8.0)(t, s),
         BtnKind::Optimize => {
-            theme::btn_semantic_solid(p.success, iced::Color::from_rgb8(4, 19, 9), 8.0)(t, s)
+            let fg = if p.dark {
+                iced::Color::from_rgb8(4, 19, 9)
+            } else {
+                iced::Color::WHITE
+            };
+            theme::btn_semantic_solid(p.success, fg, 8.0)(t, s)
         }
         BtnKind::Clean => {
-            theme::btn_semantic_solid(p.clean, iced::Color::from_rgb8(26, 16, 4), 8.0)(t, s)
+            let fg = if p.dark {
+                iced::Color::from_rgb8(26, 16, 4)
+            } else {
+                iced::Color::WHITE
+            };
+            theme::btn_semantic_solid(p.clean, fg, 8.0)(t, s)
         }
-        BtnKind::CleanSoft => theme::btn_semantic_soft(
-            p.clean_soft,
-            p.clean,
-            p.clean_border,
-            p.clean,
-            iced::Color::from_rgb8(26, 16, 4),
-            8.0,
-        )(t, s),
+        BtnKind::CleanSoft => {
+            let hover_fg = if p.dark {
+                iced::Color::from_rgb8(26, 16, 4)
+            } else {
+                iced::Color::WHITE
+            };
+            theme::btn_semantic_soft(
+                p.clean_soft,
+                p.clean,
+                p.clean_border,
+                p.clean,
+                hover_fg,
+                8.0,
+            )(t, s)
+        }
         BtnKind::Analyze => theme::btn_semantic_solid(p.analyze, iced::Color::WHITE, 8.0)(t, s),
         BtnKind::AnalyzeSoft => theme::btn_semantic_soft(
             p.analyze_soft,
@@ -1370,37 +1534,64 @@ fn icon_square_btn<'a>(
 
 fn nav_items<'a>(
     icons: &'a IconHandles,
-) -> [(NavTab, &'a svg::Handle, &'static str, &'static str); 5] {
+    lang: Lang,
+) -> [(NavTab, &'a svg::Handle, &'static str, &'static str); 6] {
     [
         (
             NavTab::Dashboard,
             &icons.home,
-            "Accueil",
-            "Vue d'ensemble, lancement rapide du mode jeu et compteurs globaux.",
+            tr(lang, "Accueil", "Home"),
+            tr(lang, "Vue d'ensemble et actions rapides.", "Overview and quick actions."),
+        ),
+        (
+            NavTab::Games,
+            &icons.gamepad,
+            tr(lang, "Mes Jeux", "My Games"),
+            tr(
+                lang,
+                "Jeux installés, profils, apps à protéger et à fermer par jeu.",
+                "Installed games, profiles, per-game protect and close rules.",
+            ),
         ),
         (
             NavTab::Apps,
             &icons.apps,
-            "Applications",
-            "Analyser les processus actifs et gérer les listes À fermer et Whitelist.",
+            tr(lang, "Applications", "Apps"),
+            tr(
+                lang,
+                "Analyser les apps actives et gérer les listes globales.",
+                "Analyze active apps and manage global lists.",
+            ),
         ),
         (
             NavTab::Cleaning,
             &icons.bolt,
-            "Nettoyage",
-            "Purger la mémoire RAM et nettoyer les fichiers temporaires sur disque.",
+            tr(lang, "Nettoyage", "Cleaning"),
+            tr(
+                lang,
+                "Purger la RAM et nettoyer les fichiers temporaires.",
+                "Purge RAM and clean temporary disk files.",
+            ),
         ),
         (
             NavTab::System,
             &icons.chart,
-            "Système",
-            "Configurer les services Windows, l'alimentation et le réseau.",
+            tr(lang, "Système", "System"),
+            tr(
+                lang,
+                "Services Windows, alimentation, réseau et diagnostic.",
+                "Windows services, power plan, network, and diagnostics.",
+            ),
         ),
         (
             NavTab::Settings,
             &icons.settings,
-            "Paramètres",
-            "Thème, privilèges administrateur, mises à jour, relance auto et journal.",
+            tr(lang, "Paramètres", "Settings"),
+            tr(
+                lang,
+                "Thème, langue, privilèges, mises à jour et journal.",
+                "Theme, language, privileges, updates, and log.",
+            ),
         ),
     ]
 }
@@ -1441,8 +1632,9 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
 
     let armed = app.cached_armed_kill;
 
+    let lang = app.lang();
     let mut nav = column![].spacing(4).width(Length::Fill);
-    for (tab, ic_handle, label, nav_tip) in nav_items(&app.icons) {
+    for (tab, ic_handle, label, nav_tip) in nav_items(&app.icons, lang) {
         let active = app.tab == tab;
         let fg = if active { p.accent } else { p.text_dim };
         let content: Element<'a, Message> = if rail {
@@ -1551,6 +1743,7 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
         )
     };
 
+    let lang = app.lang();
     let watch_pill = widgets::pill_badge(
         p,
         if app.snap.watching { "ON" } else { "OFF" }.to_string(),
@@ -1572,7 +1765,7 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
         } else {
             Element::from(
                 row![
-                    text("Surveillance").size(12).color(p.text).width(Length::Fill),
+                    text(tr(lang, "Surveillance", "Monitoring")).size(12).color(p.text).width(Length::Fill),
                     watch_pill,
                 ]
                 .align_y(Alignment::Center),
@@ -1588,9 +1781,9 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
         .on_press(Message::ToggleWatch)
         .style(theme::btn_secondary(p)),
         if app.snap.watching {
-            "Mettre en pause la surveillance passive des jeux."
+            tr(lang, "Mettre en pause la détection automatique.", "Pause automatic game detection.")
         } else {
-            "Reprendre la surveillance passive des jeux."
+            tr(lang, "Reprendre la détection automatique.", "Resume automatic game detection.")
         },
         tooltip::Position::Right,
     );
@@ -1602,7 +1795,7 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
         false,
         BtnKind::Ghost,
         Some(Message::OpenConfig),
-        "Ouvrir le fichier config.json dans votre éditeur.",
+        tr(lang, "Ouvrir config.json.", "Open config.json."),
         tooltip::Position::Right,
     );
 
@@ -1616,7 +1809,7 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
                 false,
                 BtnKind::Ghost,
                 Some(Message::RelaunchAdmin),
-                "Relancer DFWOptimizer en administrateur pour activer toutes les fonctions.",
+                tr(lang, "Relancer en administrateur.", "Relaunch as administrator."),
                 tooltip::Position::Right,
             ));
         }
@@ -1624,9 +1817,9 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
     } else {
         let mut r = row![
             text(if app.snap.elevated {
-                "Admin actif"
+                tr(lang, "Admin actif", "Admin active")
             } else {
-                "Non-Admin"
+                tr(lang, "Non-Admin", "Standard")
             })
             .size(11)
             .color(if app.snap.elevated {
@@ -1646,7 +1839,7 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
                 false,
                 BtnKind::Ghost,
                 Some(Message::RelaunchAdmin),
-                "Relancer DFWOptimizer en administrateur pour activer toutes les fonctions.",
+                tr(lang, "Relancer en administrateur.", "Relaunch as administrator."),
                 tooltip::Position::Top,
             ));
         }
@@ -1690,8 +1883,9 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
 }
 
 fn view_topbar<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let lang = app.lang();
     let mut nav = row![].spacing(3).align_y(Alignment::Center);
-    for (tab, ic_handle, label, nav_tip) in nav_items(&app.icons) {
+    for (tab, ic_handle, label, nav_tip) in nav_items(&app.icons, lang) {
         let active = app.tab == tab;
         let fg = if active { p.accent } else { p.text_dim };
         let inner: Element<'a, Message> = if active {
@@ -1769,6 +1963,7 @@ fn view_topbar<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 }
 
 fn view_telemetry_bar<'a>(app: &'a DfwApp, p: Palette, content_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
     let m = &app.snap.metrics;
     let ram_pct = m.ram_load_percent.min(100) as f32;
     let ram_val = if m.ram_total_mb > 0 {
@@ -1780,10 +1975,15 @@ fn view_telemetry_bar<'a>(app: &'a DfwApp, p: Palette, content_w: f32) -> Elemen
         .snap
         .ram_freed_mb()
         .filter(|&v| v > 0)
-        .map(|v| format!(" · +{v} Mo"))
+        .map(|v| format!(" · +{v} {}", tr(lang, "Mo", "MB")))
         .unwrap_or_default();
     let ram_sub = if m.ram_total_mb > 0 {
-        format!("{} Mo libres{freed_tag}", m.ram_free_mb)
+        format!(
+            "{} {} {}{freed_tag}",
+            m.ram_free_mb,
+            tr(lang, "Mo", "MB"),
+            tr(lang, "libres", "free")
+        )
     } else {
         "—".to_string()
     };
@@ -1807,7 +2007,7 @@ fn view_telemetry_bar<'a>(app: &'a DfwApp, p: Palette, content_w: f32) -> Elemen
         format!("{:.1}%", m.cpu_percent),
         cpu_pct,
         if cpu_pct > 80.0 { p.warning } else { p.success },
-        format!("État : {}", app.snap.debounce_state),
+        format!("{}: {}", tr(lang, "État", "State"), app.snap.debounce_state),
     );
 
     let non_ess = app
@@ -1820,21 +2020,21 @@ fn view_telemetry_bar<'a>(app: &'a DfwApp, p: Palette, content_w: f32) -> Elemen
         p,
         "VRAM".to_string(),
         m.vram_used_mb
-            .map(view_model::format_mb_fr)
+            .map(|v| view_model::format_mb(v, lang))
             .unwrap_or_else(|| "N/A".to_string()),
         if m.vram_used_mb.is_some() { 35.0 } else { 0.0 },
         p.accent,
-        format!("{} · {non_ess} non ess.", m.vram_source),
+        format!("{} · {non_ess} {}", m.vram_source, tr(lang, "non ess.", "non-ess.")),
     );
 
     let net = &m.net;
     let mut net_lbl = match net.link_type {
         "Ethernet" => "ETH".to_string(),
         "Wi-Fi" => "WI-FI".to_string(),
-        _ => "RÉSEAU".to_string(),
+        _ => tr(lang, "RÉSEAU", "NETWORK").to_string(),
     };
     if app.snap.net_active {
-        net_lbl.push_str(" · ACTIF");
+        net_lbl.push_str(tr(lang, " · ACTIF", " · ACTIVE"));
     }
     let (net_val, net_pct, net_color) = match net.ping_ms {
         Some(ms) => {
@@ -1850,7 +2050,7 @@ fn view_telemetry_bar<'a>(app: &'a DfwApp, p: Palette, content_w: f32) -> Elemen
         }
         None => (
             if net.link_type == "Hors ligne" {
-                "Hors ligne".to_string()
+                tr(lang, "Hors ligne", "Offline").to_string()
             } else {
                 "—".to_string()
             },
@@ -1860,8 +2060,8 @@ fn view_telemetry_bar<'a>(app: &'a DfwApp, p: Palette, content_w: f32) -> Elemen
     };
     let net_sub = format!(
         "↓ {}  ↑ {}",
-        view_model::format_rate_fr(net.rx_bytes_per_sec),
-        view_model::format_rate_fr(net.tx_bytes_per_sec)
+        view_model::format_rate(net.rx_bytes_per_sec, lang),
+        view_model::format_rate(net.tx_bytes_per_sec, lang)
     );
     let net_chip_btn = with_tooltip(
         p,
@@ -1942,6 +2142,7 @@ fn view_workspace<'a>(app: &'a DfwApp, p: Palette, content_w: f32) -> Element<'a
     let inner_w = (content_w - 40.0).min(MAX_CONTENT_WIDTH).max(260.0);
     let page = match app.tab {
         NavTab::Dashboard => view_dashboard(app, p, inner_w),
+        NavTab::Games => view_games_page(app, p, inner_w),
         NavTab::Apps => view_apps_page(app, p, inner_w),
         NavTab::Cleaning => view_cleaning_page(app, p, inner_w),
         NavTab::System => view_system_page(app, p, inner_w),
@@ -1966,38 +2167,47 @@ fn view_workspace<'a>(app: &'a DfwApp, p: Palette, content_w: f32) -> Element<'a
 // -------- Page 1 : Accueil --------
 
 fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
     let (status_lbl, status_tone) = app.status_meta();
     let busy = app.is_busy();
     let stats = &app.snap.lifetime_stats;
     let free_pct = 100u32.saturating_sub(app.snap.metrics.ram_load_percent);
     let kill_count = app.cached_armed_kill;
     let wl_global = app.snap.config.whitelist_processes.len();
-    let wl_game = app.snap.config.game_whitelists.len();
+    let wl_game = app.cached_games.len();
     let excl = app.snap.config.relaunch_exclusions.len();
 
     let hero_copy = column![
         widgets::pill_badge(p, status_lbl.to_string(), status_tone, true),
         text(if app.snap.active {
-            "Votre PC est optimisé pour le jeu"
+            tr(lang, "Votre PC est optimisé pour le jeu", "Your PC is optimized for gaming")
         } else {
-            "Prêt à optimiser votre session"
+            tr(lang, "Prêt à optimiser votre session", "Ready to optimize your session")
         })
         .size(21)
         .color(p.text),
         row![
-            text(format!("Détection : {}", app.snap.detected_game)).size(12).color(p.text_dim),
             text(format!(
-                "Mode auto : {}",
+                "{}: {}",
+                tr(lang, "Détection", "Detection"),
+                app.snap.detected_game
+            ))
+            .size(12)
+            .color(p.text_dim),
+            text(format!(
+                "{}: {}",
+                tr(lang, "Mode auto", "Auto mode"),
                 if app.snap.config.auto_optimize_on_game_start {
-                    "activé"
+                    tr(lang, "activé", "on")
                 } else {
-                    "désactivé"
+                    tr(lang, "désactivé", "off")
                 }
             ))
             .size(12)
             .color(p.text_dim),
             text(format!(
-                "Relance : {}",
+                "{}: {}",
+                tr(lang, "Relance", "Relaunch"),
                 if app.snap.config.relaunch_all_closed_apps {
                     format!("ON ({excl} excl.)")
                 } else {
@@ -2016,36 +2226,48 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
     let primary_btn = if app.snap.active {
         text_btn(
             p,
-            "Désactiver & Restaurer",
+            tr(lang, "Désactiver & Restaurer", "Disable & Restore"),
             Some(&app.icons.stop),
             BtnKind::KillActive,
             BtnSize::Large,
             true,
             Some(Message::SendWorker(WorkerCommand::RestoreNow)),
-            "Ferme le mode jeu, relance les apps du snapshot et restaure Windows.",
+            tr(
+                lang,
+                "Arrête le mode jeu, relance les apps du snapshot et restaure Windows.",
+                "Stops Game Mode, relaunches snapshot apps, and restores Windows.",
+            ),
         )
     } else {
         text_btn(
             p,
-            "Activer le mode jeu",
+            tr(lang, "Activer le mode jeu", "Enable Game Mode"),
             Some(&app.icons.play),
             BtnKind::Optimize,
             BtnSize::Large,
             true,
             Some(Message::SendWorker(WorkerCommand::ActivateNow)),
-            "Capture un snapshot exact, ferme les apps armées, stoppe les services et applique le mode jeu.",
+            tr(
+                lang,
+                "Capture un snapshot, ferme les apps armées, stoppe les services Windows et optimise le PC.",
+                "Captures a snapshot, closes armed apps, stops Windows services, and optimizes the PC.",
+            ),
         )
     };
 
     let optimize_btn = text_btn(
         p,
-        "Optimiser sans fermer d'app",
+        tr(lang, "Optimiser sans fermer d'app", "Optimize without closing apps"),
         Some(&app.icons.bolt),
         BtnKind::CleanSoft,
         BtnSize::Large,
         true,
         (!busy).then_some(Message::SendWorker(WorkerCommand::OptimizeAll)),
-        "Nettoie RAM, VRAM, réseau et disque sans fermer aucune application.",
+        tr(
+            lang,
+            "Nettoie RAM, VRAM, réseau et disque sans fermer aucune application.",
+            "Cleans RAM, VRAM, network, and disk without closing any application.",
+        ),
     );
 
     let hero_actions = column![primary_btn, optimize_btn]
@@ -2074,33 +2296,35 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
     // KPI grid (4 -> 2 -> 1)
     let c1 = widgets::stat_card(
         p,
-        "STOCKAGE LIBÉRÉ",
-        view_model::format_bytes_fr(stats.disk_bytes_freed),
+        tr(lang, "STOCKAGE LIBÉRÉ", "STORAGE FREED"),
+        view_model::format_bytes(stats.disk_bytes_freed, lang),
         app.snap
             .disk_last_freed_bytes
             .filter(|&b| b > 0)
-            .map(|b| format!("Dernier : {}", view_model::format_bytes_fr(b)))
-            .unwrap_or_else(|| "Depuis le début".to_string()),
+            .map(|b| format!("{}: {}", tr(lang, "Dernier", "Last"), view_model::format_bytes(b, lang)))
+            .unwrap_or_else(|| tr(lang, "Depuis le début", "All time").to_string()),
     );
     let c2 = widgets::stat_card(
         p,
-        "RAM LIBÉRÉE",
-        view_model::format_mb_fr(stats.ram_mb_freed),
-        "Depuis le début".to_string(),
+        tr(lang, "RAM LIBÉRÉE", "RAM FREED"),
+        view_model::format_mb(stats.ram_mb_freed, lang),
+        tr(lang, "Depuis le début", "All time").to_string(),
     );
     let c3 = widgets::stat_card(
         p,
-        "APPS FERMÉES",
+        tr(lang, "APPS FERMÉES", "APPS CLOSED"),
         stats.apps_closed.to_string(),
-        "Depuis le début".to_string(),
+        tr(lang, "Depuis le début", "All time").to_string(),
     );
     let c4 = widgets::stat_card(
         p,
-        "RAM LIBRE ACTUELLE",
+        tr(lang, "RAM LIBRE ACTUELLE", "CURRENT FREE RAM"),
         format!("{free_pct}%"),
         format!(
-            "{} / {} Mo",
-            app.snap.metrics.ram_free_mb, app.snap.metrics.ram_total_mb
+            "{} / {} {}",
+            app.snap.metrics.ram_free_mb,
+            app.snap.metrics.ram_total_mb,
+            tr(lang, "Mo", "MB")
         ),
     );
     let kpis: Element<'a, Message> = if inner_w >= 820.0 {
@@ -2138,33 +2362,33 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
 
     let prot_card = container(
         column![
-            text("Protection & règles actives").size(14).color(p.text),
+            text(tr(lang, "Protection & règles actives", "Protection & active rules")).size(14).color(p.text),
             row![
                 quick_tile(
                     kill_count,
-                    "Apps armées à fermer",
-                    "Ouvrir la liste des applications fermées pendant le mode jeu.",
+                    tr(lang, "Apps armées à fermer", "Armed apps to close"),
+                    tr(lang, "Ouvrir la liste des applications à fermer.", "Open the apps to close list."),
                     Message::Goto(NavTab::Apps, Some(AppsSubTab::Kill), None, None)
                 ),
                 quick_tile(
                     wl_game,
-                    "Whitelists par jeu",
-                    "Choisir quelles applications garder ouvertes pour chaque jeu.",
-                    Message::Goto(NavTab::Apps, Some(AppsSubTab::GameWhitelist), None, None)
+                    tr(lang, "Mes Jeux", "My Games"),
+                    tr(lang, "Gérer les profils et règles par jeu.", "Manage per-game profiles and rules."),
+                    Message::Goto(NavTab::Games, None, None, None)
                 ),
             ]
             .spacing(8),
             row![
                 quick_tile(
                     wl_global,
-                    "Whitelist globale",
-                    "Ouvrir la liste des applications protégées pour tous les jeux.",
+                    tr(lang, "Whitelist globale", "Global whitelist"),
+                    tr(lang, "Applications protégées pour tous les jeux.", "Apps protected across all games."),
                     Message::Goto(NavTab::Apps, Some(AppsSubTab::Whitelist), None, None)
                 ),
                 quick_tile(
                     excl,
-                    "Exclusions de relance",
-                    "Gérer les applications qui ne seront jamais relancées en fin de session.",
+                    tr(lang, "Exclusions de relance", "Relaunch exclusions"),
+                    tr(lang, "Applications jamais relancées à la fin.", "Apps never relaunched on exit."),
                     Message::Goto(NavTab::Settings, None, None, None)
                 ),
             ]
@@ -2179,19 +2403,23 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
     let quick_card = container(
         column![
             row![
-                text("Actions rapides").size(14).color(p.text).width(Length::Fill),
+                text(tr(lang, "Actions rapides", "Quick actions")).size(14).color(p.text).width(Length::Fill),
                 container(text("Ctrl+Shift+M").size(10.5).font(FONT_MONO).color(p.text_dim))
                     .padding([2, 6])
                     .style(move |_| theme::segmented_wrap(p)),
             ]
             .align_y(Alignment::Center),
-            text("« Activer le mode jeu » ferme les apps armées (sans nettoyer le disque). « Optimiser » nettoie RAM, VRAM, réseau et disque sans fermer d'application.")
-                .size(12)
-                .color(p.text_dim),
+            text(tr(
+                lang,
+                "« Activer le mode jeu » ferme les apps armées sans nettoyer le disque. « Optimiser » nettoie RAM, VRAM, réseau et disque sans fermer d'app.",
+                "\"Enable Game Mode\" closes armed apps without disk cleanup. \"Optimize\" cleans RAM, VRAM, network, and disk without closing apps.",
+            ))
+            .size(12)
+            .color(p.text_dim),
             row![
                 text_btn(
                     p,
-                    "Nettoyer RAM",
+                    tr(lang, "Nettoyer RAM", "Clean RAM"),
                     Some(&app.icons.bolt),
                     BtnKind::CleanSoft,
                     BtnSize::Regular,
@@ -2199,43 +2427,43 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                     (!app.snap.memory_clean_in_progress).then_some(Message::SendWorker(
                         WorkerCommand::CleanMemoryNow("manuel (GUI)".to_string())
                     )),
-                    "Purge immédiatement les zones mémoire activées (Ctrl+Shift+M).",
+                    tr(lang, "Purge immédiatement les zones mémoire activées.", "Immediately purges enabled memory areas."),
                 ),
                 text_btn(
                     p,
-                    "Nettoyeur disque",
+                    tr(lang, "Nettoyeur disque", "Disk Cleaner"),
                     None,
                     BtnKind::CleanSoft,
                     BtnSize::Regular,
                     false,
                     Some(Message::Goto(NavTab::Cleaning, None, Some(CleanSubTab::Disk), None)),
-                    "Ouvrir le nettoyeur disque Winapp2 / Windows COM.",
+                    tr(lang, "Ouvrir le nettoyeur disque.", "Open the disk cleaner."),
                 ),
                 text_btn(
                     p,
-                    "Tester réseau",
+                    tr(lang, "Tester réseau", "Test network"),
                     Some(&app.icons.search),
                     BtnKind::AnalyzeSoft,
                     BtnSize::Regular,
                     false,
                     (!app.snap.net_busy).then_some(Message::SendWorker(WorkerCommand::AnalyzeNetworkNow)),
-                    "Mesurer la latence, la perte de paquets, les DNS et le Path MTU.",
+                    tr(lang, "Mesurer la latence, perte de paquets, DNS et MTU.", "Measure latency, packet loss, DNS, and MTU."),
                 ),
                 text_btn(
                     p,
-                    "Simulation",
+                    tr(lang, "Simulation", "Dry run"),
                     None,
                     BtnKind::AnalyzeSoft,
                     BtnSize::Regular,
                     false,
                     Some(Message::SendWorker(WorkerCommand::RunDryRun)),
-                    "Simuler le mode jeu sans fermer aucun processus ni service (résultat dans le journal).",
+                    tr(lang, "Simuler le mode jeu sans rien modifier.", "Simulate Game Mode without making changes."),
                 ),
                 small_btn(
                     p,
                     "config.json",
                     Some(Message::OpenConfig),
-                    "Ouvrir le fichier de configuration config.json.",
+                    tr(lang, "Ouvrir config.json.", "Open config.json."),
                 ),
             ]
             .spacing(8)
@@ -2317,10 +2545,11 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
 }
 
 fn view_session_history_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let lang = app.lang();
     let count = app.snap.session_history.len();
     let header = row![
         row![
-            text("Historique des sessions").size(14).color(p.text),
+            text(tr(lang, "Historique des sessions", "Session history")).size(14).color(p.text),
             widgets::pill_badge(p, count.to_string(), Tone::Neutral, false),
         ]
         .spacing(8)
@@ -2328,13 +2557,13 @@ fn view_session_history_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Mes
         .width(Length::Fill),
         text_btn(
             p,
-            "Effacer",
+            tr(lang, "Effacer", "Clear"),
             Some(&app.icons.trash),
             BtnKind::Ghost,
             BtnSize::Compact,
             false,
             (count > 0).then_some(Message::SendWorker(WorkerCommand::ClearSessionHistory)),
-            "Supprimer toutes les sessions enregistrées dans session_history.json.",
+            tr(lang, "Effacer l'historique des sessions.", "Clear recorded session history."),
         ),
     ]
     .spacing(8)
@@ -2343,8 +2572,12 @@ fn view_session_history_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Mes
     let body: Element<'a, Message> = if app.snap.session_history.is_empty() {
         widgets::empty_state(
             p,
-            "Aucune session enregistrée. Les sessions terminées du mode jeu apparaîtront ici."
-                .to_string(),
+            tr(
+                lang,
+                "Aucune session enregistrée.",
+                "No sessions recorded yet.",
+            )
+            .to_string(),
         )
     } else {
         let mut col = column![].spacing(6).width(Length::Fill);
@@ -2358,7 +2591,7 @@ fn view_session_history_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Mes
                 text(label).size(12.5).color(p.text),
                 widgets::pill_badge(
                     p,
-                    view_model::format_duration_fr(entry.duration_secs),
+                    view_model::format_duration(entry.duration_secs, lang),
                     Tone::Neutral,
                     false,
                 ),
@@ -2368,7 +2601,11 @@ fn view_session_history_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Mes
             if let Some(ref prof) = entry.profile_applied {
                 left = left.push(widgets::pill_badge(
                     p,
-                    format!("Profil {}", view_model::pretty_game_name(prof)),
+                    format!(
+                        "{} {}",
+                        tr(lang, "Profil", "Profile"),
+                        view_model::pretty_game_name(prof)
+                    ),
                     Tone::Analyze,
                     false,
                 ));
@@ -2378,16 +2615,19 @@ fn view_session_history_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Mes
             } else {
                 widgets::pill_badge(
                     p,
-                    format!("{} échec(s)", entry.restore_failures),
+                    format!("{} {}", entry.restore_failures, tr(lang, "échec(s)", "failed")),
                     Tone::Warning,
                     false,
                 )
             };
             let stats_line = format!(
-                "+{} Mo · {} fermée(s) · {} relancée(s) · {} svc",
+                "+{} {} · {} {} · {} {} · {} svc",
                 entry.ram_freed_mb,
+                tr(lang, "Mo", "MB"),
                 entry.apps_closed,
+                tr(lang, "fermée(s)", "closed"),
                 entry.apps_relaunched,
+                tr(lang, "relancée(s)", "relaunched"),
                 entry.services_stopped
             );
             col = col.push(
@@ -2416,6 +2656,7 @@ fn view_session_history_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Mes
 }
 
 fn view_update_banner<'a>(app: &'a DfwApp, p: Palette) -> Option<Element<'a, Message>> {
+    let lang = app.lang();
     match &app.snap.update_status {
         UpdateStatus::Available(rel) => {
             let size_mb = rel.gui_size as f64 / (1024.0 * 1024.0);
@@ -2424,17 +2665,30 @@ fn view_update_banner<'a>(app: &'a DfwApp, p: Palette) -> Option<Element<'a, Mes
                     row![
                         column![
                             row![
-                                widgets::pill_badge(p, "MAJ disponible".to_string(), Tone::Accent, true),
-                                text(format!("Version {} ({size_mb:.2} Mo)", rel.display_version))
-                                    .size(13)
-                                    .color(p.text),
+                                widgets::pill_badge(
+                                    p,
+                                    tr(lang, "MAJ disponible", "Update available").to_string(),
+                                    Tone::Accent,
+                                    true,
+                                ),
+                                text(format!(
+                                    "Version {} ({size_mb:.2} {})",
+                                    rel.display_version,
+                                    tr(lang, "Mo", "MB")
+                                ))
+                                .size(13)
+                                .color(p.text),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center)
                             .wrap(),
                             text(if rel.notes_summary.is_empty() {
-                                "Téléchargement HTTPS sécurisé + vérification SHA-256 + remplacement atomique."
-                                    .to_string()
+                                tr(
+                                    lang,
+                                    "Téléchargement HTTPS sécurisé + vérification SHA-256 + remplacement atomique.",
+                                    "Secure HTTPS download + SHA-256 check + atomic replacement.",
+                                )
+                                .to_string()
                             } else {
                                 rel.notes_summary.clone()
                             })
@@ -2445,13 +2699,17 @@ fn view_update_banner<'a>(app: &'a DfwApp, p: Palette) -> Option<Element<'a, Mes
                         .width(Length::Fill),
                         text_btn(
                             p,
-                            "Installer et redémarrer",
+                            tr(lang, "Installer et redémarrer", "Install & restart"),
                             None,
                             BtnKind::Analyze,
                             BtnSize::Regular,
                             false,
                             Some(Message::SendWorker(WorkerCommand::InstallUpdateAndRestart)),
-                            "Télécharge, vérifie le SHA-256, remplace l'exécutable et relance l'app.",
+                            tr(
+                                lang,
+                                "Télécharge, vérifie le SHA-256, remplace l'exécutable et relance l'app.",
+                                "Downloads, verifies SHA-256, replaces the binary, and restarts.",
+                            ),
                         ),
                     ]
                     .spacing(12)
@@ -2478,7 +2736,8 @@ fn view_update_banner<'a>(app: &'a DfwApp, p: Palette) -> Option<Element<'a, Mes
                     column![
                         row![
                             text(format!(
-                                "Téléchargement de la mise à jour {version} ({:.0}%)",
+                                "{} {version} ({:.0}%)",
+                                tr(lang, "Téléchargement de la mise à jour", "Downloading update"),
                                 pct
                             ))
                             .size(12.5)
@@ -2486,20 +2745,20 @@ fn view_update_banner<'a>(app: &'a DfwApp, p: Palette) -> Option<Element<'a, Mes
                             .width(Length::Fill),
                             text(format!(
                                 "{} / {}",
-                                view_model::format_bytes_fr(*downloaded_bytes),
-                                view_model::format_bytes_fr(*total_bytes)
+                                view_model::format_bytes(*downloaded_bytes, lang),
+                                view_model::format_bytes(*total_bytes, lang)
                             ))
                             .size(11.5)
                             .color(p.text_dim),
                             text_btn(
                                 p,
-                                "Annuler",
+                                tr(lang, "Annuler", "Cancel"),
                                 None,
                                 BtnKind::Outline,
                                 BtnSize::Compact,
                                 false,
                                 Some(Message::SendWorker(WorkerCommand::CancelUpdateDownload)),
-                                "Interrompre le téléchargement de la mise à jour.",
+                                tr(lang, "Interrompre le téléchargement de la mise à jour.", "Cancel the update download."),
                             ),
                         ]
                         .spacing(10)
@@ -2517,7 +2776,9 @@ fn view_update_banner<'a>(app: &'a DfwApp, p: Palette) -> Option<Element<'a, Mes
         UpdateStatus::Applying { version } => Some(
             container(
                 text(format!(
-                    "Application de la mise à jour {version} et redémarrage automatique…"
+                    "{} {version} {}",
+                    tr(lang, "Application de la mise à jour", "Applying update"),
+                    tr(lang, "et redémarrage automatique…", "and restarting automatically…")
                 ))
                 .size(12.5)
                 .color(p.accent),
@@ -2581,11 +2842,16 @@ fn seg_button<'a>(
 // -------- Page 2 : Applications --------
 
 fn view_apps_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
     let header = column![
-        text("Applications").size(19).color(p.text),
-        text("Contrôlez passivement vos applications, la liste à fermer et les protections par jeu.")
-            .size(12.5)
-            .color(p.text_dim),
+        text(tr(lang, "Applications", "Apps")).size(19).color(p.text),
+        text(tr(
+            lang,
+            "Analysez vos applications et gérez les listes globales à fermer et à protéger.",
+            "Analyze active apps and manage global close and protection lists.",
+        ))
+        .size(12.5)
+        .color(p.text_dim),
     ]
     .spacing(2);
 
@@ -2593,47 +2859,24 @@ fn view_apps_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         row![
             seg_button(
                 p,
-                "Analyse".to_string(),
+                tr(lang, "Analyse", "Analyze").to_string(),
                 app.sub_apps == AppsSubTab::Analyze,
                 Message::SelectAppsSub(AppsSubTab::Analyze),
-                "Inspecter les applications en cours et leur consommation RAM / CPU / VRAM.",
+                tr(lang, "Inspecter les applications actives et leur consommation.", "Inspect active apps and resource usage."),
             ),
             seg_button(
                 p,
-                format!("À fermer ({})", app.snap.config.kill_processes.len()),
+                format!("{} ({})", tr(lang, "À fermer", "To close"), app.snap.config.kill_processes.len()),
                 app.sub_apps == AppsSubTab::Kill,
                 Message::SelectAppsSub(AppsSubTab::Kill),
-                "Gérer les applications fermées automatiquement pendant le mode jeu.",
+                tr(lang, "Gérer les applications fermées pendant le mode jeu.", "Manage apps closed during Game Mode."),
             ),
             seg_button(
                 p,
-                format!("Whitelist ({})", app.snap.config.whitelist_processes.len()),
+                format!("{} ({})", tr(lang, "Whitelist", "Whitelist"), app.snap.config.whitelist_processes.len()),
                 app.sub_apps == AppsSubTab::Whitelist,
                 Message::SelectAppsSub(AppsSubTab::Whitelist),
-                "Applications protégées pour tous les jeux (ne seront jamais fermées).",
-            ),
-            seg_button(
-                p,
-                format!(
-                    "Profils & Whitelist ({})",
-                    app.snap
-                        .config
-                        .game_whitelists
-                        .iter()
-                        .map(|g| safety::normalize_process_name(&g.game))
-                        .chain(
-                            app.snap
-                                .config
-                                .game_profiles
-                                .iter()
-                                .map(|g| safety::normalize_process_name(&g.game))
-                        )
-                        .collect::<HashSet<_>>()
-                        .len()
-                ),
-                app.sub_apps == AppsSubTab::GameWhitelist,
-                Message::SelectAppsSub(AppsSubTab::GameWhitelist),
-                "Configurer le profil d'optimisation et les applications protégées pour chaque jeu.",
+                tr(lang, "Applications protégées pour tous les jeux.", "Apps protected for all games."),
             ),
         ]
         .spacing(2)
@@ -2646,42 +2889,42 @@ fn view_apps_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         AppsSubTab::Analyze => view_analyzer(app, p, inner_w),
         AppsSubTab::Kill => view_kill_list(app, p, inner_w),
         AppsSubTab::Whitelist => view_global_whitelist(app, p),
-        AppsSubTab::GameWhitelist => view_game_whitelist(app, p, inner_w),
     };
 
     column![header, subtabs, body].spacing(14).width(Length::Fill).into()
 }
 
 fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
     let filters = container(
         row![
             seg_button(
                 p,
-                "Non ess.".to_string(),
+                tr(lang, "Non ess.", "Non-ess.").to_string(),
                 app.analyzer_filter == AnalyzerFilter::NonEssential,
                 Message::AnalyzerFilterChanged(AnalyzerFilter::NonEssential),
-                "Afficher les applications non essentielles, STK et suivies (même inactives).",
+                tr(lang, "Afficher les applications non essentielles, STK et suivies (même inactives).", "Show non-essential, STK, and tracked apps (even when stopped)."),
             ),
             seg_button(
                 p,
                 "Kill ON".to_string(),
                 app.analyzer_filter == AnalyzerFilter::Armed,
                 Message::AnalyzerFilterChanged(AnalyzerFilter::Armed),
-                "Afficher uniquement les applications actuellement armées à fermer.",
+                tr(lang, "Afficher uniquement les applications actuellement armées à fermer.", "Show only apps currently armed to close."),
             ),
             seg_button(
                 p,
-                "Sans Kill".to_string(),
+                tr(lang, "Sans Kill", "No Kill").to_string(),
                 app.analyzer_filter == AnalyzerFilter::NotArmed,
                 Message::AnalyzerFilterChanged(AnalyzerFilter::NotArmed),
-                "Afficher toutes les applications non protégées qui n'ont pas Kill ON.",
+                tr(lang, "Afficher toutes les applications non protégées qui n'ont pas Kill ON.", "Show unprotected apps without Kill ON."),
             ),
             seg_button(
                 p,
-                "Toutes".to_string(),
+                tr(lang, "Toutes", "All").to_string(),
                 app.analyzer_filter == AnalyzerFilter::All,
                 Message::AnalyzerFilterChanged(AnalyzerFilter::All),
-                "Afficher tous les processus connus et détectés sur la machine.",
+                tr(lang, "Afficher tous les processus connus et détectés sur la machine.", "Show all known and detected processes."),
             ),
         ]
         .spacing(2),
@@ -2691,18 +2934,18 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
 
     let sorts = container(
         row![
-            seg_button(p, "Impact".to_string(), app.analyzer_sort == AnalyzerSort::Impact, Message::AnalyzerSortChanged(AnalyzerSort::Impact), "Trier par score d'impact global (RAM, CPU et VRAM)."),
-            seg_button(p, "RAM".to_string(), app.analyzer_sort == AnalyzerSort::Ram, Message::AnalyzerSortChanged(AnalyzerSort::Ram), "Trier par mémoire RAM utilisée décroissante."),
-            seg_button(p, "CPU".to_string(), app.analyzer_sort == AnalyzerSort::Cpu, Message::AnalyzerSortChanged(AnalyzerSort::Cpu), "Trier par utilisation CPU décroissante."),
-            seg_button(p, "GPU".to_string(), app.analyzer_sort == AnalyzerSort::Gpu, Message::AnalyzerSortChanged(AnalyzerSort::Gpu), "Trier par VRAM et GPU décroissants."),
-            seg_button(p, "Nom".to_string(), app.analyzer_sort == AnalyzerSort::Name, Message::AnalyzerSortChanged(AnalyzerSort::Name), "Trier par ordre alphabétique."),
+            seg_button(p, "Impact".to_string(), app.analyzer_sort == AnalyzerSort::Impact, Message::AnalyzerSortChanged(AnalyzerSort::Impact), tr(lang, "Trier par score d'impact global (RAM, CPU et VRAM).", "Sort by overall impact score (RAM, CPU, and VRAM).")),
+            seg_button(p, "RAM".to_string(), app.analyzer_sort == AnalyzerSort::Ram, Message::AnalyzerSortChanged(AnalyzerSort::Ram), tr(lang, "Trier par mémoire RAM utilisée décroissante.", "Sort by descending RAM usage.")),
+            seg_button(p, "CPU".to_string(), app.analyzer_sort == AnalyzerSort::Cpu, Message::AnalyzerSortChanged(AnalyzerSort::Cpu), tr(lang, "Trier par utilisation CPU décroissante.", "Sort by descending CPU usage.")),
+            seg_button(p, "GPU".to_string(), app.analyzer_sort == AnalyzerSort::Gpu, Message::AnalyzerSortChanged(AnalyzerSort::Gpu), tr(lang, "Trier par VRAM et GPU décroissants.", "Sort by descending VRAM and GPU usage.")),
+            seg_button(p, tr(lang, "Nom", "Name").to_string(), app.analyzer_sort == AnalyzerSort::Name, Message::AnalyzerSortChanged(AnalyzerSort::Name), tr(lang, "Trier par ordre alphabétique.", "Sort alphabetically.")),
         ]
         .spacing(2),
     )
     .padding(3)
     .style(move |_| theme::segmented_wrap(p));
 
-    let search = text_input("Filtrer...", &app.analyzer_search)
+    let search = text_input(tr(lang, "Filtrer...", "Filter..."), &app.analyzer_search)
         .on_input(Message::AnalyzerSearchChanged)
         .padding([6, 10])
         .size(12)
@@ -2713,11 +2956,11 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
         p,
         iced::widget::toggler(app.analyzer_only_running)
             .size(18)
-            .label("Afficher seulement les processus en cours")
+            .label(tr(lang, "Afficher seulement les processus en cours", "Show running processes only"))
             .text_size(11.5)
             .on_toggle(Message::ToggleAnalyzerOnlyRunning)
             .style(theme::toggler_style(p)),
-        "Décoché par défaut : garde toutes les applications STK, vues et configurées visibles même fermées.",
+        tr(lang, "Décoché par défaut : garde toutes les applications STK, vues et configurées visibles même fermées.", "Off by default: keeps all STK, seen, and configured apps visible even when closed."),
         tooltip::Position::Top,
     );
 
@@ -2728,17 +2971,17 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
             search,
             text_btn(
                 p,
-                "Réordonner",
+                tr(lang, "Réordonner", "Re-sort"),
                 None,
                 BtnKind::AnalyzeSoft,
                 BtnSize::Regular,
                 false,
                 Some(Message::ResortAnalyzer),
-                "Réappliquer le tri sélectionné sur la liste figée.",
+                tr(lang, "Réappliquer le tri sélectionné sur la liste figée.", "Re-apply the selected sort order to the frozen list."),
             ),
             text_btn(
                 p,
-                "Armer tous les STK",
+                tr(lang, "Armer tous les STK", "Arm all STK"),
                 Some(&app.icons.bolt),
                 BtnKind::Kill,
                 BtnSize::Regular,
@@ -2746,7 +2989,7 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
                 Some(Message::SendWorker(WorkerCommand::ArmAllStk {
                     skip_voice_and_overlays: true,
                 })),
-                "Active automatiquement tous les processus Safe To Kill (hors Whitelist, Discord, Spotify et overlays).",
+                tr(lang, "Active automatiquement tous les processus Safe To Kill (hors Whitelist, Discord, Spotify et overlays).", "Automatically arms all Safe To Kill processes (excluding Whitelist, Discord, Spotify, and overlays)."),
             ),
         ]
         .spacing(8)
@@ -2790,7 +3033,7 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
         };
         let sub = format!("{} · {}", a.app_role, a.name);
         let vram_str = if a.vram_mb > 0 {
-            format!("{} Mo VRAM", a.vram_mb)
+            format!("{} {} VRAM", a.vram_mb, tr(lang, "Mo", "MB"))
         } else {
             "—".to_string()
         };
@@ -2799,7 +3042,7 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
             if matches!(a.status, AppStopStatus::Whitelisted) {
                 actions = actions.push(text_btn(
                     p,
-                    "Retirer WL",
+                    tr(lang, "Retirer WL", "Remove WL"),
                     None,
                     BtnKind::ProtectActive,
                     BtnSize::Compact,
@@ -2807,7 +3050,7 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
                     Some(Message::SendWorker(WorkerCommand::RemoveFromWhitelist {
                         name: a.name.clone(),
                     })),
-                    "Retirer cette application de la whitelist globale.",
+                    tr(lang, "Retirer cette application de la whitelist globale.", "Remove this app from the global whitelist."),
                 ));
             } else {
                 let kill_on = matches!(a.status, AppStopStatus::KillEnabled);
@@ -2828,9 +3071,9 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
                             category: a.suggested_category,
                         })),
                         if kill_on {
-                            "Désactiver la fermeture automatique de cette application."
+                            tr(lang, "Désactiver la fermeture automatique de cette application.", "Disable auto-closing for this app.")
                         } else {
-                            "Ajouter ou activer la fermeture de cette application pendant le mode jeu."
+                            tr(lang, "Ajouter ou activer la fermeture de cette application pendant le mode jeu.", "Add or enable closing this app during Game Mode.")
                         },
                     ))
                     .push(text_btn(
@@ -2843,14 +3086,14 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
                         Some(Message::SendWorker(WorkerCommand::AddToWhitelist {
                             name: a.name.clone(),
                         })),
-                        "Protéger cette application dans la whitelist globale (ne jamais fermer).",
+                        tr(lang, "Protéger cette application dans la whitelist globale (ne jamais fermer).", "Protect this app in the global whitelist (never close)."),
                     ));
             }
         }
 
         let mut badges_row = row![
             text(title).size(12.5).color(p.text),
-            widgets::pill_badge(p, a.status.short_label().to_string(), tone, false),
+            widgets::pill_badge(p, a.status.short_label_lang(lang).to_string(), tone, false),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
@@ -2878,7 +3121,7 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
 
         let metrics_row: Element<'a, Message> = if a.running {
             row![
-                text(format!("{} Mo", a.ram_mb)).size(11.5).color(p.text),
+                text(format!("{} {}", a.ram_mb, tr(lang, "Mo", "MB"))).size(11.5).color(p.text),
                 text(format!("{:.1}% CPU", a.cpu_percent))
                     .size(11.5)
                     .color(p.text_dim),
@@ -2888,7 +3131,7 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
             .align_y(Alignment::Center)
             .into()
         } else {
-            widgets::pill_badge(p, "Inactif".to_string(), Tone::Neutral, false)
+            widgets::pill_badge(p, tr(lang, "Inactif", "Idle").to_string(), Tone::Neutral, false)
         };
 
         let line: Element<'a, Message> = if inner_w >= 760.0 {
@@ -2920,9 +3163,9 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
         widgets::empty_state(
             p,
             if q.is_empty() {
-                "Aucune application à afficher pour ce filtre.".to_string()
+                tr(lang, "Aucune application à afficher pour ce filtre.", "No apps to display for this filter.").to_string()
             } else {
-                "Aucune application ne correspond à la recherche.".to_string()
+                tr(lang, "Aucune application ne correspond à la recherche.", "No app matches your search.").to_string()
             },
         )
     } else {
@@ -2937,6 +3180,7 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
 }
 
 fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
     let rules = &app.cached_kill_rules;
     let excl_count = rules
         .iter()
@@ -2947,24 +3191,24 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         row![
             seg_button(
                 p,
-                "Toutes".to_string(),
+                tr(lang, "Toutes", "All").to_string(),
                 app.kill_filter == KillListFilter::All,
                 Message::KillFilterChanged(KillListFilter::All),
-                "Afficher toutes les règles de la liste À fermer.",
+                tr(lang, "Afficher toutes les règles de la liste À fermer.", "Show all rules in the close list."),
             ),
             seg_button(
                 p,
                 "Kill ON".to_string(),
                 app.kill_filter == KillListFilter::Armed,
                 Message::KillFilterChanged(KillListFilter::Armed),
-                "Afficher uniquement les applications armées à fermer.",
+                tr(lang, "Afficher uniquement les applications armées à fermer.", "Show only apps armed to close."),
             ),
             seg_button(
                 p,
-                format!("Ne pas relancer ({excl_count})"),
+                format!("{} ({excl_count})", tr(lang, "Ne pas relancer", "Do not relaunch")),
                 app.kill_filter == KillListFilter::ExcludedRelaunch,
                 Message::KillFilterChanged(KillListFilter::ExcludedRelaunch),
-                "Afficher uniquement les applications exclues de la relance automatique.",
+                tr(lang, "Afficher uniquement les applications exclues de la relance automatique.", "Show only apps excluded from auto-relaunch."),
             ),
         ]
         .spacing(2),
@@ -2978,26 +3222,26 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 p,
                 iced::widget::toggler(app.snap.config.relaunch_all_closed_apps)
                     .size(20)
-                    .label("Relancer le snapshot auto")
+                    .label(tr(lang, "Relancer le snapshot auto", "Auto-relaunch snapshot"))
                     .on_toggle(|_| Message::SendWorker(WorkerCommand::ToggleAutoRelaunchAll))
                     .style(theme::toggler_style(p)),
-                "Quand activé, tout ce qui était lancé avant le mode jeu (premier plan ou arrière-plan) est relancé à la fin sauf « Ne pas relancer ».",
+                tr(lang, "Quand activé, tout ce qui était lancé avant le mode jeu (premier plan ou arrière-plan) est relancé à la fin sauf « Ne pas relancer ».", "When enabled, everything running before Game Mode is relaunched at the end except items marked 'Do not relaunch'."),
                 tooltip::Position::Top,
             ),
             kill_filters,
             text_btn(
                 p,
-                "Tout relancer",
+                tr(lang, "Tout relancer", "Relaunch all"),
                 Some(&app.icons.check),
                 BtnKind::Restore,
                 BtnSize::Regular,
                 false,
                 Some(Message::SendWorker(WorkerCommand::SetAllRelaunch(true))),
-                "Vide la liste « Ne pas relancer » pour tout relancer automatiquement.",
+                tr(lang, "Vide la liste « Ne pas relancer » pour tout relancer automatiquement.", "Clears the 'Do not relaunch' list so everything relaunches automatically."),
             ),
             text_btn(
                 p,
-                "Armer tous les STK",
+                tr(lang, "Armer tous les STK", "Arm all STK"),
                 Some(&app.icons.bolt),
                 BtnKind::Kill,
                 BtnSize::Regular,
@@ -3005,9 +3249,9 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 Some(Message::SendWorker(WorkerCommand::ArmAllStk {
                     skip_voice_and_overlays: true,
                 })),
-                "Active automatiquement tous les processus Safe To Kill (hors Whitelist, Discord, Spotify et overlays).",
+                tr(lang, "Active automatiquement tous les processus Safe To Kill (hors Whitelist, Discord, Spotify et overlays).", "Automatically arms all Safe To Kill processes (excluding Whitelist, Discord, Spotify, and overlays)."),
             ),
-            text_input("Rechercher une app...", &app.kill_search)
+            text_input(tr(lang, "Rechercher une app...", "Search an app..."), &app.kill_search)
                 .on_input(Message::KillSearchChanged)
                 .padding([6, 10])
                 .size(12)
@@ -3021,11 +3265,11 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
             p,
             iced::widget::toggler(app.kill_only_running)
                 .size(18)
-                .label("Afficher seulement les applications en cours")
+                .label(tr(lang, "Afficher seulement les applications en cours", "Show running apps only"))
                 .text_size(11.5)
                 .on_toggle(Message::ToggleKillOnlyRunning)
                 .style(theme::toggler_style(p)),
-            "Décoché par défaut : conserve toutes vos règles visibles même fermées.",
+            tr(lang, "Décoché par défaut : conserve toutes vos règles visibles même fermées.", "Off by default: keeps all rules visible even when closed."),
             tooltip::Position::Top,
         ),
     ]
@@ -3061,18 +3305,24 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
             )
             .style(theme::toggler_style(p));
         let sub = if let Some(reason) = r.denied_reason {
-            format!("{} · Protégé : {reason}", r.name)
+            format!("{} · {} : {reason}", r.name, tr(lang, "Protégé", "Protected"))
         } else if r.whitelisted {
-            format!("{} · Dans la whitelist globale", r.name)
+            format!("{} · {}", r.name, tr(lang, "Dans la whitelist globale", "In global whitelist"))
         } else if r.running {
             let v = if r.vram_mb > 0 {
-                format!(" · {} Mo VRAM", r.vram_mb)
+                format!(" · {} {} VRAM", r.vram_mb, tr(lang, "Mo", "MB"))
             } else {
                 String::new()
             };
-            format!("{} · En cours · {} Mo RAM{v}", r.name, r.ram_mb)
+            format!(
+                "{} · {} · {} {} RAM{v}",
+                r.name,
+                tr(lang, "En cours", "Running"),
+                r.ram_mb,
+                tr(lang, "Mo", "MB")
+            )
         } else {
-            format!("{} · Inactif", r.name)
+            format!("{} · {}", r.name, tr(lang, "Inactif", "Idle"))
         };
         let cat = match r.category {
             ResourceCategory::Ram => "RAM",
@@ -3082,28 +3332,28 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         let rel_el: Element<'a, Message> = if r.non_relaunchable {
             widgets::pill_badge(p, "Helper / OS".to_string(), Tone::Neutral, false)
         } else if !app.snap.config.relaunch_all_closed_apps {
-            widgets::pill_badge(p, "Relance OFF".to_string(), Tone::Neutral, false)
+            widgets::pill_badge(p, tr(lang, "Relance OFF", "Relaunch OFF").to_string(), Tone::Neutral, false)
         } else if r.relaunch_excluded {
             text_btn(
                 p,
-                "Exclu relance",
+                tr(lang, "Exclu relance", "Relaunch off"),
                 None,
                 BtnKind::CleanSoft,
                 BtnSize::Compact,
                 false,
                 Some(Message::SendWorker(WorkerCommand::ToggleRelaunch(r.idx))),
-                "Cette app est exclue de la relance. Cliquer pour la relancer automatiquement si ouverte avant le mode jeu.",
+                tr(lang, "Cette app est exclue de la relance. Cliquer pour la relancer automatiquement si ouverte avant le mode jeu.", "Excluded from relaunch. Click to auto-relaunch if it was running before Game Mode."),
             )
         } else {
             text_btn(
                 p,
-                "Ne pas relancer",
+                tr(lang, "Ne pas relancer", "Do not relaunch"),
                 None,
                 BtnKind::Outline,
                 BtnSize::Compact,
                 false,
                 Some(Message::SendWorker(WorkerCommand::ToggleRelaunch(r.idx))),
-                "Par défaut tout ce qui était ouvert est relancé. Cliquer pour ne PAS relancer cette app.",
+                tr(lang, "Par défaut tout ce qui était ouvert est relancé. Cliquer pour ne PAS relancer cette app.", "By default everything running is relaunched. Click to skip relaunching this app."),
             )
         };
 
@@ -3119,7 +3369,7 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 widgets::pill_badge(p, "STK".to_string(), Tone::Success, false),
                 format!(
                     "Safe To Kill : {}",
-                    r.stk_reason.unwrap_or("Sans risque à fermer en jeu.")
+                    r.stk_reason.unwrap_or(tr(lang, "Sans risque à fermer en jeu.", "Safe to close while playing."))
                 ),
                 tooltip::Position::Top,
             ));
@@ -3148,7 +3398,11 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         let mut actions = row![
             text_btn(
                 p,
-                if r.force_kill { "Force" } else { "Doux" },
+                if r.force_kill {
+                    tr(lang, "Force", "Force")
+                } else {
+                    tr(lang, "Doux", "Soft")
+                },
                 None,
                 if r.force_kill {
                     BtnKind::Kill
@@ -3159,9 +3413,9 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 false,
                 Some(Message::SendWorker(WorkerCommand::ToggleForceKill(r.idx))),
                 if r.force_kill {
-                    "Mode forcé actif : passer en fermeture douce (WM_CLOSE)."
+                    tr(lang, "Mode forcé actif : passer en fermeture douce (WM_CLOSE).", "Force kill active: switch to graceful close (WM_CLOSE).")
                 } else {
-                    "Mode doux actif : passer en arrêt forcé si l'application refuse de se fermer."
+                    tr(lang, "Mode doux actif : passer en arrêt forcé si l'application refuse de se fermer.", "Graceful close active: switch to force kill if the app refuses to exit.")
                 },
             ),
             rel_el,
@@ -3171,7 +3425,7 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         if !r.non_relaunchable {
             actions = actions.push(text_btn(
                 p,
-                "Tester",
+                tr(lang, "Tester", "Test"),
                 None,
                 BtnKind::Restore,
                 BtnSize::Compact,
@@ -3179,7 +3433,7 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 Some(Message::SendWorker(WorkerCommand::TestRelaunch(
                     r.name.clone(),
                 ))),
-                "Vérifie sans fermer l'application que sa cible de relance (exe / AUMID / Squirrel / App Paths) est valide.",
+                tr(lang, "Vérifie sans fermer l'application que sa cible de relance est valide.", "Checks without closing the app that its relaunch target is valid."),
             ));
         }
         let actions = actions
@@ -3196,9 +3450,9 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 false,
                 Some(Message::SendWorker(wl_cmd)),
                 if r.whitelisted {
-                    "Retirer cette application de la whitelist globale."
+                    tr(lang, "Retirer cette application de la whitelist globale.", "Remove this app from the global whitelist.")
                 } else {
-                    "Protéger cette application dans la whitelist globale (ne jamais fermer)."
+                    tr(lang, "Protéger cette application dans la whitelist globale (ne jamais fermer).", "Protect this app in the global whitelist (never close).")
                 },
             ))
             .push(icon_square_btn(
@@ -3208,7 +3462,7 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 true,
                 BtnKind::Kill,
                 Some(Message::SendWorker(WorkerCommand::RemoveKillProcess(r.idx))),
-                "Supprimer cette règle de la liste À fermer.",
+                tr(lang, "Supprimer cette règle de la liste À fermer.", "Remove this rule from the close list."),
                 tooltip::Position::Top,
             ))
             .wrap();
@@ -3231,7 +3485,12 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
     let body: Element<'a, Message> = if count == 0 {
         widgets::empty_state(
             p,
-            "Aucune règle trouvée. Ajoutez des apps depuis l'onglet « Analyse ».".to_string(),
+            tr(
+                lang,
+                "Aucune règle trouvée. Ajoutez des apps depuis l'onglet « Analyse ».",
+                "No rule found. Add apps from the 'Analyze' tab.",
+            )
+            .to_string(),
         )
     } else {
         list.into()
@@ -3245,36 +3504,48 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
 }
 
 fn view_global_whitelist<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let lang = app.lang();
     let banner = widgets::alert_banner(
         p,
         &app.icons.shield,
-        "Windows, Defender, pilotes GPU, launchers de jeux, anti-cheats (Vanguard, EAC, BattlEye…) et DFWOptimizer sont toujours protégés automatiquement.".to_string(),
+        tr(
+            lang,
+            "Windows, Defender, pilotes GPU, launchers de jeux, anti-cheats (Vanguard, EAC, BattlEye…) et DFWOptimizer sont toujours protégés automatiquement.",
+            "Windows, Defender, GPU drivers, game launchers, anti-cheats (Vanguard, EAC, BattlEye…), and DFWOptimizer are always protected automatically.",
+        )
+        .to_string(),
         Tone::Neutral,
     );
     let form = row![
-        text_input("Ajouter un processus à protéger (ex: obs64.exe)", &app.new_global_wl)
-            .on_input(Message::NewGlobalWlChanged)
-            .on_submit(Message::SubmitGlobalWl)
-            .padding([7, 11])
-            .size(12.5)
-            .width(Length::Fill)
-            .style(theme::text_input_style(p)),
+        text_input(
+            tr(lang, "Ajouter un processus à protéger (ex: obs64.exe)", "Add a process to protect (e.g. obs64.exe)"),
+            &app.new_global_wl,
+        )
+        .on_input(Message::NewGlobalWlChanged)
+        .on_submit(Message::SubmitGlobalWl)
+        .padding([7, 11])
+        .size(12.5)
+        .width(Length::Fill)
+        .style(theme::text_input_style(p)),
         text_btn(
             p,
-            "Ajouter",
+            tr(lang, "Ajouter", "Add"),
             Some(&app.icons.plus),
             BtnKind::ProtectActive,
             BtnSize::Regular,
             false,
             Some(Message::SubmitGlobalWl),
-            "Ajouter le processus saisi à la whitelist globale.",
+            tr(lang, "Ajouter le processus saisi à la whitelist globale.", "Add the entered process to the global whitelist."),
         ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
     let list_el: Element<'a, Message> = if app.snap.config.whitelist_processes.is_empty() {
-        widgets::empty_state(p, "Aucune application dans votre whitelist globale.".to_string())
+        widgets::empty_state(
+            p,
+            tr(lang, "Aucune application dans votre whitelist globale.", "No app in your global whitelist.").to_string(),
+        )
     } else {
         let mut col = column![].spacing(6).width(Length::Fill);
         for name in &app.snap.config.whitelist_processes {
@@ -3291,7 +3562,7 @@ fn view_global_whitelist<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message
                         .width(Length::Fill),
                         text_btn(
                             p,
-                            "Retirer",
+                            tr(lang, "Retirer", "Remove"),
                             None,
                             BtnKind::Kill,
                             BtnSize::Compact,
@@ -3299,7 +3570,7 @@ fn view_global_whitelist<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message
                             Some(Message::SendWorker(WorkerCommand::RemoveFromWhitelist {
                                 name: name.clone(),
                             })),
-                            "Retirer cette application de la whitelist globale.",
+                            tr(lang, "Retirer cette application de la whitelist globale.", "Remove this app from the global whitelist."),
                         ),
                     ]
                     .spacing(10)
@@ -3324,129 +3595,222 @@ fn view_global_whitelist<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message
     .into()
 }
 
+fn view_games_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
+    let header = row![
+        column![
+            text(tr(lang, "Mes Jeux", "My Games")).size(19).color(p.text),
+            text(tr(
+                lang,
+                "Profils par jeu, applications à protéger et applications à fermer uniquement pour un jeu.",
+                "Per-game profiles, apps to protect, and apps to close only for a specific game.",
+            ))
+            .size(12.5)
+            .color(p.text_dim),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        text_btn(
+            p,
+            if app.snap.games_scanning {
+                tr(lang, "Scan…", "Scanning…")
+            } else {
+                tr(lang, "Actualiser", "Refresh")
+            },
+            Some(&app.icons.search),
+            BtnKind::AnalyzeSoft,
+            BtnSize::Regular,
+            false,
+            (!app.snap.games_scanning)
+                .then_some(Message::SendWorker(WorkerCommand::ScanInstalledGames)),
+            tr(
+                lang,
+                "Rescanner les jeux installés (Steam, Epic, Riot, Minecraft, Roblox, Xbox…).",
+                "Rescan installed games (Steam, Epic, Riot, Minecraft, Roblox, Xbox…).",
+            ),
+        ),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let body = view_game_whitelist(app, p, inner_w);
+    column![header, body].spacing(14).width(Length::Fill).into()
+}
+
 fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
     let games = &app.cached_games;
     let selected = app.current_selected_game_ref();
+    let gq = app.games_search.trim().to_ascii_lowercase();
 
     let mut game_rows = column![].spacing(6).width(Length::Fill);
-    if games.is_empty() {
+    let mut shown_games = 0usize;
+    for g in games {
+        if !gq.is_empty()
+            && !g.label.to_ascii_lowercase().contains(&gq)
+            && !g.name.to_ascii_lowercase().contains(&gq)
+            && !g.source.to_ascii_lowercase().contains(&gq)
+        {
+            continue;
+        }
+        shown_games += 1;
+        let wl_count = app
+            .snap
+            .config
+            .game_whitelists
+            .iter()
+            .find(|e| safety::normalize_process_name(&e.game) == g.norm)
+            .map(|e| e.processes.len())
+            .unwrap_or(0);
+        let prof_opt = app.snap.config.find_game_profile(&g.name);
+        let kill_count = prof_opt
+            .map(|pr| pr.extra_kill_processes.len())
+            .unwrap_or(0);
+        let has_profile = prof_opt.map(|pr| !pr.is_empty()).unwrap_or(false);
+        let detected = app
+            .snap
+            .detected_game_process
+            .as_deref()
+            .map(|d| safety::normalize_process_name(d) == g.norm)
+            .unwrap_or(false);
+        let active = selected.as_ref().map(|s| s.norm == g.norm).unwrap_or(false);
+        let icon_handle = app.game_icons.get(&g.norm).and_then(Option::as_ref);
+
+        let mut badges = row![
+            widgets::pill_badge(p, g.source.to_string(), Tone::Neutral, false),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        if has_profile {
+            badges = badges.push(widgets::pill_badge(
+                p,
+                tr(lang, "Profil", "Profile").to_string(),
+                Tone::Analyze,
+                false,
+            ));
+        }
+        if wl_count > 0 {
+            badges = badges.push(widgets::pill_badge(
+                p,
+                format!("WL {wl_count}"),
+                Tone::Protect,
+                false,
+            ));
+        }
+        if kill_count > 0 {
+            badges = badges.push(widgets::pill_badge(
+                p,
+                format!("Kill {kill_count}"),
+                Tone::Danger,
+                false,
+            ));
+        }
+        if detected {
+            badges = badges.push(widgets::pill_badge(
+                p,
+                tr(lang, "En cours", "Running").to_string(),
+                Tone::Success,
+                false,
+            ));
+        }
+
+        let item_row = row![
+            widgets::game_icon_tile(icon_handle, &g.name, &g.label, 32.0),
+            column![
+                text(g.label.clone()).size(12.5).color(p.text),
+                badges.wrap(),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+        ]
+        .spacing(9)
+        .align_y(Alignment::Center);
+
+        let sel_btn = with_tooltip(
+            p,
+            button(item_row)
+                .width(Length::Fill)
+                .padding([6, 8])
+                .on_press(Message::SelectGameWl(g.name.clone()))
+                .style(theme::btn_ghost(p)),
+            format!("{} ({})", g.label, g.name),
+            tooltip::Position::Right,
+        );
+        let rm_btn = icon_square_btn(
+            p,
+            widgets::icon(&app.icons.x, 12.0, p.text_dim),
+            24.0,
+            true,
+            BtnKind::Ghost,
+            Some(Message::RemoveDetectedGame(g.name.clone())),
+            tr(lang, "Retirer de la liste.", "Remove from list."),
+            tooltip::Position::Top,
+        );
+
+        game_rows = game_rows.push(
+            container(row![sel_btn, rm_btn].spacing(2).align_y(Alignment::Center))
+                .padding([2, 4])
+                .width(Length::Fill)
+                .style(move |_| theme::list_row(p, active, false)),
+        );
+    }
+    if shown_games == 0 {
         game_rows = game_rows.push(widgets::empty_state(
             p,
-            "Aucun jeu détecté.\nLancez un jeu ou ajoutez son .exe ci-dessous.".to_string(),
+            if app.snap.games_scanning {
+                tr(lang, "Recherche des jeux installés…", "Scanning installed games…").to_string()
+            } else {
+                tr(
+                    lang,
+                    "Aucun jeu trouvé. Cliquez sur Actualiser ou ajoutez un .exe ci-dessous.",
+                    "No games found. Click Refresh or add an .exe below.",
+                )
+                .to_string()
+            },
         ));
-    } else {
-        for g in games {
-            let count = app
-                .snap
-                .config
-                .game_whitelists
-                .iter()
-                .find(|e| safety::normalize_process_name(&e.game) == g.norm)
-                .map(|e| e.processes.len())
-                .unwrap_or(0);
-            let detected = app
-                .snap
-                .detected_game_process
-                .as_deref()
-                .map(|d| safety::normalize_process_name(d) == g.norm)
-                .unwrap_or(false);
-            let active = selected.as_ref().map(|s| s.norm == g.norm).unwrap_or(false);
-
-            let mut item_row = row![
-                widgets::avatar_tile(&g.name, &g.label, 28.0),
-                column![
-                    text(g.label.clone()).size(12.5).color(p.text),
-                    text(format!(
-                        "{}{}",
-                        g.name,
-                        if detected { " · détecté" } else { "" }
-                    ))
-                    .size(10.5)
-                    .font(FONT_MONO)
-                    .color(p.text_dim),
-                ]
-                .spacing(1)
-                .width(Length::Fill),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-            let has_profile = app
-                .snap
-                .config
-                .find_game_profile(&g.name)
-                .map(|prof| !prof.is_empty())
-                .unwrap_or(false);
-            if has_profile {
-                item_row = item_row.push(widgets::pill_badge(
-                    p,
-                    "Profil".to_string(),
-                    Tone::Analyze,
-                    false,
-                ));
-            }
-            if count > 0 {
-                item_row = item_row.push(widgets::pill_badge(
-                    p,
-                    count.to_string(),
-                    Tone::Accent,
-                    false,
-                ));
-            }
-            let sel_btn = with_tooltip(
-                p,
-                button(item_row)
-                    .width(Length::Fill)
-                    .padding([6, 8])
-                    .on_press(Message::SelectGameWl(g.name.clone()))
-                    .style(theme::btn_ghost(p)),
-                format!("Afficher et modifier la whitelist pour « {} ».", g.label),
-                tooltip::Position::Right,
-            );
-            let rm_btn = icon_square_btn(
-                p,
-                widgets::icon(&app.icons.x, 12.0, p.text_dim),
-                26.0,
-                true,
-                BtnKind::Ghost,
-                Some(Message::RemoveDetectedGame(g.name.clone())),
-                format!("Retirer « {} » de l'historique des jeux.", g.label),
-                tooltip::Position::Top,
-            );
-
-            game_rows = game_rows.push(
-                container(row![sel_btn, rm_btn].spacing(4).align_y(Alignment::Center))
-                    .padding([2, 4])
-                    .width(Length::Fill)
-                    .style(move |_| theme::list_row(p, active, false)),
-            );
-        }
     }
 
     let left_panel = container(
         column![
-            text("Jeux").size(14).color(p.text),
-            text("Les launchers de jeux (Steam, Riot Client, Epic, Battle.net…) sont exclus automatiquement.")
-                .size(11.5)
-                .color(p.text_dim),
-            game_rows,
+            row![
+                text(tr(lang, "Bibliothèque", "Library")).size(14).color(p.text).width(Length::Fill),
+                widgets::pill_badge(p, shown_games.to_string(), Tone::Neutral, false),
+            ]
+            .align_y(Alignment::Center),
+            text_input(
+                tr(lang, "Chercher un jeu…", "Search games…"),
+                &app.games_search,
+            )
+            .on_input(Message::GamesSearchChanged)
+            .padding([6, 9])
+            .size(12)
+            .width(Length::Fill)
+            .style(theme::text_input_style(p)),
+            scrollable(game_rows)
+                .height(Length::Fixed(420.0))
+                .width(Length::Fill)
+                .style(theme::scrollable_style(p)),
             widgets::hairline_h(p),
             row![
-                text_input("Ajouter un jeu (ex: monjeu.exe)", &app.new_wl_game)
-                    .on_input(Message::NewWlGameChanged)
-                    .on_submit(Message::SubmitNewWlGame)
-                    .padding([6, 9])
-                    .size(12)
-                    .width(Length::Fill)
-                    .style(theme::text_input_style(p)),
+                text_input(
+                    tr(lang, "Ajouter (ex: jeu.exe)", "Add (e.g. game.exe)"),
+                    &app.new_wl_game,
+                )
+                .on_input(Message::NewWlGameChanged)
+                .on_submit(Message::SubmitNewWlGame)
+                .padding([6, 9])
+                .size(12)
+                .width(Length::Fill)
+                .style(theme::text_input_style(p)),
                 text_btn(
                     p,
-                    "Jeu",
+                    tr(lang, "Jeu", "Game"),
                     Some(&app.icons.plus),
                     BtnKind::Secondary,
                     BtnSize::Regular,
                     false,
                     Some(Message::SubmitNewWlGame),
-                    "Ajouter ce processus de jeu (les launchers sont refusés automatiquement).",
+                    tr(lang, "Ajouter un jeu manuellement.", "Manually add a game executable."),
                 ),
             ]
             .spacing(6)
@@ -3456,7 +3820,7 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
     )
     .padding(14)
     .width(if inner_w >= 860.0 {
-        Length::Fixed(288.0)
+        Length::Fixed(308.0)
     } else {
         Length::Fill
     })
@@ -3465,15 +3829,21 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
     let right_panel: Element<'a, Message> = match selected {
         None => container(widgets::empty_state(
             p,
-            "Sélectionnez ou ajoutez un jeu (.exe) pour configurer son profil et ses applications protégées.".to_string(),
+            tr(
+                lang,
+                "Sélectionnez un jeu pour configurer son profil, ses apps protégées et ses apps à fermer.",
+                "Select a game to configure its profile, protected apps, and apps to close.",
+            )
+            .to_string(),
         ))
         .padding(16)
         .width(Length::Fill)
         .style(move |_| theme::card(p))
         .into(),
         Some(sel) => {
+            let sel_icon = app.game_icons.get(&sel.norm).and_then(Option::as_ref);
             let protectable = &app.cached_protectable;
-            let existing: HashSet<String> = app
+            let wl_set: HashSet<String> = app
                 .snap
                 .config
                 .game_whitelists
@@ -3482,18 +3852,183 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
                 .map(|e| {
                     e.processes
                         .iter()
-                        .map(|p| safety::normalize_process_name(p))
+                        .map(|pr| safety::normalize_process_name(pr))
                         .collect()
                 })
                 .unwrap_or_default();
+
+            let current_profile = app
+                .snap
+                .config
+                .find_game_profile(&sel.name)
+                .cloned()
+                .unwrap_or_else(|| GameProfile::empty_for(sel.name.clone()));
+            let kill_set: HashSet<String> = current_profile
+                .extra_kill_processes
+                .iter()
+                .map(|pr| safety::normalize_process_name(pr))
+                .collect();
+            let has_custom_profile = !current_profile.is_empty();
+
+            let g_power = sel.name.clone();
+            let g_ram = sel.name.clone();
+            let g_net = sel.name.clone();
+            let g_dns = sel.name.clone();
+            let g_route = sel.name.clone();
+            let g_reset = sel.name.clone();
+
+            let tri_seg = |label: &'static str,
+                           cur: Option<bool>,
+                           make_msg: Box<dyn Fn(Option<bool>) -> Message>|
+             -> Element<'a, Message> {
+                row![
+                    text(label).size(11.5).color(p.text_dim).width(Length::Fixed(148.0)),
+                    container(
+                        row![
+                            seg_button(p, tr(lang, "Défaut", "Default").to_string(), cur.is_none(), make_msg(None), tr(lang, "Utiliser le réglage global.", "Use global setting.")),
+                            seg_button(p, "ON".to_string(), cur == Some(true), make_msg(Some(true)), tr(lang, "Forcer ON pour ce jeu.", "Force ON for this game.")),
+                            seg_button(p, "OFF".to_string(), cur == Some(false), make_msg(Some(false)), tr(lang, "Forcer OFF pour ce jeu.", "Force OFF for this game.")),
+                        ]
+                        .spacing(2),
+                    )
+                    .padding(2)
+                    .style(move |_| theme::segmented_wrap(p)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+            };
+
+            let dns_seg = container(
+                row![
+                    seg_button(p, tr(lang, "Défaut", "Default").to_string(), current_profile.dns_preset.is_none(), Message::UpdateGameProfileDns(g_dns.clone(), None), tr(lang, "DNS global.", "Global DNS.")),
+                    seg_button(p, tr(lang, "Système", "System").to_string(), current_profile.dns_preset == Some(DnsPreset::System), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::System)), "Windows DNS"),
+                    seg_button(p, "1.1.1.1".to_string(), current_profile.dns_preset == Some(DnsPreset::Cloudflare), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::Cloudflare)), "Cloudflare"),
+                    seg_button(p, "8.8.8.8".to_string(), current_profile.dns_preset == Some(DnsPreset::Google), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::Google)), "Google"),
+                    seg_button(p, "9.9.9.9".to_string(), current_profile.dns_preset == Some(DnsPreset::Quad9), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::Quad9)), "Quad9"),
+                ]
+                .spacing(2)
+                .wrap(),
+            )
+            .padding(2)
+            .style(move |_| theme::segmented_wrap(p));
+
+            let route_seg = container(
+                row![
+                    seg_button(p, tr(lang, "Défaut", "Default").to_string(), current_profile.routing_mode.is_none(), Message::UpdateGameProfileRouting(g_route.clone(), None), tr(lang, "Routage global.", "Global routing.")),
+                    seg_button(p, "OFF".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::Off), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::Off)), "OFF"),
+                    seg_button(p, "Split".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::SplitRoute), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::SplitRoute)), "Split Route"),
+                    seg_button(p, "Wi-Fi".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::WifiOnly), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::WifiOnly)), "Wi-Fi"),
+                    seg_button(p, "Eth/USB".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::EthernetOnly), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::EthernetOnly)), "Eth/USB"),
+                ]
+                .spacing(2)
+                .wrap(),
+            )
+            .padding(2)
+            .style(move |_| theme::segmented_wrap(p));
+
+            let mut prof_header = row![
+                widgets::game_icon_tile(sel_icon, &sel.name, &sel.label, 36.0),
+                column![
+                    row![
+                        text(sel.label.clone()).size(15).color(p.text),
+                        widgets::pill_badge(p, sel.source.to_string(), Tone::Neutral, false),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(sel.name.clone()).size(11).font(FONT_MONO).color(p.text_dim),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            if has_custom_profile {
+                prof_header = prof_header
+                    .push(widgets::pill_badge(
+                        p,
+                        tr(lang, "Personnalisé", "Custom").to_string(),
+                        Tone::Analyze,
+                        false,
+                    ))
+                    .push(text_btn(
+                        p,
+                        tr(lang, "Réinitialiser", "Reset"),
+                        None,
+                        BtnKind::Ghost,
+                        BtnSize::Compact,
+                        false,
+                        Some(Message::ResetGameProfile(g_reset)),
+                        tr(lang, "Revenir aux réglages globaux pour ce jeu.", "Reset this game profile to global defaults."),
+                    ));
+            }
+
+            let profile_section = column![
+                prof_header,
+                tri_seg(
+                    tr(lang, "Plan d'alimentation", "Power plan"),
+                    current_profile.manage_power_plan,
+                    Box::new(move |v| Message::UpdateGameProfilePower(g_power.clone(), v)),
+                ),
+                tri_seg(
+                    tr(lang, "Purge RAM au lancement", "Clean RAM on start"),
+                    current_profile.clean_ram_on_start,
+                    Box::new(move |v| Message::UpdateGameProfileRam(g_ram.clone(), v)),
+                ),
+                tri_seg(
+                    tr(lang, "Optimisation réseau", "Network optimization"),
+                    current_profile.optimize_network,
+                    Box::new(move |v| Message::UpdateGameProfileNet(g_net.clone(), v)),
+                ),
+                row![
+                    text("DNS").size(11.5).color(p.text_dim).width(Length::Fixed(148.0)),
+                    dns_seg,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text(tr(lang, "Routage", "Routing")).size(11.5).color(p.text_dim).width(Length::Fixed(148.0)),
+                    route_seg,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8);
+
+            let mode_is_protect = app.games_apps_mode == GamesAppsMode::Protect;
+            let active_set = if mode_is_protect { &wl_set } else { &kill_set };
+
+            let mode_switch = container(
+                row![
+                    seg_button(
+                        p,
+                        format!("{} ({})", tr(lang, "Protéger pour ce jeu", "Protect for this game"), wl_set.len()),
+                        mode_is_protect,
+                        Message::GamesAppsModeChanged(GamesAppsMode::Protect),
+                        tr(lang, "Applications à garder ouvertes pendant ce jeu.", "Apps kept open while this game runs."),
+                    ),
+                    seg_button(
+                        p,
+                        format!("{} ({})", tr(lang, "Fermer pour ce jeu", "Close for this game"), kill_set.len()),
+                        !mode_is_protect,
+                        Message::GamesAppsModeChanged(GamesAppsMode::Kill),
+                        tr(lang, "Applications à fermer uniquement pendant ce jeu (prime sur la whitelist globale).", "Apps closed only for this game (overrides global whitelist)."),
+                    ),
+                ]
+                .spacing(2)
+                .wrap(),
+            )
+            .padding(3)
+            .style(move |_| theme::segmented_wrap(p));
 
             let q = app.wl_app_search.trim().to_ascii_lowercase();
             let filtered: Vec<&ProtectableApp> = protectable
                 .iter()
                 .filter(|a| {
-                    let is_prot = existing.contains(&a.normalized_name);
+                    let is_sel = active_set.contains(&a.normalized_name);
                     match app.wl_app_filter {
-                        WlAppFilter::Protected if !is_prot => return false,
+                        WlAppFilter::Protected if !is_sel => return false,
                         WlAppFilter::Kill if !a.in_kill_list => return false,
                         WlAppFilter::Running if !a.running => return false,
                         _ => {}
@@ -3506,7 +4041,7 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
                 .collect();
 
             let right_w = if inner_w >= 860.0 {
-                inner_w - 304.0 - 32.0
+                inner_w - 324.0 - 32.0
             } else {
                 inner_w - 32.0
             };
@@ -3521,32 +4056,32 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
             let grid_el: Element<'a, Message> = if filtered.is_empty() {
                 widgets::empty_state(
                     p,
-                    "Aucune application ne correspond. Utilisez l'ajout manuel ci-dessous pour saisir n'importe quel .exe.".to_string(),
+                    tr(
+                        lang,
+                        "Aucune application trouvée. Ajoutez n'importe quel .exe manuellement ci-dessous.",
+                        "No apps matched. Add any .exe manually below.",
+                    )
+                    .to_string(),
                 )
             } else {
                 let mut gcol = column![].spacing(8).width(Length::Fill);
                 for chunk in filtered.chunks(cols) {
                     let mut r = row![].spacing(8).width(Length::Fill);
                     for a in chunk {
-                        let is_prot = existing.contains(&a.normalized_name);
+                        let is_sel = active_set.contains(&a.normalized_name);
                         let mut parts = vec![a.role.clone()];
                         if a.running {
-                            parts.push(format!("{} Mo", a.ram_mb));
+                            parts.push(format!("{} {}", a.ram_mb, tr(lang, "Mo", "MB")));
                         } else {
-                            parts.push("Fermée".to_string());
-                        }
-                        if a.kill_enabled {
-                            parts.push("À fermer".to_string());
-                        }
-                        if a.globally_whitelisted {
-                            parts.push("WL globale".to_string());
+                            parts.push(tr(lang, "Fermée", "Closed").to_string());
                         }
                         let meta = parts.join(" · ");
+                        let chk_bg = if mode_is_protect { p.protect } else { p.danger };
                         let chk = container(widgets::icon(
                             &app.icons.check,
                             11.0,
-                            if is_prot {
-                                p.on_accent
+                            if is_sel {
+                                iced::Color::WHITE
                             } else {
                                 iced::Color::TRANSPARENT
                             },
@@ -3555,7 +4090,21 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
                         .height(18)
                         .align_x(Horizontal::Center)
                         .align_y(Vertical::Center)
-                        .style(move |_| theme::check_box_visual(p, is_prot));
+                        .style(move |_| {
+                            if is_sel {
+                                iced::widget::container::Style {
+                                    background: Some(iced::Background::Color(chk_bg)),
+                                    border: iced::Border {
+                                        color: chk_bg,
+                                        width: 1.0,
+                                        radius: 5.0.into(),
+                                    },
+                                    ..Default::default()
+                                }
+                            } else {
+                                theme::check_box_visual(p, false)
+                            }
+                        });
 
                         r = r.push(with_tooltip(
                             p,
@@ -3575,13 +4124,9 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
                             )
                             .padding([8, 10])
                             .width(Length::Fill)
-                            .on_press(Message::ToggleGameWlApp(a.name.clone(), is_prot))
-                            .style(theme::btn_card(p, is_prot, 10.0)),
-                            if is_prot {
-                                format!("{} — Cliquer pour retirer de la whitelist de « {} ».", a.name, sel.label)
-                            } else {
-                                format!("{} — Cliquer pour protéger pendant « {} ».", a.name, sel.label)
-                            },
+                            .on_press(Message::ToggleGameWlApp(a.name.clone(), is_sel))
+                            .style(theme::btn_card(p, is_sel, 10.0)),
+                            a.name.clone(),
                             tooltip::Position::Top,
                         ));
                     }
@@ -3595,171 +4140,35 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
 
             let filters = container(
                 row![
-                    seg_button(p, "Toutes".to_string(), app.wl_app_filter == WlAppFilter::All, Message::WlAppFilterChanged(WlAppFilter::All), "Afficher toutes les applications protégeables."),
-                    seg_button(p, "Protégées".to_string(), app.wl_app_filter == WlAppFilter::Protected, Message::WlAppFilterChanged(WlAppFilter::Protected), "Afficher uniquement les applications déjà protégées pour ce jeu."),
-                    seg_button(p, "À fermer".to_string(), app.wl_app_filter == WlAppFilter::Kill, Message::WlAppFilterChanged(WlAppFilter::Kill), "Afficher uniquement les applications présentes dans la liste À fermer."),
-                    seg_button(p, "En cours".to_string(), app.wl_app_filter == WlAppFilter::Running, Message::WlAppFilterChanged(WlAppFilter::Running), "Afficher uniquement les applications en cours d'exécution."),
+                    seg_button(p, tr(lang, "Toutes", "All").to_string(), app.wl_app_filter == WlAppFilter::All, Message::WlAppFilterChanged(WlAppFilter::All), tr(lang, "Toutes les apps.", "All apps.")),
+                    seg_button(p, tr(lang, "Actives", "Selected").to_string(), app.wl_app_filter == WlAppFilter::Protected, Message::WlAppFilterChanged(WlAppFilter::Protected), tr(lang, "Apps sélectionnées pour ce jeu.", "Apps selected for this game.")),
+                    seg_button(p, tr(lang, "À fermer", "Kill list").to_string(), app.wl_app_filter == WlAppFilter::Kill, Message::WlAppFilterChanged(WlAppFilter::Kill), tr(lang, "Apps de la liste globale.", "Apps from global kill list.")),
+                    seg_button(p, tr(lang, "En cours", "Running").to_string(), app.wl_app_filter == WlAppFilter::Running, Message::WlAppFilterChanged(WlAppFilter::Running), tr(lang, "Apps actives actuellement.", "Currently running apps.")),
                 ]
                 .spacing(2),
             )
             .padding(3)
             .style(move |_| theme::segmented_wrap(p));
 
-            let current_profile = app
-                .snap
-                .config
-                .find_game_profile(&sel.name)
-                .cloned()
-                .unwrap_or_else(|| GameProfile::empty_for(sel.name.clone()));
-            let has_custom_profile = !current_profile.is_empty();
-            let g_power = sel.name.clone();
-            let g_ram = sel.name.clone();
-            let g_net = sel.name.clone();
-            let g_dns = sel.name.clone();
-            let g_route = sel.name.clone();
-            let g_reset = sel.name.clone();
-
-            let tri_seg = |label: &'static str,
-                           cur: Option<bool>,
-                           make_msg: Box<dyn Fn(Option<bool>) -> Message>|
-             -> Element<'a, Message> {
-                row![
-                    text(label).size(11.5).color(p.text_dim).width(Length::Fixed(132.0)),
-                    container(
-                        row![
-                            seg_button(p, "Défaut".to_string(), cur.is_none(), make_msg(None), "Conserver le réglage global."),
-                            seg_button(p, "ON".to_string(), cur == Some(true), make_msg(Some(true)), "Forcer activé pour ce jeu."),
-                            seg_button(p, "OFF".to_string(), cur == Some(false), make_msg(Some(false)), "Forcer désactivé pour ce jeu."),
-                        ]
-                        .spacing(2),
-                    )
-                    .padding(2)
-                    .style(move |_| theme::segmented_wrap(p)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into()
-            };
-
-            let dns_seg = container(
-                row![
-                    seg_button(p, "Défaut".to_string(), current_profile.dns_preset.is_none(), Message::UpdateGameProfileDns(g_dns.clone(), None), "Utiliser le DNS global."),
-                    seg_button(p, "Système".to_string(), current_profile.dns_preset == Some(DnsPreset::System), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::System)), "Garder les DNS Windows."),
-                    seg_button(p, "1.1.1.1".to_string(), current_profile.dns_preset == Some(DnsPreset::Cloudflare), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::Cloudflare)), "Forcer Cloudflare DNS pour ce jeu."),
-                    seg_button(p, "8.8.8.8".to_string(), current_profile.dns_preset == Some(DnsPreset::Google), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::Google)), "Forcer Google DNS pour ce jeu."),
-                    seg_button(p, "9.9.9.9".to_string(), current_profile.dns_preset == Some(DnsPreset::Quad9), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::Quad9)), "Forcer Quad9 DNS pour ce jeu."),
-                ]
-                .spacing(2)
-                .wrap(),
-            )
-            .padding(2)
-            .style(move |_| theme::segmented_wrap(p));
-
-            let route_seg = container(
-                row![
-                    seg_button(p, "Défaut".to_string(), current_profile.routing_mode.is_none(), Message::UpdateGameProfileRouting(g_route.clone(), None), "Utiliser le mode de routage global."),
-                    seg_button(p, "OFF".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::Off), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::Off)), "Ne pas modifier le routage pour ce jeu."),
-                    seg_button(p, "Split".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::SplitRoute), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::SplitRoute)), "Split Route pour ce jeu."),
-                    seg_button(p, "Wi-Fi".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::WifiOnly), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::WifiOnly)), "Priorité Wi-Fi pour ce jeu."),
-                    seg_button(p, "Eth/USB".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::EthernetOnly), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::EthernetOnly)), "Priorité Ethernet / USB pour ce jeu."),
-                ]
-                .spacing(2)
-                .wrap(),
-            )
-            .padding(2)
-            .style(move |_| theme::segmented_wrap(p));
-
-            let mut prof_header = row![
-                text(format!("Profil d'optimisation pour « {} »", sel.label))
-                    .size(13.5)
-                    .color(p.text)
-                    .width(Length::Fill),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-            if has_custom_profile {
-                prof_header = prof_header
-                    .push(widgets::pill_badge(
-                        p,
-                        "Personnalisé".to_string(),
-                        Tone::Analyze,
-                        false,
-                    ))
-                    .push(text_btn(
-                        p,
-                        "Réinitialiser profil",
-                        None,
-                        BtnKind::Ghost,
-                        BtnSize::Compact,
-                        false,
-                        Some(Message::ResetGameProfile(g_reset)),
-                        "Supprimer les surcharges personnalisées et revenir aux réglages globaux.",
-                    ));
-            }
-
-            let profile_section = column![
-                prof_header,
-                tri_seg(
-                    "Plan d'alimentation",
-                    current_profile.manage_power_plan,
-                    Box::new(move |v| Message::UpdateGameProfilePower(g_power.clone(), v)),
-                ),
-                tri_seg(
-                    "Purge RAM au lancement",
-                    current_profile.clean_ram_on_start,
-                    Box::new(move |v| Message::UpdateGameProfileRam(g_ram.clone(), v)),
-                ),
-                tri_seg(
-                    "Optimisation réseau",
-                    current_profile.optimize_network,
-                    Box::new(move |v| Message::UpdateGameProfileNet(g_net.clone(), v)),
-                ),
-                row![
-                    text("DNS").size(11.5).color(p.text_dim).width(Length::Fixed(132.0)),
-                    dns_seg,
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                row![
-                    text("Routage").size(11.5).color(p.text_dim).width(Length::Fixed(132.0)),
-                    route_seg,
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(8);
-
             container(
                 column![
                     profile_section,
                     widgets::hairline_h(p),
+                    mode_switch,
                     row![
-                        column![
-                            text(format!("Applications protégées pendant « {} »", sel.label))
-                                .size(14)
-                                .color(p.text),
-                            text("Les processus enfants (ex: OverwolfBrowser.exe avec Overwolf.exe) sont protégés automatiquement.")
-                                .size(11.5)
-                                .color(p.text_dim),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        widgets::pill_badge(
-                            p,
-                            format!("{} apps disponibles", protectable.len()),
-                            Tone::Accent,
-                            false,
-                        ),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                    row![
-                        text_input("Chercher Overwolf, Medal, Spotify, Discord...", &app.wl_app_search)
-                            .on_input(Message::WlAppSearchChanged)
-                            .padding([6, 10])
-                            .size(12)
-                            .width(Length::Fill)
-                            .style(theme::text_input_style(p)),
+                        text_input(
+                            if mode_is_protect {
+                                tr(lang, "Chercher une app à protéger…", "Search app to protect…")
+                            } else {
+                                tr(lang, "Chercher une app à fermer (ex: dfw-audio)…", "Search app to close (e.g. dfw-audio)…")
+                            },
+                            &app.wl_app_search,
+                        )
+                        .on_input(Message::WlAppSearchChanged)
+                        .padding([6, 10])
+                        .size(12)
+                        .width(Length::Fill)
+                        .style(theme::text_input_style(p)),
                         filters,
                     ]
                     .spacing(8)
@@ -3768,22 +4177,41 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
                     grid_el,
                     widgets::hairline_h(p),
                     row![
-                        text_input("Ajouter une app manuellement (ex: Overwolf.exe)", &app.new_wl_proc)
-                            .on_input(Message::NewWlProcChanged)
-                            .on_submit(Message::SubmitNewWlProc)
-                            .padding([6, 10])
-                            .size(12)
-                            .width(Length::Fill)
-                            .style(theme::text_input_style(p)),
+                        text_input(
+                            if mode_is_protect {
+                                tr(lang, "Ajouter une app à protéger (ex: Overwolf.exe)", "Add app to protect (e.g. Overwolf.exe)")
+                            } else {
+                                tr(lang, "Ajouter une app à fermer (ex: dfw-audio.exe)", "Add app to close (e.g. dfw-audio.exe)")
+                            },
+                            &app.new_wl_proc,
+                        )
+                        .on_input(Message::NewWlProcChanged)
+                        .on_submit(Message::SubmitNewWlProc)
+                        .padding([6, 10])
+                        .size(12)
+                        .width(Length::Fill)
+                        .style(theme::text_input_style(p)),
                         text_btn(
                             p,
-                            "Protéger",
+                            if mode_is_protect {
+                                tr(lang, "Protéger", "Protect")
+                            } else {
+                                tr(lang, "Fermer", "Close")
+                            },
                             Some(&app.icons.plus),
-                            BtnKind::ProtectActive,
+                            if mode_is_protect {
+                                BtnKind::ProtectActive
+                            } else {
+                                BtnKind::KillActive
+                            },
                             BtnSize::Regular,
                             false,
                             Some(Message::SubmitNewWlProc),
-                            "Protéger manuellement cet exécutable pour le jeu sélectionné.",
+                            if mode_is_protect {
+                                tr(lang, "Protéger cet exécutable pour ce jeu.", "Protect this executable for this game.")
+                            } else {
+                                tr(lang, "Fermer cet exécutable uniquement pour ce jeu.", "Close this executable only for this game.")
+                            },
                         ),
                     ]
                     .spacing(8)
@@ -3815,11 +4243,16 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
 // -------- Page 3 : Nettoyage --------
 
 fn view_cleaning_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
     let header = column![
-        text("Nettoyage").size(19).color(p.text),
-        text("Purge mémoire native Windows et nettoyage disque sécurisé Winapp2 / COM.")
-            .size(12.5)
-            .color(p.text_dim),
+        text(tr(lang, "Nettoyage", "Cleaning")).size(19).color(p.text),
+        text(tr(
+            lang,
+            "Libérez la mémoire vive et les fichiers temporaires.",
+            "Free memory and temporary disk files.",
+        ))
+        .size(12.5)
+        .color(p.text_dim),
     ]
     .spacing(2);
 
@@ -3827,17 +4260,17 @@ fn view_cleaning_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
         row![
             seg_button(
                 p,
-                "Mémoire RAM".to_string(),
+                tr(lang, "Mémoire RAM", "RAM Memory").to_string(),
                 app.sub_clean == CleanSubTab::Ram,
                 Message::SelectCleanSub(CleanSubTab::Ram),
-                "Purger Working Set, Standby List et caches mémoire Windows.",
+                tr(lang, "Purger Working Set, Standby List et caches mémoire.", "Purge Working Set, Standby List, and memory caches."),
             ),
             seg_button(
                 p,
-                "Nettoyeur Disque".to_string(),
+                tr(lang, "Nettoyeur Disque", "Disk Cleaner").to_string(),
                 app.sub_clean == CleanSubTab::Disk,
                 Message::SelectCleanSub(CleanSubTab::Disk),
-                "Analyser et supprimer les fichiers temporaires via Winapp2 / Windows COM.",
+                tr(lang, "Analyser et nettoyer les fichiers temporaires.", "Scan and clean temporary files."),
             ),
         ]
         .spacing(2),
@@ -3854,24 +4287,31 @@ fn view_cleaning_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
 }
 
 fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
     let mc = &app.snap.config.memory_cleaner;
     let sub = if let Some(ref last) = app.snap.last_memory_clean {
-        format!("Dernier : {}", last.format_compact_summary())
+        format!("{}: {}", tr(lang, "Dernier", "Last"), last.format_compact_summary())
     } else if !app.snap.elevated {
-        "Privilèges administrateur requis pour purger la mémoire noyau.".to_string()
+        tr(lang, "Droits administrateur requis.", "Administrator privileges required.").to_string()
     } else {
-        "Portage natif Rust · Raccourci global Ctrl+Shift+M".to_string()
+        tr(lang, "Raccourci global Ctrl+Shift+M", "Global shortcut Ctrl+Shift+M").to_string()
     };
 
     let head = container(
         row![
             column![
                 text(format!(
-                    "Physique : {} / {} Mo libres · Virtuelle : {} / {} Mo libres",
+                    "{}: {} / {} {} {} · {}: {} / {} {} {}",
+                    tr(lang, "Physique", "Physical"),
                     app.snap.metrics.ram_free_mb,
                     app.snap.metrics.ram_total_mb,
+                    tr(lang, "Mo", "MB"),
+                    tr(lang, "libres", "free"),
+                    tr(lang, "Virtuelle", "Virtual"),
                     app.snap.metrics.virtual_free_mb,
-                    app.snap.metrics.virtual_total_mb
+                    app.snap.metrics.virtual_total_mb,
+                    tr(lang, "Mo", "MB"),
+                    tr(lang, "libres", "free"),
                 ))
                 .size(13.5)
                 .color(p.text),
@@ -3882,9 +4322,9 @@ fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Messag
             text_btn(
                 p,
                 if app.snap.memory_clean_in_progress {
-                    "Nettoyage…"
+                    tr(lang, "Nettoyage…", "Cleaning…")
                 } else {
-                    "Nettoyer la RAM"
+                    tr(lang, "Nettoyer la RAM", "Clean RAM")
                 },
                 Some(&app.icons.bolt),
                 BtnKind::Clean,
@@ -3893,7 +4333,7 @@ fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Messag
                 (!app.snap.memory_clean_in_progress).then_some(Message::SendWorker(
                     WorkerCommand::CleanMemoryNow("manuel (GUI)".to_string())
                 )),
-                "Purge immédiatement les zones mémoire activées ci-dessous.",
+                tr(lang, "Purge les zones mémoire activées.", "Purges enabled memory areas."),
             ),
         ]
         .spacing(12)
@@ -3903,13 +4343,13 @@ fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Messag
     .width(Length::Fill)
     .style(move |_| theme::card(p));
 
-    let mut areas_col = column![text("Zones mémoire").size(14).color(p.text)].spacing(10);
+    let mut areas_col = column![text(tr(lang, "Zones mémoire", "Memory areas")).size(14).color(p.text)].spacing(10);
     for &area in MemoryArea::ALL {
         let on = mc.areas.is_enabled(area);
         areas_col = areas_col.push(widgets::setting_row(
             p,
-            area.label_fr().to_string(),
-            Some(area.description_fr().to_string()),
+            area.label(lang).to_string(),
+            Some(area.description(lang).to_string()),
             on,
             Some(move |_| Message::SendWorker(WorkerCommand::ToggleMemoryArea(area))),
         ));
@@ -3967,15 +4407,22 @@ fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Messag
 
     let auto_card = container(
         column![
-            text("Automatisation & exclusions").size(14).color(p.text),
-            widgets::setting_row(p, "Nettoyer au lancement d'un jeu".to_string(), None, mc.clean_on_game_start, Some(|_| Message::SendWorker(WorkerCommand::ToggleCleanOnGameStart))),
-            widgets::setting_row(p, "Anti-stutter en jeu (Standby < 20%)".to_string(), None, mc.clean_while_gaming, Some(|_| Message::SendWorker(WorkerCommand::ToggleCleanWhileGaming))),
-            widgets::setting_row(p, "Raccourci global Ctrl+Shift+M".to_string(), None, mc.enable_hotkey, Some(|_| Message::SendWorker(WorkerCommand::ToggleMemoryHotkey))),
-            widgets::setting_row(p, "Notifications auto (RAM, mode jeu)".to_string(), None, mc.show_notifications, Some(|_| Message::SendWorker(WorkerCommand::ToggleMemoryNotifications))),
-            widgets::setting_row(p, "Protéger jeux & Whitelist (Working Set)".to_string(), None, mc.protect_games_and_whitelist, Some(|_| Message::SendWorker(WorkerCommand::ToggleProtectGamesInCleaner))),
+            text(tr(lang, "Automatisation & exclusions", "Automation & exclusions")).size(14).color(p.text),
+            widgets::setting_row(p, tr(lang, "Nettoyer au lancement d'un jeu", "Clean when a game starts").to_string(), None, mc.clean_on_game_start, Some(|_| Message::SendWorker(WorkerCommand::ToggleCleanOnGameStart))),
+            widgets::setting_row(p, tr(lang, "Anti-stutter en jeu (Standby < 20%)", "In-game anti-stutter (Standby < 20%)").to_string(), None, mc.clean_while_gaming, Some(|_| Message::SendWorker(WorkerCommand::ToggleCleanWhileGaming))),
+            widgets::setting_row(p, tr(lang, "Raccourci global Ctrl+Shift+M", "Global shortcut Ctrl+Shift+M").to_string(), None, mc.enable_hotkey, Some(|_| Message::SendWorker(WorkerCommand::ToggleMemoryHotkey))),
+            widgets::setting_row(p, tr(lang, "Notifications auto", "Auto notifications").to_string(), None, mc.show_notifications, Some(|_| Message::SendWorker(WorkerCommand::ToggleMemoryNotifications))),
+            widgets::setting_row(p, tr(lang, "Protéger jeux & Whitelist (Working Set)", "Protect games & Whitelist (Working Set)").to_string(), None, mc.protect_games_and_whitelist, Some(|_| Message::SendWorker(WorkerCommand::ToggleProtectGamesInCleaner))),
             widgets::hairline_h(p),
+            text(tr(
+                lang,
+                "Le nettoyage périodique et sur seuil % se mettent en pause pendant le mode jeu au profit d'Anti-stutter.",
+                "Periodic and threshold cleaning pause automatically during Game Mode so Anti-stutter takes over.",
+            ))
+            .size(11)
+            .color(p.text_dim),
             row![
-                text("Toutes les X minutes").size(12.5).color(p.text).width(Length::Fill),
+                text(tr(lang, "Toutes les X minutes", "Every X minutes")).size(12.5).color(p.text).width(Length::Fill),
                 icon_square_btn(
                     p,
                     text("-").size(14).align_x(Horizontal::Center).align_y(Vertical::Center),
@@ -4062,49 +4509,51 @@ fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Messag
 }
 
 fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let lang = app.lang();
     let title = if app.snap.disk_reclaimable_bytes > 0 {
         format!(
-            "Récupérable : {}",
-            view_model::format_bytes_fr(app.snap.disk_reclaimable_bytes)
+            "{} : {}",
+            tr(lang, "Récupérable", "Reclaimable"),
+            view_model::format_bytes(app.snap.disk_reclaimable_bytes, lang)
         )
     } else if !app.snap.disk_source_summary.is_empty() {
         app.snap.disk_source_summary.clone()
     } else {
-        "Nettoyeur Disque — Winapp2.ini & Windows COM".to_string()
+        tr(lang, "Nettoyeur Disque", "Disk Cleaner").to_string()
     };
 
     let actions: Element<'a, Message> = if app.snap.disk_busy {
         text_btn(
             p,
-            "Annuler",
+            tr(lang, "Annuler", "Cancel"),
             None,
             BtnKind::Danger,
             BtnSize::Regular,
             false,
             Some(Message::SendWorker(WorkerCommand::CancelDiskOp)),
-            "Interrompre l'analyse ou le nettoyage disque en cours.",
+            tr(lang, "Interrompre l'analyse ou le nettoyage disque en cours.", "Cancel the current disk scan or cleanup."),
         )
     } else {
         row![
             text_btn(
                 p,
-                "Analyser",
+                tr(lang, "Analyser", "Scan"),
                 Some(&app.icons.search),
                 BtnKind::AnalyzeSoft,
                 BtnSize::Regular,
                 false,
                 Some(Message::SendWorker(WorkerCommand::ScanDiskNow)),
-                "Scanner les règles disque sélectionnées pour estimer l'espace récupérable.",
+                tr(lang, "Scanner les règles disque sélectionnées pour estimer l'espace récupérable.", "Scan selected disk rules to estimate reclaimable space."),
             ),
             text_btn(
                 p,
-                "Nettoyer",
+                tr(lang, "Nettoyer", "Clean"),
                 Some(&app.icons.bolt),
                 BtnKind::Clean,
                 BtnSize::Regular,
                 false,
                 Some(Message::SendWorker(WorkerCommand::CleanDiskNow)),
-                "Supprimer les fichiers et clés de registre des règles cochées.",
+                tr(lang, "Supprimer les fichiers et clés de registre des règles cochées.", "Delete files and registry keys for checked rules."),
             ),
         ]
         .spacing(8)
@@ -4113,32 +4562,32 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     };
 
     let presets = [
-        (DiskCleanPreset::Default, "Défaut", "Sélection équilibrée recommandée sans perte de session."),
-        (DiskCleanPreset::Safe, "Safe", "Nettoyage prudent limité aux caches et fichiers temporaires sûrs."),
-        (DiskCleanPreset::LogoffRisk, "Logoff risk", "Inclut des caches pouvant déconnecter certains sites ou launchers."),
-        (DiskCleanPreset::Aggressive, "Agressif", "Nettoyage maximal incluant caches profonds et historiques."),
-        (DiskCleanPreset::All, "Tout", "Coche toutes les règles disque chargées."),
+        DiskCleanPreset::Default,
+        DiskCleanPreset::Safe,
+        DiskCleanPreset::LogoffRisk,
+        DiskCleanPreset::Aggressive,
+        DiskCleanPreset::All,
     ];
     let mut preset_row = row![].spacing(6).align_y(Alignment::Center);
-    for (preset, lbl, tip) in presets {
+    for preset in presets {
         let active = app.snap.disk_active_preset == Some(preset);
         preset_row = preset_row.push(text_btn(
             p,
-            lbl,
+            preset.label(lang),
             None,
             BtnKind::Pill(active),
             BtnSize::Compact,
             false,
             Some(Message::SendWorker(WorkerCommand::ApplyDiskPreset(preset))),
-            tip,
+            preset.hint(lang),
         ));
     }
     let selected_count = app.snap.disk_entries.iter().filter(|e| e.selected).count();
     let preset_label = app
         .snap
         .disk_active_preset
-        .and_then(|ap| presets.iter().find(|(k, _, _)| *k == ap).map(|(_, l, _)| *l))
-        .unwrap_or("Personnalisée");
+        .map(|ap| ap.label(lang))
+        .unwrap_or(tr(lang, "Personnalisée", "Custom"));
     let preset_row = preset_row
         .push(widgets::pill_badge(
             p,
@@ -4154,12 +4603,12 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 
     let filters = container(
         row![
-            seg_button(p, "Toutes".to_string(), app.disk_filter == DiskFilter::All, Message::DiskFilterChanged(DiskFilter::All), "Afficher toutes les règles disque."),
-            seg_button(p, "Cochées".to_string(), app.disk_filter == DiskFilter::Selected, Message::DiskFilterChanged(DiskFilter::Selected), "Afficher uniquement les règles actuellement cochées."),
-            seg_button(p, "Résultats".to_string(), app.disk_filter == DiskFilter::Results, Message::DiskFilterChanged(DiskFilter::Results), "Afficher uniquement les règles ayant trouvé des fichiers ou clés."),
-            seg_button(p, "Windows".to_string(), app.disk_filter == DiskFilter::Windows, Message::DiskFilterChanged(DiskFilter::Windows), "Filtrer sur les caches et composants Windows."),
-            seg_button(p, "Navig.".to_string(), app.disk_filter == DiskFilter::Browsers, Message::DiskFilterChanged(DiskFilter::Browsers), "Filtrer sur les navigateurs web."),
-            seg_button(p, "Apps".to_string(), app.disk_filter == DiskFilter::Apps, Message::DiskFilterChanged(DiskFilter::Apps), "Filtrer sur les applications tierces."),
+            seg_button(p, tr(lang, "Toutes", "All").to_string(), app.disk_filter == DiskFilter::All, Message::DiskFilterChanged(DiskFilter::All), tr(lang, "Afficher toutes les règles disque.", "Show all disk rules.")),
+            seg_button(p, tr(lang, "Cochées", "Selected").to_string(), app.disk_filter == DiskFilter::Selected, Message::DiskFilterChanged(DiskFilter::Selected), tr(lang, "Afficher uniquement les règles actuellement cochées.", "Show only selected rules.")),
+            seg_button(p, tr(lang, "Résultats", "Results").to_string(), app.disk_filter == DiskFilter::Results, Message::DiskFilterChanged(DiskFilter::Results), tr(lang, "Afficher uniquement les règles ayant trouvé des fichiers ou clés.", "Show only rules with found items.")),
+            seg_button(p, "Windows".to_string(), app.disk_filter == DiskFilter::Windows, Message::DiskFilterChanged(DiskFilter::Windows), tr(lang, "Filtrer sur les caches et composants Windows.", "Filter to Windows caches and components.")),
+            seg_button(p, tr(lang, "Navig.", "Browsers").to_string(), app.disk_filter == DiskFilter::Browsers, Message::DiskFilterChanged(DiskFilter::Browsers), tr(lang, "Filtrer sur les navigateurs web.", "Filter to web browsers.")),
+            seg_button(p, "Apps".to_string(), app.disk_filter == DiskFilter::Apps, Message::DiskFilterChanged(DiskFilter::Apps), tr(lang, "Filtrer sur les applications tierces.", "Filter to third-party apps.")),
         ]
         .spacing(2)
         .wrap(),
@@ -4180,11 +4629,19 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 
     let q = app.disk_search.trim().to_ascii_lowercase();
     let list_el: Element<'a, Message> = if !app.snap.disk_loaded && app.snap.disk_busy {
-        widgets::empty_state(p, "Chargement des règles Winapp2 / Winsys…".to_string())
+        widgets::empty_state(
+            p,
+            tr(lang, "Chargement des règles de nettoyage…", "Loading cleanup rules…").to_string(),
+        )
     } else if !app.snap.disk_loaded {
         widgets::empty_state(
             p,
-            "Cliquez sur « Analyser » pour charger et scanner les règles disque.".to_string(),
+            tr(
+                lang,
+                "Cliquez sur « Analyser » pour charger et scanner les règles disque.",
+                "Click 'Scan' to load and scan disk cleanup rules.",
+            )
+            .to_string(),
         )
     } else {
         let mut col = column![].spacing(6).width(Length::Fill);
@@ -4212,9 +4669,13 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
             count += 1;
             if count > 180 {
                 col = col.push(
-                    text("Affichage limité aux 180 premières règles filtrées — affinez la recherche pour voir le reste.")
-                        .size(11.5)
-                        .color(p.text_dim),
+                    text(tr(
+                        lang,
+                        "Affichage limité aux 180 premières règles filtrées — affinez la recherche pour voir le reste.",
+                        "Display capped at the first 180 filtered rules — refine your search to see more.",
+                    ))
+                    .size(11.5)
+                    .color(p.text_dim),
                 );
                 break;
             }
@@ -4223,16 +4684,16 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 if e.bytes > 0 {
                     format!(
                         "{} ({})",
-                        view_model::format_bytes_fr(e.bytes),
+                        view_model::format_bytes(e.bytes, lang),
                         e.file_count + e.reg_count
                     )
                 } else if e.reg_count > 0 {
-                    format!("{} clé(s) rég.", e.reg_count)
+                    format!("{} {}", e.reg_count, tr(lang, "clé(s) rég.", "reg key(s)"))
                 } else {
-                    "0 o".to_string()
+                    tr(lang, "0 o", "0 B").to_string()
                 }
             } else if !e.safe_default {
-                "Optionnel".to_string()
+                tr(lang, "Optionnel", "Optional").to_string()
             } else {
                 e.source_label.clone()
             };
@@ -4273,7 +4734,7 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                         sw,
                         column![
                             title_row,
-                            text(format!("Nettoie : {}", e.summary_fr))
+                            text(format!("{} : {}", tr(lang, "Nettoie", "Cleans"), e.summary_fr))
                                 .size(11.5)
                                 .color(p.text_dim),
                         ]
@@ -4291,7 +4752,10 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
             );
         }
         if count == 0 {
-            widgets::empty_state(p, "Aucune règle ne correspond à ce filtre.".to_string())
+            widgets::empty_state(
+                p,
+                tr(lang, "Aucune règle ne correspond à ce filtre.", "No rule matches this filter.").to_string(),
+            )
         } else {
             col.into()
         }
@@ -4313,7 +4777,7 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
             preset_row,
             row![
                 filters,
-                text_input("Rechercher une règle...", &app.disk_search)
+                text_input(tr(lang, "Rechercher une règle...", "Search a rule..."), &app.disk_search)
                     .on_input(Message::DiskSearchChanged)
                     .padding([6, 10])
                     .size(12)
@@ -4321,13 +4785,13 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                     .style(theme::text_input_style(p)),
                 text_btn(
                     p,
-                    "Tout décocher",
+                    tr(lang, "Tout décocher", "Uncheck all"),
                     None,
                     BtnKind::Ghost,
                     BtnSize::Compact,
                     false,
                     Some(Message::SendWorker(WorkerCommand::DeselectAllDiskEntries)),
-                    "Désélectionner toutes les règles de nettoyage disque.",
+                    tr(lang, "Désélectionner toutes les règles de nettoyage disque.", "Unselect all disk cleanup rules."),
                 ),
             ]
             .spacing(8)
@@ -4346,11 +4810,16 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 // -------- Page 4 : Système --------
 
 fn view_system_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
     let header = column![
-        text("Système").size(19).color(p.text),
-        text("Services Windows temporaires, plan d'alimentation et optimisations réseau réversibles.")
-            .size(12.5)
-            .color(p.text_dim),
+        text(tr(lang, "Système", "System")).size(19).color(p.text),
+        text(tr(
+            lang,
+            "Services Windows, alimentation, réseau et diagnostic.",
+            "Windows services, power plan, network, and diagnostics.",
+        ))
+        .size(12.5)
+        .color(p.text_dim),
     ]
     .spacing(2);
 
@@ -4358,24 +4827,24 @@ fn view_system_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a
         row![
             seg_button(
                 p,
-                "Services & Alimentation".to_string(),
+                tr(lang, "Services & Alimentation", "Services & Power").to_string(),
                 app.sub_system == SystemSubTab::Services,
                 Message::SelectSystemSub(SystemSubTab::Services),
-                "Gérer les services Windows temporaires et le plan Performances élevées.",
+                tr(lang, "Gérer les services Windows temporaires et le plan d'alimentation.", "Manage temporary Windows services and power plan."),
             ),
             seg_button(
                 p,
-                "Réseau & Ping".to_string(),
+                tr(lang, "Réseau & Ping", "Network & Ping").to_string(),
                 app.sub_system == SystemSubTab::Network,
                 Message::SelectSystemSub(SystemSubTab::Network),
-                "Diagnostiquer la latence et activer des optimisations réseau réversibles.",
+                tr(lang, "Diagnostiquer et optimiser le réseau.", "Diagnose and optimize network settings."),
             ),
             seg_button(
                 p,
-                "Diagnostic Gamer".to_string(),
+                tr(lang, "Diagnostic Gamer", "Gaming Diagnostics").to_string(),
                 app.sub_system == SystemSubTab::GamerCheck,
                 Message::SelectSystemSub(SystemSubTab::GamerCheck),
-                "Audit Windows Gamer 100 % lecture seule (HAGS, Mode Jeu, Hz, souris, Game DVR, HVCI/VBS).",
+                tr(lang, "Contrôle des réglages Windows avec actions individuelles.", "Check Windows gaming settings with one-by-one actions."),
             ),
         ]
         .spacing(2)
@@ -4394,7 +4863,8 @@ fn view_system_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a
 }
 
 fn view_gamer_check<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
-    let rep = app.snap.gamer_report.as_ref();
+    let lang = app.lang();
+    let rep = app.snap.gamer_report.as_deref();
     let score = rep.map(|r| r.score);
     let ring_color = match score {
         None => p.border_strong,
@@ -4412,16 +4882,25 @@ fn view_gamer_check<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     .height(56);
 
     let title_str = match rep {
-        Some(r) => format!("Score Windows Gamer : {}/100", r.score),
-        None if app.snap.gamer_busy => "Analyse Windows en cours…".to_string(),
-        None => "Diagnostic Windows Gamer".to_string(),
+        Some(r) => format!("{} : {}/100", tr(lang, "Score Windows Gamer", "Windows Gaming Score"), r.score),
+        None if app.snap.gamer_busy => tr(lang, "Analyse en cours…", "Scanning…").to_string(),
+        None => tr(lang, "Diagnostic Windows Gamer", "Windows Gaming Diagnostics").to_string(),
     };
     let subtitle = match rep {
         Some(r) => format!(
-            "{} optimal · {} à vérifier · {} info (aucune modification automatique)",
-            r.optimal_count, r.attention_count, r.info_count
+            "{} {} · {} {} · {} info",
+            r.optimal_count,
+            tr(lang, "optimal", "optimal"),
+            r.attention_count,
+            tr(lang, "à vérifier", "to check"),
+            r.info_count,
         ),
-        None => "Inspection 100 % lecture seule des réglages Windows, écran, souris et alimentation.".to_string(),
+        None => tr(
+            lang,
+            "Vérifiez et corrigez chaque réglage Windows un par un.",
+            "Review and fix each Windows setting individually.",
+        )
+        .to_string(),
     };
 
     let head = container(
@@ -4431,7 +4910,12 @@ fn view_gamer_check<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 column![
                     row![
                         text(title_str).size(14).color(p.text),
-                        widgets::pill_badge(p, "Lecture seule".to_string(), Tone::Analyze, true),
+                        widgets::pill_badge(
+                            p,
+                            tr(lang, "Actions individuelles", "One-by-one fixes").to_string(),
+                            Tone::Analyze,
+                            true,
+                        ),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center)
@@ -4447,9 +4931,9 @@ fn view_gamer_check<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
             text_btn(
                 p,
                 if app.snap.gamer_busy {
-                    "Analyse…"
+                    tr(lang, "Analyse…", "Scanning…")
                 } else {
-                    "Actualiser"
+                    tr(lang, "Actualiser", "Refresh")
                 },
                 Some(&app.icons.search),
                 BtnKind::AnalyzeSoft,
@@ -4457,7 +4941,7 @@ fn view_gamer_check<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 false,
                 (!app.snap.gamer_busy)
                     .then_some(Message::SendWorker(WorkerCommand::RunGamerDiagnostics)),
-                "Relancer l'audit Windows Gamer en lecture seule.",
+                tr(lang, "Relancer l'analyse des réglages Windows.", "Rescan Windows gaming settings."),
             ),
         ]
         .spacing(12)
@@ -4469,12 +4953,11 @@ fn view_gamer_check<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 
     let items_el: Element<'a, Message> = match rep {
         None if app.snap.gamer_busy => {
-            widgets::empty_state(p, "Lecture des réglages Windows en cours…".to_string())
+            widgets::empty_state(p, tr(lang, "Lecture des réglages Windows…", "Reading Windows settings…").to_string())
         }
         None => widgets::empty_state(
             p,
-            "Cliquez sur « Actualiser » pour lancer le diagnostic Gamer (100 % lecture seule)."
-                .to_string(),
+            tr(lang, "Cliquez sur « Actualiser » pour lancer le diagnostic.", "Click \"Refresh\" to run diagnostics.").to_string(),
         ),
         Some(r) => {
             let mut list = column![].spacing(8).width(Length::Fill);
@@ -4484,32 +4967,37 @@ fn view_gamer_check<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                     GamerCheckStatus::Attention => (Tone::Warning, true),
                     GamerCheckStatus::Info => (Tone::Analyze, false),
                 };
+                let mut top_row = row![
+                    widgets::pill_badge(p, item.category.to_string(), Tone::Neutral, false),
+                    text(item.title.clone()).size(12.5).color(p.text),
+                    Space::new().width(Length::Fill),
+                    text(item.current_value.clone())
+                        .size(11.5)
+                        .font(FONT_MONO)
+                        .color(p.text_dim),
+                    widgets::pill_badge(p, item.status.label(lang).to_string(), tone, false),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                if item.can_apply {
+                    let fix_id = item.id.to_string();
+                    top_row = top_row.push(text_btn(
+                        p,
+                        tr(lang, "Appliquer", "Apply"),
+                        Some(&app.icons.check),
+                        BtnKind::Optimize,
+                        BtnSize::Compact,
+                        false,
+                        (!app.snap.gamer_busy).then_some(Message::SendWorker(
+                            WorkerCommand::ApplyGamerCheckFix(fix_id),
+                        )),
+                        tr(lang, "Appliquer uniquement ce réglage.", "Apply only this setting."),
+                    ));
+                }
                 list = list.push(
                     container(
                         column![
-                            row![
-                                widgets::pill_badge(
-                                    p,
-                                    item.category.to_string(),
-                                    Tone::Neutral,
-                                    false,
-                                ),
-                                text(item.title.clone()).size(12.5).color(p.text),
-                                Space::new().width(Length::Fill),
-                                text(item.current_value.clone())
-                                    .size(11.5)
-                                    .font(FONT_MONO)
-                                    .color(p.text_dim),
-                                widgets::pill_badge(
-                                    p,
-                                    item.status.label_fr().to_string(),
-                                    tone,
-                                    false,
-                                ),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center)
-                            .wrap(),
+                            top_row.wrap(),
                             text(item.recommendation.clone()).size(11.5).color(p.text_dim),
                         ]
                         .spacing(5),
@@ -4536,10 +5024,11 @@ fn view_gamer_check<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 }
 
 fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let lang = app.lang();
     let plan_card = container(widgets::setting_row(
         p,
-        "Plan d'alimentation Performances élevées".to_string(),
-        Some(format!("GUID cible : {}", app.snap.config.game_power_plan_guid)),
+        tr(lang, "Plan d'alimentation Performances élevées", "High Performance power plan").to_string(),
+        Some(format!("{} : {}", tr(lang, "GUID cible", "Target GUID"), app.snap.config.game_power_plan_guid)),
         app.snap.config.manage_power_plan,
         Some(|_| Message::SendWorker(WorkerCommand::TogglePowerPlan)),
     ))
@@ -4551,24 +5040,24 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
         row![
             seg_button(
                 p,
-                "STK & Configurés".to_string(),
+                tr(lang, "STK & Configurés", "STK & Configured").to_string(),
                 app.service_filter == ServiceFilter::Recommended,
                 Message::ServiceFilterChanged(ServiceFilter::Recommended),
-                "Afficher les services sûrs à arrêter (STK) et ceux déjà configurés.",
+                tr(lang, "Afficher les services sûrs à arrêter (STK) et ceux déjà configurés.", "Show safe-to-stop (STK) and configured services."),
             ),
             seg_button(
                 p,
-                "Actifs".to_string(),
+                tr(lang, "Actifs", "Enabled").to_string(),
                 app.service_filter == ServiceFilter::Enabled,
                 Message::ServiceFilterChanged(ServiceFilter::Enabled),
-                "Afficher uniquement les services activés pour l'arrêt en mode jeu.",
+                tr(lang, "Afficher uniquement les services activés pour l'arrêt en mode jeu.", "Show only services enabled to stop in Game Mode."),
             ),
             seg_button(
                 p,
-                "Tous".to_string(),
+                tr(lang, "Tous", "All").to_string(),
                 app.service_filter == ServiceFilter::All,
                 Message::ServiceFilterChanged(ServiceFilter::All),
-                "Afficher tous les services Windows détectés.",
+                tr(lang, "Afficher tous les services Windows détectés.", "Show all detected Windows services."),
             ),
         ]
         .spacing(2),
@@ -4579,7 +5068,7 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     let toolbar = column![
         row![
             filters,
-            text_input("Rechercher un service...", &app.service_search)
+            text_input(tr(lang, "Rechercher un service...", "Search a service..."), &app.service_search)
                 .on_input(Message::ServiceSearchChanged)
                 .padding([6, 10])
                 .size(12)
@@ -4593,11 +5082,11 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
             p,
             iced::widget::toggler(app.services_only_running)
                 .size(18)
-                .label("Afficher seulement les services en cours")
+                .label(tr(lang, "Afficher seulement les services en cours", "Show running services only"))
                 .text_size(11.5)
                 .on_toggle(Message::ToggleServicesOnlyRunning)
                 .style(theme::toggler_style(p)),
-            "Décoché par défaut : conserve tous les services STK et configurés visibles même arrêtés.",
+            tr(lang, "Décoché par défaut : conserve tous les services STK et configurés visibles même arrêtés.", "Off by default: keeps all STK and configured services visible even when stopped."),
             tooltip::Position::Top,
         ),
     ]
@@ -4629,9 +5118,13 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
         shown += 1;
         if shown > 180 {
             list = list.push(
-                text("Affichage limité aux 180 premiers services filtrés — affinez la recherche pour voir le reste.")
-                    .size(11.5)
-                    .color(p.text_dim),
+                text(tr(
+                    lang,
+                    "Affichage limité aux 180 premiers services filtrés — affinez la recherche pour voir le reste.",
+                    "Display capped at the first 180 filtered services — refine your search to see more.",
+                ))
+                .size(11.5)
+                .color(p.text_dim),
             );
             break;
         }
@@ -4651,7 +5144,12 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
         } else if !r.note.is_empty() {
             r.note.clone()
         } else {
-            "Arrêté pendant le jeu puis relancé automatiquement.".to_string()
+            tr(
+                lang,
+                "Arrêté pendant le jeu puis relancé automatiquement.",
+                "Stopped while playing and restarted automatically.",
+            )
+            .to_string()
         };
         let is_denied = r.denied;
         let mut title_row = row![
@@ -4665,17 +5163,17 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 widgets::pill_badge(p, "STK".to_string(), Tone::Success, false),
                 format!(
                     "Safe To Kill : {}",
-                    r.stk_reason.unwrap_or("Sans risque à arrêter temporairement.")
+                    r.stk_reason.unwrap_or(tr(lang, "Sans risque à arrêter temporairement.", "Safe to stop temporarily."))
                 ),
                 tooltip::Position::Top,
             ));
         }
         title_row = title_row.push(if is_denied {
-            widgets::pill_badge(p, "BLOQUÉ".to_string(), Tone::Warning, false)
+            widgets::pill_badge(p, tr(lang, "BLOQUÉ", "LOCKED").to_string(), Tone::Warning, false)
         } else if r.running {
-            widgets::pill_badge(p, "En cours".to_string(), Tone::Success, false)
+            widgets::pill_badge(p, tr(lang, "En cours", "Running").to_string(), Tone::Success, false)
         } else {
-            widgets::pill_badge(p, "Arrêté".to_string(), Tone::Neutral, false)
+            widgets::pill_badge(p, tr(lang, "Arrêté", "Stopped").to_string(), Tone::Neutral, false)
         });
         let display_line = if r.display_name.eq_ignore_ascii_case(&r.name) {
             desc
@@ -4700,7 +5198,10 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     }
 
     let list_el: Element<'a, Message> = if shown == 0 {
-        widgets::empty_state(p, "Aucun service ne correspond à ce filtre.".to_string())
+        widgets::empty_state(
+            p,
+            tr(lang, "Aucun service ne correspond à ce filtre.", "No service matches this filter.").to_string(),
+        )
     } else {
         list.into()
     };
@@ -4708,11 +5209,11 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     let svc_card = container(
         column![
             row![
-                text("Services Windows temporaires")
+                text(tr(lang, "Services Windows temporaires", "Temporary Windows services"))
                     .size(14)
                     .color(p.text)
                     .width(Length::Fill),
-                widgets::pill_badge(p, "StartType jamais modifié".to_string(), Tone::Neutral, false),
+                widgets::pill_badge(p, tr(lang, "Services Windows uniquement", "Windows services only").to_string(), Tone::Neutral, false),
             ]
             .align_y(Alignment::Center),
             toolbar,
@@ -4728,6 +5229,7 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 }
 
 fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
     let n = &app.snap.config.network;
     let rep = app.snap.net_analysis.as_ref();
     let score = rep.map(|r| r.quality_score);
@@ -4748,11 +5250,16 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
     .height(56);
 
     let net_head_title = if let Some(r) = rep {
-        format!("Qualité réseau : {}/100 ({})", r.quality_score, r.quality_label_fr)
+        format!(
+            "{} : {}/100 ({})",
+            tr(lang, "Qualité réseau", "Network quality"),
+            r.quality_score,
+            r.quality_label_fr
+        )
     } else if app.snap.net_active {
-        "Optimisations réseau ACTIVES".to_string()
+        tr(lang, "Optimisations réseau ACTIVES", "Network optimizations ACTIVE").to_string()
     } else {
-        "Réseau & Ping — Diagnostic ICMP natif".to_string()
+        tr(lang, "Réseau & Ping", "Network & Ping").to_string()
     };
 
     let head = container(
@@ -4772,27 +5279,27 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
             row![
                 text_btn(
                     p,
-                    "Analyser",
+                    tr(lang, "Analyser", "Analyze"),
                     Some(&app.icons.search),
                     BtnKind::AnalyzeSoft,
                     BtnSize::Regular,
                     false,
                     (!app.snap.net_busy).then_some(Message::SendWorker(WorkerCommand::AnalyzeNetworkNow)),
-                    "Tester les interfaces Wi-Fi/Ethernet, les DNS, les serveurs de jeu et le MTU.",
+                    tr(lang, "Tester les interfaces Wi-Fi/Ethernet, les DNS, les serveurs de jeu et le MTU.", "Test Wi-Fi/Ethernet links, DNS, game servers, and MTU."),
                 ),
                 text_btn(
                     p,
-                    "Optimiser",
+                    tr(lang, "Optimiser", "Optimize"),
                     None,
                     BtnKind::Optimize,
                     BtnSize::Regular,
                     false,
                     (!app.snap.net_busy).then_some(Message::SendWorker(WorkerCommand::ApplyNetworkNow)),
-                    "Appliquer les optimisations réseau sélectionnées avec sauvegarde rollback.",
+                    tr(lang, "Appliquer les optimisations réseau sélectionnées avec sauvegarde rollback.", "Apply selected network tweaks with rollback backup."),
                 ),
                 text_btn(
                     p,
-                    "Restaurer",
+                    tr(lang, "Restaurer", "Restore"),
                     None,
                     if app.snap.net_active {
                         BtnKind::Restore
@@ -4802,7 +5309,7 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
                     BtnSize::Regular,
                     false,
                     Some(Message::SendWorker(WorkerCommand::RestoreNetworkNow)),
-                    "Restaurer exactement la configuration réseau d'origine.",
+                    tr(lang, "Restaurer exactement la configuration réseau d'origine.", "Restore the exact original network configuration."),
                 ),
             ]
             .spacing(8)
@@ -4817,10 +5324,10 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
 
     let routes = container(
         row![
-            seg_button(p, "OFF".to_string(), n.routing_mode == NetworkRoutingMode::Off, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::Off)), "Ne pas modifier le routage entre Wi-Fi et Ethernet."),
-            seg_button(p, "Split Route".to_string(), n.routing_mode == NetworkRoutingMode::SplitRoute, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::SplitRoute)), "Diriger le trafic du jeu sur le lien le plus stable et le reste sur l'autre."),
-            seg_button(p, "Wi-Fi".to_string(), n.routing_mode == NetworkRoutingMode::WifiOnly, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::WifiOnly)), "Forcer le routage prioritaire sur l'interface Wi-Fi."),
-            seg_button(p, "Eth/USB".to_string(), n.routing_mode == NetworkRoutingMode::EthernetOnly, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::EthernetOnly)), "Forcer le routage prioritaire sur Ethernet / partage USB."),
+            seg_button(p, NetworkRoutingMode::Off.label(lang).to_string(), n.routing_mode == NetworkRoutingMode::Off, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::Off)), tr(lang, "Ne pas modifier le routage entre Wi-Fi et Ethernet.", "Do not alter routing between Wi-Fi and Ethernet.")),
+            seg_button(p, NetworkRoutingMode::SplitRoute.label(lang).to_string(), n.routing_mode == NetworkRoutingMode::SplitRoute, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::SplitRoute)), tr(lang, "Diriger le trafic du jeu sur le lien le plus stable et le reste sur l'autre.", "Route game traffic over the most stable link and other traffic over the other.")),
+            seg_button(p, NetworkRoutingMode::WifiOnly.label(lang).to_string(), n.routing_mode == NetworkRoutingMode::WifiOnly, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::WifiOnly)), tr(lang, "Forcer le routage prioritaire sur l'interface Wi-Fi.", "Prefer routing over Wi-Fi.")),
+            seg_button(p, NetworkRoutingMode::EthernetOnly.label(lang).to_string(), n.routing_mode == NetworkRoutingMode::EthernetOnly, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::EthernetOnly)), tr(lang, "Forcer le routage prioritaire sur Ethernet / partage USB.", "Prefer routing over Ethernet / USB tethering.")),
         ]
         .spacing(2)
         .wrap(),
@@ -4831,11 +5338,11 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
 
     let dns = container(
         row![
-            seg_button(p, "Système".to_string(), n.dns_preset == DnsPreset::System, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::System)), "Conserver les serveurs DNS configurés par Windows / votre box."),
-            seg_button(p, "1.1.1.1".to_string(), n.dns_preset == DnsPreset::Cloudflare, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::Cloudflare)), "Utiliser Cloudflare DNS (1.1.1.1) pendant le mode jeu."),
-            seg_button(p, "8.8.8.8".to_string(), n.dns_preset == DnsPreset::Google, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::Google)), "Utiliser Google DNS (8.8.8.8) pendant le mode jeu."),
-            seg_button(p, "9.9.9.9".to_string(), n.dns_preset == DnsPreset::Quad9, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::Quad9)), "Utiliser Quad9 DNS (9.9.9.9) pendant le mode jeu."),
-            seg_button(p, "OpenDNS".to_string(), n.dns_preset == DnsPreset::OpenDns, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::OpenDns)), "Utiliser OpenDNS pendant le mode jeu."),
+            seg_button(p, DnsPreset::System.label(lang).to_string(), n.dns_preset == DnsPreset::System, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::System)), tr(lang, "Conserver les serveurs DNS configurés par Windows / votre box.", "Keep system/router DNS servers.")),
+            seg_button(p, DnsPreset::Cloudflare.label(lang).to_string(), n.dns_preset == DnsPreset::Cloudflare, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::Cloudflare)), tr(lang, "Utiliser Cloudflare DNS (1.1.1.1) pendant le mode jeu.", "Use Cloudflare DNS (1.1.1.1) during Game Mode.")),
+            seg_button(p, DnsPreset::Google.label(lang).to_string(), n.dns_preset == DnsPreset::Google, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::Google)), tr(lang, "Utiliser Google DNS (8.8.8.8) pendant le mode jeu.", "Use Google DNS (8.8.8.8) during Game Mode.")),
+            seg_button(p, DnsPreset::Quad9.label(lang).to_string(), n.dns_preset == DnsPreset::Quad9, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::Quad9)), tr(lang, "Utiliser Quad9 DNS (9.9.9.9) pendant le mode jeu.", "Use Quad9 DNS (9.9.9.9) during Game Mode.")),
+            seg_button(p, DnsPreset::OpenDns.label(lang).to_string(), n.dns_preset == DnsPreset::OpenDns, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::OpenDns)), tr(lang, "Utiliser OpenDNS pendant le mode jeu.", "Use OpenDNS during Game Mode.")),
         ]
         .spacing(2)
         .wrap(),
@@ -4845,25 +5352,25 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
     .style(move |_| theme::segmented_wrap(p));
 
     let relay_lbl = if n.relay.protected_key_hex.is_empty() {
-        "Relais DNS/TLS Wi-Fi (CLI --set-relay)"
+        tr(lang, "Relais DNS/TLS Wi-Fi (CLI --set-relay)", "Wi-Fi DNS/TLS relay (CLI --set-relay)")
     } else {
-        "Relais transparent DNS/TLS Wi-Fi"
+        tr(lang, "Relais transparent DNS/TLS Wi-Fi", "Transparent Wi-Fi DNS/TLS relay")
     };
 
     let options_card = container(
         column![
-            text("Routage & DNS").size(14).color(p.text),
+            text(tr(lang, "Routage & DNS", "Routing & DNS")).size(14).color(p.text),
             routes,
             dns,
             widgets::hairline_h(p),
-            widgets::setting_row(p, "Appliquer auto au lancement d'un jeu".to_string(), None, n.optimize_on_game_start, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkOnGameStart))),
-            widgets::setting_row(p, "Désactiver Nagle (TCPNoDelay)".to_string(), None, n.disable_nagle, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkNagle))),
-            widgets::setting_row(p, "MMCSS sans bridage réseau".to_string(), None, n.disable_network_throttling, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkThrottling))),
-            widgets::setting_row(p, "QoS DSCP 46 (jeux UDP)".to_string(), None, n.qos_dscp_games, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkQos))),
-            widgets::setting_row(p, "Couper économie d'énergie NIC".to_string(), None, n.disable_nic_power_saving, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkNicPower))),
-            widgets::setting_row(p, "Désactiver LSO IPv4".to_string(), None, n.disable_lso_ipv4, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkLso))),
-            widgets::setting_row(p, "Couper scan Wi-Fi en arrière-plan".to_string(), None, n.disable_wlan_autoconfig, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkWlanAutoconfig))),
-            widgets::setting_row(p, "Ajuster MTU optimal automatiquement".to_string(), None, n.optimize_mtu, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkMtu))),
+            widgets::setting_row(p, tr(lang, "Appliquer auto au lancement d'un jeu", "Auto-apply on game launch").to_string(), None, n.optimize_on_game_start, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkOnGameStart))),
+            widgets::setting_row(p, tr(lang, "Désactiver Nagle (TCPNoDelay)", "Disable Nagle (TCPNoDelay)").to_string(), None, n.disable_nagle, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkNagle))),
+            widgets::setting_row(p, tr(lang, "MMCSS sans bridage réseau", "Disable MMCSS network throttling").to_string(), None, n.disable_network_throttling, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkThrottling))),
+            widgets::setting_row(p, tr(lang, "QoS DSCP 46 (jeux UDP)", "QoS DSCP 46 (UDP games)").to_string(), None, n.qos_dscp_games, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkQos))),
+            widgets::setting_row(p, tr(lang, "Couper économie d'énergie NIC", "Disable NIC power saving").to_string(), None, n.disable_nic_power_saving, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkNicPower))),
+            widgets::setting_row(p, tr(lang, "Désactiver LSO IPv4", "Disable IPv4 LSO").to_string(), None, n.disable_lso_ipv4, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkLso))),
+            widgets::setting_row(p, tr(lang, "Couper scan Wi-Fi en arrière-plan", "Pause background Wi-Fi scanning").to_string(), None, n.disable_wlan_autoconfig, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkWlanAutoconfig))),
+            widgets::setting_row(p, tr(lang, "Ajuster MTU optimal automatiquement", "Auto-tune optimal MTU").to_string(), None, n.optimize_mtu, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkMtu))),
             widgets::setting_row(p, relay_lbl.to_string(), None, n.relay.enabled, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkRelay))),
         ]
         .spacing(10),
@@ -4879,8 +5386,11 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
         let (val, col) = match stats {
             Some(s) if s.received > 0 => (
                 format!(
-                    "{:.0} ms · {:.0}% perte · j {:.0}",
-                    s.avg_ms, s.loss_percent, s.jitter_ms
+                    "{:.0} ms · {:.0}% {} · j {:.0}",
+                    s.avg_ms,
+                    s.loss_percent,
+                    tr(lang, "perte", "loss"),
+                    s.jitter_ms
                 ),
                 if s.loss_percent == 0.0 && s.avg_ms <= 50.0 {
                     p.success
@@ -4890,13 +5400,13 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
                     p.danger
                 },
             ),
-            Some(_) => ("Hors ligne / timeout".to_string(), p.danger),
-            None => ("Non testé".to_string(), p.text_dim),
+            Some(_) => (tr(lang, "Hors ligne / timeout", "Offline / timeout").to_string(), p.danger),
+            None => (tr(lang, "Non testé", "Not tested").to_string(), p.text_dim),
         };
         container(
             column![
                 text(title).size(10.5).color(p.text_faint),
-                text(label.unwrap_or("En attente").to_string())
+                text(label.unwrap_or(tr(lang, "En attente", "Waiting")).to_string())
                     .size(11.5)
                     .color(p.text_dim),
                 text(val).size(12.5).color(col),
@@ -4912,7 +5422,12 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
     let table_el: Element<'a, Message> = match rep {
         None => widgets::empty_state(
             p,
-            "Lancez « Analyser » pour mesurer vos liens, DNS, serveurs de jeu et Path MTU.".to_string(),
+            tr(
+                lang,
+                "Lancez « Analyser » pour mesurer vos liens, DNS, serveurs de jeu et Path MTU.",
+                "Run 'Analyze' to measure your links, DNS, game servers, and Path MTU.",
+            )
+            .to_string(),
         ),
         Some(r) => {
             let mut t = column![].spacing(4).width(Length::Fill);
@@ -4981,11 +5496,11 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
         container(
             column![
                 row![
-                    text("DNS & serveurs de jeu").size(14).color(p.text).width(Length::Fill),
+                    text(tr(lang, "DNS & serveurs de jeu", "DNS & game servers")).size(14).color(p.text).width(Length::Fill),
                     widgets::pill_badge(
                         p,
                         rep.and_then(|r| r.discovered_mtu)
-                            .map(|m| format!("MTU {m} o"))
+                            .map(|m| format!("MTU {m} {}", tr(lang, "o", "B")))
                             .unwrap_or_else(|| "MTU n/a".to_string()),
                         Tone::Accent,
                         false,
@@ -5015,11 +5530,16 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
 // -------- Page 5 : Paramètres --------
 
 fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let lang = app.lang();
     let header = column![
-        text("Paramètres").size(19).color(p.text),
-        text("Thème, privilèges, mises à jour, automatisation, relance et journal d'activité.")
-            .size(12.5)
-            .color(p.text_dim),
+        text(tr(lang, "Paramètres", "Settings")).size(19).color(p.text),
+        text(tr(
+            lang,
+            "Langue, thème, privilèges, mises à jour, automatisation, relance et journal d'activité.",
+            "Language, theme, privileges, updates, automation, relaunch, and activity log.",
+        ))
+        .size(12.5)
+        .color(p.text_dim),
     ]
     .spacing(2);
 
@@ -5028,37 +5548,70 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
     } else {
         text_btn(
             p,
-            "Relancer",
+            tr(lang, "Relancer", "Relaunch"),
             Some(&app.icons.shield),
             BtnKind::Restore,
             BtnSize::Regular,
             false,
             Some(Message::RelaunchAdmin),
-            "Relancer DFWOptimizer avec les droits administrateur (UAC).",
+            tr(
+                lang,
+                "Relancer DFWOptimizer avec les droits administrateur (UAC).",
+                "Relaunch DFWOptimizer with administrator privileges (UAC).",
+            ),
         )
     };
+
+    let lang_picker = container(
+        row![
+            text_btn(
+                p,
+                "Français",
+                None,
+                BtnKind::Seg(lang == Lang::Fr),
+                BtnSize::Compact,
+                false,
+                Some(Message::SendWorker(WorkerCommand::SetLanguage(Lang::Fr))),
+                "Afficher l'interface et la zone de notification en français.",
+            ),
+            text_btn(
+                p,
+                "English",
+                None,
+                BtnKind::Seg(lang == Lang::En),
+                BtnSize::Compact,
+                false,
+                Some(Message::SendWorker(WorkerCommand::SetLanguage(Lang::En))),
+                "Display the interface and system tray in English.",
+            ),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center),
+    )
+    .padding(3)
+    .style(move |_| theme::segmented_wrap(p));
 
     let theme_picker = container(
         row![
             text_btn(
                 p,
-                "Sombre",
+                tr(lang, "Sombre", "Dark"),
                 Some(&app.icons.moon),
                 BtnKind::Seg(app.dark),
                 BtnSize::Compact,
                 false,
                 Some(Message::SetTheme(true)),
-                "Activer le thème Obsidian sombre.",
+                tr(lang, "Activer le thème sombre.", "Enable dark theme."),
             ),
             text_btn(
                 p,
-                "Clair",
+                tr(lang, "Clair", "Light"),
                 Some(&app.icons.sun),
                 BtnKind::Seg(!app.dark),
                 BtnSize::Compact,
                 false,
                 Some(Message::SetTheme(false)),
-                "Activer le thème clair Crisp Light.",
+                tr(lang, "Activer le thème clair.", "Enable light theme."),
             ),
         ]
         .spacing(2)
@@ -5069,11 +5622,25 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
 
     let look_card = container(
         column![
-            text("Apparence & Privilèges").size(14).color(p.text),
+            text(tr(lang, "Apparence & Privilèges", "Appearance & Privileges")).size(14).color(p.text),
             row![
                 column![
-                    text("Thème de l'interface").size(12.5).color(p.text),
-                    text("Synchronisé avec la barre de titre Windows.")
+                    text(tr(lang, "Langue", "Language")).size(12.5).color(p.text),
+                    text(tr(lang, "Interface et menu de la zone de notification.", "Interface and system tray menu."))
+                        .size(11.5)
+                        .color(p.text_dim),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                lang_picker,
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            widgets::hairline_h(p),
+            row![
+                column![
+                    text(tr(lang, "Thème de l'interface", "Interface theme")).size(12.5).color(p.text),
+                    text(tr(lang, "Synchronisé avec la barre de titre Windows.", "Synced with the Windows title bar."))
                         .size(11.5)
                         .color(p.text_dim),
                 ]
@@ -5086,11 +5653,11 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
             widgets::hairline_h(p),
             row![
                 column![
-                    text("Privilèges administrateur").size(12.5).color(p.text),
+                    text(tr(lang, "Privilèges administrateur", "Administrator privileges")).size(12.5).color(p.text),
                     text(if app.snap.elevated {
-                        "Nettoyeur RAM, services, alimentation et réseau actifs."
+                        tr(lang, "Nettoyeur RAM, services, alimentation et réseau actifs.", "RAM cleaner, services, power plan, and network tools active.")
                     } else {
-                        "Relancez en administrateur pour activer toutes les fonctions."
+                        tr(lang, "Relancez en administrateur pour activer toutes les fonctions.", "Relaunch as administrator to enable all features.")
                     })
                     .size(11.5)
                     .color(p.text_dim),
@@ -5105,49 +5672,49 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
             row![
                 small_btn(
                     p,
-                    "Ouvrir config.json",
+                    tr(lang, "Ouvrir config.json", "Open config.json"),
                     Some(Message::OpenConfig),
-                    "Ouvrir le fichier de configuration dans votre éditeur par défaut.",
+                    tr(lang, "Ouvrir le fichier de configuration dans votre éditeur par défaut.", "Open config.json in your default editor."),
                 ),
                 text_btn(
                     p,
-                    "Recharger",
+                    tr(lang, "Recharger", "Reload"),
                     None,
                     BtnKind::Restore,
                     BtnSize::Regular,
                     false,
                     Some(Message::SendWorker(WorkerCommand::ReloadConfig)),
-                    "Recharger config.json depuis le disque sans redémarrer.",
+                    tr(lang, "Recharger config.json depuis le disque sans redémarrer.", "Reload config.json from disk without restarting."),
                 ),
                 text_btn(
                     p,
-                    "Exporter",
+                    tr(lang, "Exporter", "Export"),
                     None,
                     BtnKind::Restore,
                     BtnSize::Regular,
                     false,
                     (!app.file_dialog_open).then_some(Message::StartExportConfig),
-                    "Exporter toute la configuration (règles, whitelists, profils) vers un fichier .json.",
+                    tr(lang, "Exporter toute la configuration (règles, whitelists, profils) vers un fichier .json.", "Export full configuration (rules, whitelists, profiles) to a .json file."),
                 ),
                 text_btn(
                     p,
-                    "Importer",
+                    tr(lang, "Importer", "Import"),
                     None,
                     BtnKind::AnalyzeSoft,
                     BtnSize::Regular,
                     false,
                     (!app.file_dialog_open).then_some(Message::StartImportConfig),
-                    "Importer et valider un fichier config.json existant avant application.",
+                    tr(lang, "Importer et valider un fichier config.json existant avant application.", "Import and validate an existing config.json file before applying."),
                 ),
                 text_btn(
                     p,
-                    "Simulation",
+                    tr(lang, "Simulation", "Dry run"),
                     None,
                     BtnKind::AnalyzeSoft,
                     BtnSize::Regular,
                     false,
                     Some(Message::SendWorker(WorkerCommand::RunDryRun)),
-                    "Simuler les actions du mode jeu sans modifier le système.",
+                    tr(lang, "Simuler les actions du mode jeu sans modifier le système.", "Simulate Game Mode actions without changing the system."),
                 ),
             ]
             .spacing(8)
@@ -5161,34 +5728,42 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
 
     let auto_card = container(
         column![
-            text("Automatisation & Jeux").size(14).color(p.text),
+            text(tr(lang, "Automatisation & Jeux", "Automation & Games")).size(14).color(p.text),
             widgets::setting_row(
                 p,
-                "Surveillance passive".to_string(),
-                Some("Détecte les jeux sans OpenProcess ni injection.".to_string()),
+                tr(lang, "Surveillance passive", "Passive monitoring").to_string(),
+                Some(tr(lang, "Détecte automatiquement vos jeux lancés.", "Automatically detects running games.").to_string()),
                 app.snap.watching,
                 Some(|_| Message::ToggleWatch),
             ),
             widgets::setting_row(
                 p,
-                "Activer le mode jeu automatiquement".to_string(),
-                Some("Ferme les apps armées et applique les optimisations au lancement d'un jeu.".to_string()),
+                tr(lang, "Activer le mode jeu automatiquement", "Auto-enable Game Mode").to_string(),
+                Some(tr(lang, "Ferme les apps armées et applique les optimisations au lancement d'un jeu.", "Closes armed apps and applies optimizations when a game starts.").to_string()),
                 app.snap.config.auto_optimize_on_game_start,
                 Some(|_| Message::SendWorker(WorkerCommand::ToggleAutoOptimizeOnGameStart)),
+            ),
+            widgets::setting_row(
+                p,
+                tr(lang, "Réduire dans les icônes cachées au mode jeu", "Minimize to system tray on Game Mode").to_string(),
+                Some(tr(lang, "Masque la fenêtre et libère la mémoire UI dès que le mode jeu s'active.", "Hides the window and frees UI memory as soon as Game Mode activates.").to_string()),
+                app.snap.config.minimize_to_tray_on_game_mode,
+                Some(|_| Message::SendWorker(WorkerCommand::ToggleMinimizeToTrayOnGameMode)),
             ),
             widgets::hairline_h(p),
             text_btn(
                 p,
                 format!(
-                    "Configurer la whitelist par jeu ({})",
+                    "{} ({})",
+                    tr(lang, "Ouvrir Mes Jeux", "Open My Games"),
                     app.snap.config.game_whitelists.len()
                 ),
-                Some(&app.icons.shield),
+                Some(&app.icons.gamepad),
                 BtnKind::Protect,
                 BtnSize::Regular,
                 true,
-                Some(Message::Goto(NavTab::Apps, Some(AppsSubTab::GameWhitelist), None, None)),
-                "Ouvrir la configuration des applications à garder ouvertes pour chaque jeu.",
+                Some(Message::Goto(NavTab::Games, None, None, None)),
+                tr(lang, "Configurer les jeux installés, profils et règles par jeu.", "Configure installed games, profiles, and per-game rules."),
             ),
         ]
         .spacing(12),
@@ -5206,7 +5781,7 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
     let mut excl_chips = row![].spacing(6);
     if app.snap.config.relaunch_exclusions.is_empty() {
         excl_chips = excl_chips.push(
-            text("Aucune exclusion de relance.")
+            text(tr(lang, "Aucune exclusion de relance.", "No relaunch exclusions."))
                 .size(11.5)
                 .color(p.text_dim),
         );
@@ -5224,7 +5799,7 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
                             false,
                             BtnKind::Ghost,
                             Some(Message::SendWorker(WorkerCommand::RemoveRelaunchExclusion(ex_c))),
-                            "Autoriser de nouveau la relance automatique de cette application.",
+                            tr(lang, "Autoriser de nouveau la relance automatique de cette application.", "Allow auto-relaunch for this app again."),
                             tooltip::Position::Top,
                         ),
                     ]
@@ -5242,10 +5817,14 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
         column![
             row![
                 column![
-                    text("Relance automatique à la fin").size(14).color(p.text),
-                    text("Un snapshot exact capture tout ce qui tournait avant l'optimisation (premier plan ou arrière-plan). Tout est relancé à la fin sauf les exclusions ci-dessous.")
-                        .size(12)
-                        .color(p.text_dim),
+                    text(tr(lang, "Relance automatique à la fin", "Auto-relaunch when done")).size(14).color(p.text),
+                    text(tr(
+                        lang,
+                        "Un snapshot capture tout ce qui tournait avant l'optimisation (premier plan ou arrière-plan). Tout est relancé à la fin sauf les exclusions ci-dessous.",
+                        "A snapshot captures everything running before optimization (foreground or background). Everything is relaunched afterward except the exclusions below.",
+                    ))
+                    .size(12)
+                    .color(p.text_dim),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -5258,19 +5837,22 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
             .align_y(Alignment::Center),
             widgets::hairline_h(p),
             row![
-                text_input("Ne pas relancer cette application (ex: Discord.exe)", &app.new_relaunch_excl)
-                    .on_input(Message::NewRelaunchExclChanged)
-                    .on_submit(Message::SubmitRelaunchExcl)
-                    .padding([6, 10])
-                    .size(12)
-                    .width(Length::Fill)
-                    .style(theme::text_input_style(p)),
+                text_input(
+                    tr(lang, "Ne pas relancer cette application (ex: Discord.exe)", "Do not relaunch this app (e.g. Discord.exe)"),
+                    &app.new_relaunch_excl,
+                )
+                .on_input(Message::NewRelaunchExclChanged)
+                .on_submit(Message::SubmitRelaunchExcl)
+                .padding([6, 10])
+                .size(12)
+                .width(Length::Fill)
+                .style(theme::text_input_style(p)),
                 small_btn_icon(
                     p,
                     &app.icons.plus,
-                    "Exclure",
+                    tr(lang, "Exclure", "Exclude"),
                     Some(Message::SubmitRelaunchExcl),
-                    "Empêcher la relance automatique de cette application à la fin du jeu.",
+                    tr(lang, "Empêcher la relance automatique de cette application à la fin du jeu.", "Prevent this app from relaunching automatically after the game closes."),
                 ),
             ]
             .spacing(8)
@@ -5293,6 +5875,7 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
 }
 
 fn view_updates_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let lang = app.lang();
     let (badge_label, badge_tone, detail, progress, primary_action): (
         String,
         Tone,
@@ -5301,13 +5884,13 @@ fn view_updates_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
         Element<'a, Message>,
     ) = match &app.snap.update_status {
         UpdateStatus::Idle => (
-            "Prêt".to_string(),
+            tr(lang, "Prêt", "Ready").to_string(),
             Tone::Neutral,
-            "Aucune vérification effectuée depuis le démarrage.".to_string(),
+            tr(lang, "Aucune vérification effectuée depuis le démarrage.", "Not checked since startup.").to_string(),
             None,
             text_btn(
                 p,
-                "Rechercher une mise à jour",
+                tr(lang, "Rechercher une mise à jour", "Check for updates"),
                 None,
                 BtnKind::AnalyzeSoft,
                 BtnSize::Regular,
@@ -5315,33 +5898,37 @@ fn view_updates_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 Some(Message::SendWorker(WorkerCommand::CheckForUpdates {
                     manual: true,
                 })),
-                "Interroger GitHub Releases pour vérifier si une nouvelle version existe.",
+                tr(lang, "Interroger GitHub Releases pour vérifier si une nouvelle version existe.", "Query GitHub Releases to check for a newer version."),
             ),
         ),
         UpdateStatus::Checking => (
-            "Vérification…".to_string(),
+            tr(lang, "Vérification…", "Checking…").to_string(),
             Tone::Accent,
-            "Interrogation sécurisée de GitHub Releases…".to_string(),
+            tr(lang, "Interrogation sécurisée de GitHub Releases…", "Checking GitHub Releases…").to_string(),
             None,
             text_btn(
                 p,
-                "Vérification…",
+                tr(lang, "Vérification…", "Checking…"),
                 None,
                 BtnKind::Secondary,
                 BtnSize::Regular,
                 false,
                 None,
-                "Vérification en cours auprès de GitHub Releases.",
+                tr(lang, "Vérification en cours auprès de GitHub Releases.", "Checking GitHub Releases."),
             ),
         ),
         UpdateStatus::UpToDate { checked_version } => (
-            "À jour".to_string(),
+            tr(lang, "À jour", "Up to date").to_string(),
             Tone::Success,
-            format!("Vous utilisez la dernière version publiée ({checked_version})."),
+            if lang == Lang::En {
+                format!("You are running the latest published version ({checked_version}).")
+            } else {
+                format!("Vous utilisez la dernière version publiée ({checked_version}).")
+            },
             None,
             text_btn(
                 p,
-                "Revérifier",
+                tr(lang, "Revérifier", "Check again"),
                 None,
                 BtnKind::AnalyzeSoft,
                 BtnSize::Regular,
@@ -5349,36 +5936,48 @@ fn view_updates_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 Some(Message::SendWorker(WorkerCommand::CheckForUpdates {
                     manual: true,
                 })),
-                "Lancer une nouvelle vérification de mise à jour sur GitHub Releases.",
+                tr(lang, "Lancer une nouvelle vérification de mise à jour sur GitHub Releases.", "Run another update check on GitHub Releases."),
             ),
         ),
         UpdateStatus::Available(rel) => {
             let mb = rel.gui_size as f64 / (1024.0 * 1024.0);
+            let unit = tr(lang, "Mo", "MB");
             let desc = if rel.notes_summary.is_empty() {
-                format!(
-                    "Nouvelle version {} ({mb:.2} Mo) prête à être installée sans retélécharger l'installeur.",
-                    rel.display_version
-                )
+                if lang == Lang::En {
+                    format!(
+                        "New version {} ({mb:.2} {unit}) ready to install without re-downloading the installer.",
+                        rel.display_version
+                    )
+                } else {
+                    format!(
+                        "Nouvelle version {} ({mb:.2} {unit}) prête à être installée sans retélécharger l'installeur.",
+                        rel.display_version
+                    )
+                }
             } else {
                 format!(
-                    "Version {} ({mb:.2} Mo) — {}",
+                    "Version {} ({mb:.2} {unit}) — {}",
                     rel.display_version, rel.notes_summary
                 )
             };
             (
-                "Mise à jour disponible".to_string(),
+                tr(lang, "Mise à jour disponible", "Update available").to_string(),
                 Tone::Accent,
                 desc,
                 None,
                 text_btn(
                     p,
-                    "Installer et redémarrer",
+                    tr(lang, "Installer et redémarrer", "Install & restart"),
                     None,
                     BtnKind::Analyze,
                     BtnSize::Regular,
                     false,
                     Some(Message::SendWorker(WorkerCommand::InstallUpdateAndRestart)),
-                    "Télécharger, vérifier le SHA-256, remplacer l'exécutable et redémarrer.",
+                    tr(
+                        lang,
+                        "Télécharger, vérifier le SHA-256, remplacer l'exécutable et redémarrer.",
+                        "Download, verify SHA-256, replace the executable, and restart.",
+                    ),
                 ),
             )
         }
@@ -5393,50 +5992,55 @@ fn view_updates_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 0.0
             };
             (
-                format!("Téléchargement ({pct:.0}%)"),
+                format!("{} ({pct:.0}%)", tr(lang, "Téléchargement", "Downloading")),
                 Tone::Accent,
                 format!(
-                    "{version} — {} / {} (vérification SHA-256 à la fin)",
-                    view_model::format_bytes_fr(*downloaded_bytes),
-                    view_model::format_bytes_fr(*total_bytes)
+                    "{version} — {} / {} ({})",
+                    view_model::format_bytes(*downloaded_bytes, lang),
+                    view_model::format_bytes(*total_bytes, lang),
+                    tr(lang, "vérification SHA-256 à la fin", "SHA-256 verified on completion")
                 ),
                 Some(pct),
                 text_btn(
                     p,
-                    "Annuler",
+                    tr(lang, "Annuler", "Cancel"),
                     None,
                     BtnKind::Kill,
                     BtnSize::Regular,
                     false,
                     Some(Message::SendWorker(WorkerCommand::CancelUpdateDownload)),
-                    "Interrompre le téléchargement en cours.",
+                    tr(lang, "Interrompre le téléchargement en cours.", "Cancel the current download."),
                 ),
             )
         }
         UpdateStatus::Applying { version } => (
-            "Installation…".to_string(),
+            tr(lang, "Installation…", "Installing…").to_string(),
             Tone::Warning,
-            format!("Remplacement atomique de {version} et redémarrage automatique…"),
+            if lang == Lang::En {
+                format!("Atomically replacing {version} and restarting automatically…")
+            } else {
+                format!("Remplacement atomique de {version} et redémarrage automatique…")
+            },
             Some(100.0),
             text_btn(
                 p,
-                "Redémarrage…",
+                tr(lang, "Redémarrage…", "Restarting…"),
                 None,
                 BtnKind::Secondary,
                 BtnSize::Regular,
                 false,
                 None,
-                "L'application va redémarrer automatiquement après le remplacement.",
+                tr(lang, "L'application va redémarrer automatiquement après le remplacement.", "The app will restart automatically once replaced."),
             ),
         ),
         UpdateStatus::Error(err) => (
-            "Erreur".to_string(),
+            tr(lang, "Erreur", "Error").to_string(),
             Tone::Danger,
             err.clone(),
             None,
             text_btn(
                 p,
-                "Réessayer",
+                tr(lang, "Réessayer", "Retry"),
                 None,
                 BtnKind::Secondary,
                 BtnSize::Regular,
@@ -5444,7 +6048,7 @@ fn view_updates_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 Some(Message::SendWorker(WorkerCommand::CheckForUpdates {
                     manual: true,
                 })),
-                "Relancer la recherche de mise à jour.",
+                tr(lang, "Relancer la recherche de mise à jour.", "Retry checking for updates."),
             ),
         ),
     };
@@ -5453,14 +6057,15 @@ fn view_updates_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
         row![
             column![
                 row![
-                    text("Mises à jour").size(14).color(p.text),
+                    text(tr(lang, "Mises à jour", "Updates")).size(14).color(p.text),
                     widgets::pill_badge(p, badge_label, badge_tone, true),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .wrap(),
                 text(format!(
-                    "Version installée : {}",
+                    "{} : {}",
+                    tr(lang, "Version installée", "Installed version"),
                     updater::current_display_version()
                 ))
                 .size(11.5)
@@ -5482,8 +6087,12 @@ fn view_updates_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 
     content = content.push(widgets::hairline_h(p)).push(widgets::setting_row(
         p,
-        "Vérifier automatiquement au démarrage".to_string(),
-        Some("Compare l'empreinte SHA-256 et la version via GitHub Releases sans rien installer sans votre accord.".to_string()),
+        tr(lang, "Vérifier automatiquement au démarrage", "Check automatically at startup").to_string(),
+        Some(tr(
+            lang,
+            "Vérifie l'empreinte SHA-256 et la version sans rien installer sans votre accord.",
+            "Verifies SHA-256 and version without installing anything automatically.",
+        ).to_string()),
         app.snap.config.auto_check_updates,
         Some(|_| Message::SendWorker(WorkerCommand::ToggleAutoCheckUpdates)),
     ));
@@ -5498,12 +6107,13 @@ fn view_updates_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 // -------- Carte Journal d'activité (Paramètres) --------
 
 fn view_logs_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let lang = app.lang();
     let preview = app
         .snap
         .logs
         .back()
         .map(String::as_str)
-        .unwrap_or("Prêt.");
+        .unwrap_or(tr(lang, "Prêt.", "Ready."));
     let chev = if app.logs_expanded {
         &app.icons.chevron_up
     } else {
@@ -5512,7 +6122,7 @@ fn view_logs_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 
     let header = row![
         row![
-            text("Journal d'activité").size(14).color(p.text),
+            text(tr(lang, "Journal d'activité", "Activity log")).size(14).color(p.text),
             widgets::pill_badge(p, app.snap.logs.len().to_string(), Tone::Neutral, false),
         ]
         .spacing(8)
@@ -5520,27 +6130,31 @@ fn view_logs_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
         .width(Length::Fill),
         text_btn(
             p,
-            if app.logs_expanded { "Replier" } else { "Déplier" },
+            if app.logs_expanded {
+                tr(lang, "Replier", "Collapse")
+            } else {
+                tr(lang, "Déplier", "Expand")
+            },
             Some(chev),
             BtnKind::Secondary,
             BtnSize::Compact,
             false,
             Some(Message::ToggleLogs),
             if app.logs_expanded {
-                "Masquer les lignes détaillées du journal."
+                tr(lang, "Masquer les lignes détaillées du journal.", "Hide detailed log entries.")
             } else {
-                "Afficher toutes les lignes récentes du journal."
+                tr(lang, "Afficher toutes les lignes récentes du journal.", "Show all recent log entries.")
             },
         ),
         text_btn(
             p,
-            "Copier",
+            tr(lang, "Copier", "Copy"),
             Some(&app.icons.copy),
             BtnKind::Outline,
             BtnSize::Compact,
             false,
             Some(Message::CopyLogs),
-            "Copier tout le journal dans le presse-papiers.",
+            tr(lang, "Copier tout le journal dans le presse-papiers.", "Copy the full log to the clipboard."),
         ),
     ]
     .spacing(8)
@@ -5550,7 +6164,7 @@ fn view_logs_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
         let mut lines = column![].spacing(3).width(Length::Fill);
         if app.snap.logs.is_empty() {
             lines = lines.push(
-                text("Aucune entrée dans le journal pour le moment.")
+                text(tr(lang, "Aucune entrée dans le journal pour le moment.", "No log entries yet."))
                     .size(11.5)
                     .font(FONT_MONO)
                     .color(p.text_faint),

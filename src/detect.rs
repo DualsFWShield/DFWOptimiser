@@ -247,10 +247,15 @@ pub const GAME_LAUNCHER_PROCESSES: &[&str] = &[
 
 /// AppIDs Steam correspondant à des outils / fonds d'écran / utilitaires (pas des jeux).
 pub const NON_GAME_STEAM_APP_IDS: &[u32] = &[
+    228980,  // Steamworks Common Redistributables
     431960,  // Wallpaper Engine
     993090,  // Lossless Scaling
     629520,  // Soundpad
+    1070560, // Steam Linux Runtime
     1366800, // Crosshair X
+    1391110, // Steam Linux Runtime - Soldier
+    1628350, // Steam Linux Runtime - Sniper
+    1812620, // DSX
     388080,  // Borderless Gaming
     1905180, // OBS Studio
     250820,  // SteamVR

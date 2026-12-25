@@ -52,13 +52,18 @@ impl NetworkRoutingMode {
         NetworkRoutingMode::EthernetOnly,
     ];
 
-    pub fn label_fr(self) -> &'static str {
+    pub fn label(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::tr;
         match self {
             NetworkRoutingMode::Off => "OFF",
             NetworkRoutingMode::SplitRoute => "Split Route",
             NetworkRoutingMode::WifiOnly => "Wi-Fi",
-            NetworkRoutingMode::EthernetOnly => "Eth/USB",
+            NetworkRoutingMode::EthernetOnly => tr(lang, "Eth/USB", "Eth/USB"),
         }
+    }
+
+    pub fn label_fr(self) -> &'static str {
+        self.label(crate::i18n::Lang::Fr)
     }
 
     pub fn cli_key(self) -> &'static str {
@@ -106,14 +111,19 @@ impl DnsPreset {
         DnsPreset::OpenDns,
     ];
 
-    pub fn label_fr(self) -> &'static str {
+    pub fn label(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::tr;
         match self {
-            DnsPreset::System => "Système",
+            DnsPreset::System => tr(lang, "Système", "System"),
             DnsPreset::Cloudflare => "1.1.1.1",
             DnsPreset::Google => "8.8.8.8",
             DnsPreset::Quad9 => "9.9.9.9",
             DnsPreset::OpenDns => "OpenDNS",
         }
+    }
+
+    pub fn label_fr(self) -> &'static str {
+        self.label(crate::i18n::Lang::Fr)
     }
 
     pub fn cli_key(self) -> &'static str {

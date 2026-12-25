@@ -1156,6 +1156,19 @@ pub fn pick_import_json_path() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Demande à Windows de réduire immédiatement la mémoire résidente (Working Set) du processus courant.
+/// Ne nécessite aucun privilège administrateur.
+#[cfg(windows)]
+pub fn trim_current_process_working_set() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_current_process_working_set() {}
+
 /// Exécute une commande utilitaire (ex. `powercfg`, `nvidia-smi`) sans fenêtre flash sous Windows.
 pub fn run_hidden_command(program: &str, args: &[&str]) -> Result<Output, String> {
     let mut cmd = Command::new(program);

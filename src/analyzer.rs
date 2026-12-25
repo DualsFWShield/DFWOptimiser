@@ -27,15 +27,20 @@ pub enum AppStopStatus {
 }
 
 impl AppStopStatus {
-    pub fn short_label(&self) -> &'static str {
+    pub fn short_label_lang(&self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::tr;
         match self {
             AppStopStatus::KillEnabled => "Kill ON",
             AppStopStatus::KillDisabled => "Kill OFF",
             AppStopStatus::Whitelisted => "Whitelist",
-            AppStopStatus::StoppableCandidate => "Non essentielle",
-            AppStopStatus::Protected(_) => "Protégé",
-            AppStopStatus::BackgroundOther => "Système / Fond",
+            AppStopStatus::StoppableCandidate => tr(lang, "Non essentielle", "Non-essential"),
+            AppStopStatus::Protected(_) => tr(lang, "Protégé", "Protected"),
+            AppStopStatus::BackgroundOther => tr(lang, "Arrière-plan", "Background"),
         }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        self.short_label_lang(crate::i18n::Lang::Fr)
     }
 }
 

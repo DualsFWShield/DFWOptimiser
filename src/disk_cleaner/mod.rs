@@ -50,34 +50,54 @@ impl DiskCleanPreset {
         ]
     }
 
-    pub fn label_fr(self) -> &'static str {
+    pub fn label(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::tr;
         match self {
-            Self::Default => "Défaut",
+            Self::Default => tr(lang, "Défaut", "Default"),
             Self::Safe => "Safe",
             Self::LogoffRisk => "Logoff risk",
-            Self::Aggressive => "Agressif",
-            Self::All => "Tout",
+            Self::Aggressive => tr(lang, "Agressif", "Aggressive"),
+            Self::All => tr(lang, "Tout", "All"),
+        }
+    }
+
+    pub fn label_fr(self) -> &'static str {
+        self.label(crate::i18n::Lang::Fr)
+    }
+
+    pub fn hint(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::tr;
+        match self {
+            Self::Default => tr(
+                lang,
+                "Défauts recommandés : temporaires, journaux, crashs et caches sans risque.",
+                "Recommended defaults: safe temp files, logs, crash dumps, and pure caches.",
+            ),
+            Self::Safe => tr(
+                lang,
+                "Le plus strict : uniquement temporaires, journaux et rapports de crash.",
+                "Strictest preset: temporary files, logs, and crash reports only.",
+            ),
+            Self::LogoffRisk => tr(
+                lang,
+                "Défaut + cookies, sessions et identifiants (peut déconnecter des sites/apps).",
+                "Default plus cookies, sessions, and logins (may sign you out).",
+            ),
+            Self::Aggressive => tr(
+                lang,
+                "Tout sauf les règles à risque, volumes Windows et anti-cheat.",
+                "Everything except warned rules, Windows volume caches, and anti-cheat.",
+            ),
+            Self::All => tr(
+                lang,
+                "Toutes les règles, y compris celles avec avertissement.",
+                "All rules, including entries with warnings.",
+            ),
         }
     }
 
     pub fn hint_fr(self) -> &'static str {
-        match self {
-            Self::Default => {
-                "Défauts intégrés : déchets sans risque (temp, logs, crashs, caches web purs)."
-            }
-            Self::Safe => {
-                "Le plus strict : uniquement fichiers temporaires, journaux et rapports de crash (aucun cache)."
-            }
-            Self::LogoffRisk => {
-                "Défaut + cookies, sessions et identifiants : peut vous déconnecter de sites/apps."
-            }
-            Self::Aggressive => {
-                "Tout sauf les règles avec avertissement explicite, volumes Windows Disk Cleanup et anti-cheat (inclut shaders, historiques, caches dev et registre)."
-            }
-            Self::All => {
-                "Toutes les règles, y compris celles avec avertissement (Corbeille, anciennes versions de Windows, etc.). À utiliser en connaissance de cause."
-            }
-        }
+        self.hint(crate::i18n::Lang::Fr)
     }
 }
 

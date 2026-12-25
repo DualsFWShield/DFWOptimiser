@@ -128,6 +128,12 @@ pub struct Config {
     /// Vérifie automatiquement la disponibilité d'une mise à jour au démarrage de la GUI.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Langue d'affichage de l'interface (`fr` ou `en`).
+    #[serde(default)]
+    pub language: crate::i18n::Lang,
+    /// Réduit automatiquement la fenêtre dans la zone de notification à l'activation du mode jeu.
+    #[serde(default)]
+    pub minimize_to_tray_on_game_mode: bool,
     #[serde(default = "default_true")]
     pub manage_power_plan: bool,
     #[serde(default = "default_power_plan_guid")]
@@ -198,6 +204,8 @@ impl Default for Config {
             detect_fullscreen_d3d: true,
             auto_optimize_on_game_start: true,
             auto_check_updates: true,
+            language: crate::i18n::Lang::Fr,
+            minimize_to_tray_on_game_mode: false,
             manage_power_plan: true,
             game_power_plan_guid: default_power_plan_guid(),
             relaunch_all_closed_apps: true,
@@ -475,12 +483,28 @@ impl Config {
             let trimmed = extra.trim();
             if trimmed.is_empty()
                 || safety::is_process_denied(trimmed)
+                || safety::is_windows_service_backed_process(trimmed)
                 || safety::is_watched_process(trimmed, &eff.watch_processes)
-                || safety::is_whitelisted_process(trimmed, &eff.whitelist_processes)
             {
                 continue;
             }
             let norm = safety::normalize_process_name(trimmed);
+            // Une règle explicite "fermer pour ce jeu" prime temporairement sur la whitelist globale.
+            eff.whitelist_processes
+                .retain(|w| safety::normalize_process_name(w) != norm);
+            let default_force = matches!(
+                norm.as_str(),
+                "dfw-audio"
+                    | "spotify"
+                    | "discord"
+                    | "discordptb"
+                    | "discordcanary"
+                    | "overwolf"
+                    | "medal"
+                    | "wallpaper64"
+                    | "wallpaper32"
+                    | "lively"
+            );
             if let Some(existing) = eff
                 .kill_processes
                 .iter_mut()
@@ -492,10 +516,10 @@ impl Config {
                     name: trimmed.to_string(),
                     category: ResourceCategory::Ram,
                     enabled: true,
-                    force_kill: false,
+                    force_kill: default_force,
                     relaunch_on_exit: !safety::is_os_auto_respawn_helper(trimmed)
                         && !safety::is_non_relaunchable_console_or_helper(trimmed),
-                    note: format!("Ajouté par le profil {}.", profile.game),
+                    note: format!("Profil {}", profile.game),
                 });
             }
         }
@@ -1119,5 +1143,51 @@ mod tests {
             .any(|s| s.name == "nordsec-threatprotection-service"));
         assert!(cfg.stop_services.iter().any(|s| s.name == "WSearch"));
         assert!(!cfg.sanitize_system_vs_app_separation());
+    }
+
+    #[test]
+    fn per_game_extra_kill_overrides_global_whitelist_only_for_that_game() {
+        let mut cfg = Config::default();
+        cfg.whitelist_processes.push("dfw-audio.exe".to_string());
+        cfg.game_profiles.push(GameProfile {
+            game: "VALORANT-Win64-Shipping.exe".to_string(),
+            manage_power_plan: None,
+            clean_ram_on_start: None,
+            optimize_network: None,
+            dns_preset: None,
+            routing_mode: None,
+            extra_kill_processes: vec!["dfw-audio.exe".to_string()],
+        });
+
+        let valo_running = vec![crate::detect::RunningProcess {
+            pid: 100,
+            parent_pid: 1,
+            name: "VALORANT-Win64-Shipping.exe".to_string(),
+        }];
+        let (_, eff_valo) = cfg.effective_config_for_running_games(&valo_running);
+        assert!(eff_valo
+            .kill_processes
+            .iter()
+            .any(|r| r.name == "dfw-audio.exe" && r.enabled && r.force_kill));
+        assert!(!eff_valo
+            .whitelist_processes
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case("dfw-audio.exe")));
+
+        let other_running = vec![crate::detect::RunningProcess {
+            pid: 200,
+            parent_pid: 1,
+            name: "Dungeons-Win64-Shipping.exe".to_string(),
+        }];
+        let (matched, eff_other) = cfg.effective_config_for_running_games(&other_running);
+        assert!(matched.is_none());
+        assert!(eff_other
+            .whitelist_processes
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case("dfw-audio.exe")));
+        assert!(!eff_other
+            .kill_processes
+            .iter()
+            .any(|r| r.name == "dfw-audio.exe"));
     }
 }

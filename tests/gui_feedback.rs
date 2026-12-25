@@ -4,6 +4,7 @@
 use dfw_optimizer::config::Config;
 use dfw_optimizer::gui::controller::{GuiController, NoticeTone, UiNotice, UiSnapshot, WorkerCommand};
 use dfw_optimizer::gui::GuiOptions;
+use dfw_optimizer::i18n::Lang;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -256,7 +257,7 @@ fn new_features_gamer_check_stk_test_relaunch_and_config_export_import() {
     assert!(rep.items.iter().all(|i| i.category != "Apps"));
     assert!(Harness::notices_since(&snap, seq0)
         .iter()
-        .any(|n| n.title == "DFWOptimizer — Diagnostic Gamer"));
+        .any(|n| n.title == "Diagnostic Gamer" || n.title == "Gaming Diagnostics"));
 
     // 2. Armer tous les STK (skip vocal / overlays + respect whitelist)
     let seq1 = snap.notification_seq;
@@ -348,5 +349,76 @@ fn new_features_gamer_check_stk_test_relaunch_and_config_export_import() {
         Harness::notices_since(s, seq5)
             .iter()
             .any(|n| n.title == "DFWOptimizer — Import config" && n.tone == NoticeTone::Success)
+    });
+}
+
+#[test]
+fn language_minimize_to_tray_game_kill_scan_and_manual_gamer_fix_rejection() {
+    let h = Harness::new("bilingual_and_games", |_| {});
+    h.wait_ready();
+
+    // 1. Langue EN + minimisation auto dans le tray
+    h.ctrl.send(WorkerCommand::SetLanguage(Lang::En));
+    h.ctrl.send(WorkerCommand::ToggleMinimizeToTrayOnGameMode);
+    let _snap = h.wait_until("settings updated", Duration::from_secs(10), |s| {
+        s.config.language == Lang::En && s.config.minimize_to_tray_on_game_mode
+    });
+
+    // 2. Règle per-game "fermer pour ce jeu" vs whitelist
+    h.ctrl.send(WorkerCommand::AddGameWhitelist {
+        game: "test-game.exe".to_string(),
+        process: "dfw-audio.exe".to_string(),
+    });
+    let _snap = h.wait_until("game wl added", Duration::from_secs(10), |s| {
+        s.config
+            .game_whitelists
+            .iter()
+            .any(|g| g.game == "test-game.exe" && g.processes.iter().any(|p| p == "dfw-audio.exe"))
+    });
+    h.ctrl.send(WorkerCommand::AddGameKill {
+        game: "test-game.exe".to_string(),
+        process: "dfw-audio.exe".to_string(),
+    });
+    let _snap = h.wait_until("game kill overrides game wl", Duration::from_secs(10), |s| {
+        let wl_cleared = s
+            .config
+            .game_whitelists
+            .iter()
+            .find(|g| g.game == "test-game.exe")
+            .map(|g| g.processes.is_empty())
+            .unwrap_or(true);
+        let kill_added = s
+            .config
+            .game_profiles
+            .iter()
+            .any(|p| p.game == "test-game.exe" && p.extra_kill_processes.iter().any(|x| x == "dfw-audio.exe"));
+        wl_cleared && kill_added
+    });
+    h.ctrl.send(WorkerCommand::RemoveGameKill {
+        game: "test-game.exe".to_string(),
+        process: "dfw-audio.exe".to_string(),
+    });
+    let snap = h.wait_until("game kill removed", Duration::from_secs(10), |s| {
+        s.config
+            .game_profiles
+            .iter()
+            .all(|p| p.game != "test-game.exe" || p.extra_kill_processes.is_empty())
+    });
+
+    // 3. Scan de la bibliothèque de jeux installés (sans panic ni blocage)
+    h.ctrl.send(WorkerCommand::ScanInstalledGames);
+    let snap = h.wait_until("games scan finished", Duration::from_secs(30), |s| {
+        !s.games_scanning && s.notification_seq >= snap.notification_seq
+    });
+    let _ = snap.installed_games.len();
+
+    // 4. Correctif Diagnostic Gamer manuel (hvci) : refusé proprement sans toucher à l'OS
+    let seq_fix = snap.notification_seq;
+    h.ctrl
+        .send(WorkerCommand::ApplyGamerCheckFix("hvci".to_string()));
+    let _snap = h.wait_until("hvci fix rejected safely", Duration::from_secs(15), |s| {
+        Harness::notices_since(s, seq_fix)
+            .iter()
+            .any(|n| n.tone == NoticeTone::Warning)
     });
 }
