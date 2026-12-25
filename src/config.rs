@@ -857,6 +857,7 @@ mod tests {
     #[test]
     fn sanitizes_launchers_from_detected_games() {
         let mut cfg = Config::default();
+        assert!(!cfg.record_detected_game("Riot Client.exe"));
         assert!(!cfg.record_detected_game("RiotClientUx.exe"));
         assert!(!cfg.record_detected_game("steam.exe"));
         assert!(!cfg.record_detected_game("Overwolf.exe"));
@@ -864,6 +865,7 @@ mod tests {
         assert!(cfg.detected_games.len() == 1);
 
         // Simule un ancien config.json pollué par des launchers
+        cfg.detected_games.push("Riot Client.exe".to_string());
         cfg.detected_games.push("RiotClientServices.exe".to_string());
         cfg.detected_games.push("EpicGamesLauncher.exe".to_string());
         cfg.observed_game_apps.push(GameWhitelist {

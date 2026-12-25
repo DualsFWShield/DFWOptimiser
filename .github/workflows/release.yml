@@ -121,7 +121,7 @@ jobs:
 
           ### Fichiers inclus
           - ``DFWOptimizer-setup.exe`` : installateur Windows 11 avec les deux exécutables (CLI + GUI) et démarrage automatique de la GUI dans la zone de notification (tâche planifiée administrateur).
-          - ``DFWOptimizer.exe`` : application de bureau 100 % Rust native (``iced 0.14`` + ``tiny-skia`` CPU, zéro WebView2, 0 Mo VRAM, console absente, zone de notification).
+          - ``DFWOptimizer.exe`` : application de bureau 100 % Rust native (``iced 0.14`` + ``wgpu`` DX12 / repli ``tiny-skia``, zéro WebView2, console absente, zone de notification).
           - ``DFWOptimizer-cli.exe`` : binaire CLI portable autonome.
           - ``SHA256SUMS.txt`` : empreintes SHA-256.
           "@

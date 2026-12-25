@@ -6,7 +6,7 @@
 use iced::border::Radius;
 use iced::theme::Palette as IcedPalette;
 use iced::widget::{button, container, progress_bar, scrollable, svg, text_input, toggler};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Shadow, Theme};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -231,11 +231,7 @@ pub fn card(p: Palette) -> container::Style {
             width: 1.0,
             radius: 14.0.into(),
         },
-        shadow: Shadow {
-            color: rgba(0x000000, if p.dark { 0.25 } else { 0.05 }),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 6.0,
-        },
+        shadow: Shadow::default(),
         ..Default::default()
     }
 }
@@ -248,11 +244,7 @@ pub fn hero_card(p: Palette, active: bool) -> container::Style {
             width: 1.0,
             radius: 16.0.into(),
         },
-        shadow: Shadow {
-            color: rgba(0x000000, if p.dark { 0.30 } else { 0.06 }),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: 10.0,
-        },
+        shadow: Shadow::default(),
         ..Default::default()
     }
 }
@@ -365,11 +357,7 @@ pub fn toast(p: Palette, tone: Tone) -> container::Style {
             width: 1.0,
             radius: 12.0.into(),
         },
-        shadow: Shadow {
-            color: rgba(0x000000, if p.dark { 0.45 } else { 0.14 }),
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(p.text),
         ..Default::default()
     }
@@ -442,11 +430,7 @@ pub fn tooltip_box(p: Palette) -> container::Style {
             width: 1.0,
             radius: 8.0.into(),
         },
-        shadow: Shadow {
-            color: rgba(0x000000, 0.35),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 12.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(p.text),
         ..Default::default()
     }
@@ -584,13 +568,7 @@ pub fn btn_nav(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> b
 pub fn btn_seg(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_t, status| {
         if active {
-            let mut s = base_btn(Some(p.surface), p.text, Color::TRANSPARENT, 6.0);
-            s.shadow = Shadow {
-                color: rgba(0x000000, if p.dark { 0.30 } else { 0.08 }),
-                offset: Vector::new(0.0, 1.0),
-                blur_radius: 3.0,
-            };
-            s
+            base_btn(Some(p.surface), p.text, p.border_strong, 6.0)
         } else {
             match status {
                 button::Status::Hovered => {

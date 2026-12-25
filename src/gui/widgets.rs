@@ -48,8 +48,61 @@ pub fn build_logo_handles() -> (svg::Handle, svg::Handle) {
     (idle, active)
 }
 
-pub fn icon<'a, M: 'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, M> {
-    svg(svg::Handle::from_memory(bytes))
+#[derive(Debug, Clone)]
+pub struct IconHandles {
+    pub home: svg::Handle,
+    pub apps: svg::Handle,
+    pub bolt: svg::Handle,
+    pub chart: svg::Handle,
+    pub settings: svg::Handle,
+    pub gamepad: svg::Handle,
+    pub shield: svg::Handle,
+    pub sun: svg::Handle,
+    pub moon: svg::Handle,
+    pub file: svg::Handle,
+    pub play: svg::Handle,
+    pub stop: svg::Handle,
+    pub search: svg::Handle,
+    pub check: svg::Handle,
+    pub x: svg::Handle,
+    pub plus: svg::Handle,
+    pub trash: svg::Handle,
+    pub warn: svg::Handle,
+    pub chevron_up: svg::Handle,
+    pub chevron_down: svg::Handle,
+    pub copy: svg::Handle,
+}
+
+impl IconHandles {
+    pub fn new() -> Self {
+        Self {
+            home: svg::Handle::from_memory(ICON_HOME),
+            apps: svg::Handle::from_memory(ICON_APPS),
+            bolt: svg::Handle::from_memory(ICON_BOLT),
+            chart: svg::Handle::from_memory(ICON_CHART),
+            settings: svg::Handle::from_memory(ICON_SETTINGS),
+            gamepad: svg::Handle::from_memory(ICON_GAMEPAD),
+            shield: svg::Handle::from_memory(ICON_SHIELD),
+            sun: svg::Handle::from_memory(ICON_SUN),
+            moon: svg::Handle::from_memory(ICON_MOON),
+            file: svg::Handle::from_memory(ICON_FILE),
+            play: svg::Handle::from_memory(ICON_PLAY),
+            stop: svg::Handle::from_memory(ICON_STOP),
+            search: svg::Handle::from_memory(ICON_SEARCH),
+            check: svg::Handle::from_memory(ICON_CHECK),
+            x: svg::Handle::from_memory(ICON_X),
+            plus: svg::Handle::from_memory(ICON_PLUS),
+            trash: svg::Handle::from_memory(ICON_TRASH),
+            warn: svg::Handle::from_memory(ICON_WARN),
+            chevron_up: svg::Handle::from_memory(ICON_CHEVRON_UP),
+            chevron_down: svg::Handle::from_memory(ICON_CHEVRON_DOWN),
+            copy: svg::Handle::from_memory(ICON_COPY),
+        }
+    }
+}
+
+pub fn icon<'a, M: 'a>(handle: &svg::Handle, size: f32, color: Color) -> Element<'a, M> {
+    svg(handle.clone())
         .width(size)
         .height(size)
         .style(theme::svg_tint(color))
@@ -146,7 +199,7 @@ pub fn setting_row<'a, M: Clone + 'a>(
 
 pub fn alert_banner<'a, M: 'a>(
     p: Palette,
-    icon_bytes: &'static [u8],
+    icon_handle: &svg::Handle,
     msg: String,
     tone: Tone,
 ) -> Element<'a, M> {
@@ -154,7 +207,7 @@ pub fn alert_banner<'a, M: 'a>(
     let ic_color = if tone == Tone::Neutral { p.accent } else { fg };
     container(
         row![
-            icon(icon_bytes, 15.0, ic_color),
+            icon(icon_handle, 15.0, ic_color),
             text(msg)
                 .size(12)
                 .color(if tone == Tone::Neutral { p.text_dim } else { fg })

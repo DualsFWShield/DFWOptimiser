@@ -177,7 +177,7 @@ pub struct UiSnapshot {
     pub analyzed_apps: Vec<AnalyzedApp>,
     pub last_memory_clean: Option<MemoryCleanReport>,
     pub memory_clean_in_progress: bool,
-    pub disk_entries: Vec<DiskEntryView>,
+    pub disk_entries: Arc<Vec<DiskEntryView>>,
     /// Incrémenté à chaque modification de `disk_entries` pour limiter la taille des payloads IPC.
     pub disk_version: u64,
     /// Préréglage dont la sélection courante correspond exactement (None = personnalisée).
@@ -219,7 +219,7 @@ impl UiSnapshot {
             analyzed_apps: Vec::new(),
             last_memory_clean: None,
             memory_clean_in_progress: false,
-            disk_entries: Vec::new(),
+            disk_entries: Arc::new(Vec::new()),
             disk_version: 0,
             disk_active_preset: None,
             disk_loaded: false,
@@ -1401,7 +1401,7 @@ fn spawn_disk_load(
             let count = views.len();
             {
                 let mut s = shared.lock().unwrap();
-                s.disk_entries = views;
+                s.disk_entries = Arc::new(views);
                 s.disk_version = s.disk_version.wrapping_add(1);
                 s.disk_active_preset = active_preset;
                 s.disk_loaded = true;
@@ -1494,7 +1494,7 @@ fn spawn_disk_scan(
             };
             {
                 let mut s = shared.lock().unwrap();
-                s.disk_entries = views;
+                s.disk_entries = Arc::new(views);
                 s.disk_version = s.disk_version.wrapping_add(1);
                 s.disk_active_preset = active_preset;
                 s.disk_busy = false;
@@ -1562,7 +1562,7 @@ fn spawn_disk_clean(
                 let count = views.len();
                 {
                     let mut s = shared.lock().unwrap();
-                    s.disk_entries = views;
+                    s.disk_entries = Arc::new(views);
                     s.disk_active_preset = active_preset;
                     s.disk_loaded = true;
                     s.disk_reclaimable_bytes = total;
@@ -1643,7 +1643,7 @@ fn spawn_disk_clean(
             };
             {
                 let mut s = shared.lock().unwrap();
-                s.disk_entries = views;
+                s.disk_entries = Arc::new(views);
                 s.disk_version = s.disk_version.wrapping_add(1);
                 s.disk_active_preset = active_preset;
                 s.disk_busy = false;
@@ -2008,7 +2008,7 @@ fn worker_loop(
                         };
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.config = active_config.clone();
-                            s.disk_entries = views;
+                            s.disk_entries = Arc::new(views);
                             s.disk_version = s.disk_version.wrapping_add(1);
                             s.disk_active_preset = active_preset;
                             s.disk_reclaimable_bytes = total;
@@ -2039,7 +2039,7 @@ fn worker_loop(
                         let selected = views.iter().filter(|v| v.selected).count();
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.config = active_config.clone();
-                            s.disk_entries = views;
+                            s.disk_entries = Arc::new(views);
                             s.disk_version = s.disk_version.wrapping_add(1);
                             s.disk_active_preset = active_preset;
                             s.disk_reclaimable_bytes = total;
@@ -2066,7 +2066,7 @@ fn worker_loop(
                     };
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.config = active_config.clone();
-                        s.disk_entries = views;
+                        s.disk_entries = Arc::new(views);
                         s.disk_version = s.disk_version.wrapping_add(1);
                         s.disk_active_preset = active_preset;
                         s.disk_reclaimable_bytes = total;

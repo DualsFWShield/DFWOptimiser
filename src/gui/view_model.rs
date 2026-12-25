@@ -262,13 +262,19 @@ pub fn build_game_list(snap: &UiSnapshot, draft_games: &[String]) -> Vec<GameEnt
     };
 
     if let Some(ref det) = snap.detected_game_process {
-        push_game(det);
+        if !detect::is_game_launcher_or_non_game(det) {
+            push_game(det);
+        }
     }
     for g in &snap.config.detected_games {
-        push_game(g);
+        if !detect::is_game_launcher_or_non_game(g) {
+            push_game(g);
+        }
     }
     for gw in &snap.config.game_whitelists {
-        push_game(&gw.game);
+        if !detect::is_game_launcher_or_non_game(&gw.game) {
+            push_game(&gw.game);
+        }
     }
     for dg in draft_games {
         push_game(dg);
@@ -287,6 +293,28 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
         .whitelist_processes
         .iter()
         .map(|s| safety::normalize_process_name(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let known_norms: HashSet<String> = snap
+        .config
+        .kill_processes
+        .iter()
+        .filter(|r| !safety::is_process_denied(&r.name))
+        .map(|r| safety::normalize_process_name(&r.name))
+        .chain(
+            snap.config
+                .game_whitelists
+                .iter()
+                .flat_map(|gw| gw.processes.iter())
+                .map(|p| safety::normalize_process_name(p)),
+        )
+        .chain(
+            snap.config
+                .observed_game_apps
+                .iter()
+                .flat_map(|obs| obs.processes.iter())
+                .map(|p| safety::normalize_process_name(p)),
+        )
         .filter(|s| !s.is_empty())
         .collect();
 
@@ -369,6 +397,19 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
 
     for app in &snap.analyzed_apps {
         if app.is_windows_internal || matches!(app.status, AppStopStatus::Protected(_)) {
+            continue;
+        }
+        let norm = safety::normalize_process_name(&app.name);
+        // Écarte les sous-processus techniques purs (WebView2, widgets OS, consoles)
+        if matches!(
+            norm.as_str(),
+            "msedgewebview2" | "webview2" | "widgets" | "widgetservice" | "conhost" | "dllhost"
+        ) {
+            continue;
+        }
+        let already_known = known_norms.contains(&norm);
+        let has_friendly = safety::friendly_app_info(&app.name).is_some();
+        if !already_known && !has_friendly && !app.has_visible_window {
             continue;
         }
         upsert(
@@ -506,7 +547,7 @@ mod tests {
             analyzed_apps,
             last_memory_clean: None,
             memory_clean_in_progress: false,
-            disk_entries: Vec::new(),
+            disk_entries: std::sync::Arc::new(Vec::new()),
             disk_version: 1,
             disk_active_preset: None,
             disk_loaded: false,
@@ -550,7 +591,7 @@ mod tests {
                 cpu_percent: 0.1,
                 gpu_percent: 0.0,
                 vram_mb: 0,
-                has_visible_window: false,
+                has_visible_window: true,
                 is_windows_internal: false,
                 suggested_category: ResourceCategory::Ram,
                 status: AppStopStatus::BackgroundOther,
@@ -585,6 +626,7 @@ mod tests {
 
     #[test]
     fn rejects_launchers_and_deduplicates_game_list() {
+        assert!(is_blocked_launcher_input("Riot Client.exe"));
         assert!(is_blocked_launcher_input("steam.exe"));
         assert!(is_blocked_launcher_input("RiotClientServices.exe"));
         assert!(is_blocked_launcher_input("EpicGamesLauncher.exe"));
@@ -593,7 +635,11 @@ mod tests {
         assert!(!is_blocked_launcher_input("VALORANT-Win64-Shipping.exe"));
 
         let mut cfg = Config::default();
-        cfg.detected_games = vec!["league of legends.exe".to_string(), "cs2.exe".to_string()];
+        cfg.detected_games = vec![
+            "Riot Client.exe".to_string(),
+            "league of legends.exe".to_string(),
+            "cs2.exe".to_string(),
+        ];
         let snap = sample_snapshot(cfg, Vec::new());
         let games = build_game_list(&snap, &["CS2.exe".to_string(), "eldenring.exe".to_string()]);
         assert_eq!(games.len(), 3);

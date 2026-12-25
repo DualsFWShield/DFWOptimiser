@@ -77,6 +77,8 @@ pub const DENIED_LAUNCHER_AND_ANTICHEAT_PROCESSES: &[&str] = &[
     "riotclientux",
     "riotclientuxrender",
     "riotclientelectron",
+    "riot client",
+    "riot client ux",
     "vgc",
     "vgtray",
     "steam",
@@ -151,6 +153,21 @@ pub fn denylist_reason_process(name: &str) -> Option<&'static str> {
         return Some("processus de pilote GPU protégé");
     }
     if DENIED_LAUNCHER_AND_ANTICHEAT_PROCESSES.contains(&normalized.as_str()) {
+        return Some("launcher ou anti-cheat protégé");
+    }
+    let compact: String = normalized
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_'))
+        .collect();
+    if matches!(
+        compact.as_str(),
+        "riotclient"
+            | "riotclientservices"
+            | "riotclientux"
+            | "riotclientuxrender"
+            | "riotclientelectron"
+            | "riotclientcrashhandler"
+    ) {
         return Some("launcher ou anti-cheat protégé");
     }
     None

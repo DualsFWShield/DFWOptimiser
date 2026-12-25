@@ -5,18 +5,18 @@
 </p>
 
 <p align="center">
-  <strong>Optimiseur système, nettoyeur RAM, nettoyeur disque et optimiseur réseau tout-en-un pour Windows 11 — 100 % Rust natif (`iced 0.14` + `tiny-skia`, zéro WebView2, 0 Mo VRAM).</strong>
+  <strong>Optimiseur système, nettoyeur RAM, nettoyeur disque et optimiseur réseau tout-en-un pour Windows 11 — 100 % Rust natif (`iced 0.14` + `wgpu` DX12 / repli `tiny-skia`, zéro WebView2).</strong>
 </p>
 
 <p align="center">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square" />
   <img alt="Language" src="https://img.shields.io/badge/written%20in-Rust-DEA584?style=flat-square" />
-  <img alt="UI" src="https://img.shields.io/badge/UI-iced%200.14%20(tiny--skia)%20%2B%20Win32-38BDF8?style=flat-square" />
+  <img alt="UI" src="https://img.shields.io/badge/UI-iced%200.14%20(wgpu%20%2B%20tiny--skia)%20%2B%20Win32-38BDF8?style=flat-square" />
   <img alt="Telemetry" src="https://img.shields.io/badge/telemetry-None-111827?style=flat-square" />
 </p>
 
 DFWOptimizer est composé de **deux binaires natifs** partageant le même cœur sécurisé :
-- **`DFWOptimizer.exe`** — interface graphique 100 % Rust native et responsive (`iced 0.14` + moteur CPU `tiny-skia`, zéro WebView2/Chromium, 0 Mo VRAM même fenêtre ouverte, thème sombre/clair, sidebar adaptative, tiroir journal repliable, daemon en arrière-plan avec System Tray Win32).
+- **`DFWOptimizer.exe`** — interface graphique 100 % Rust native et responsive (`iced 0.14` accélérée GPU `wgpu`/DX12 avec repli logiciel `tiny-skia`, zéro WebView2/Chromium, thème sombre/clair, sidebar adaptative, tiroir journal repliable, daemon en arrière-plan avec System Tray Win32 — la fenêtre est détruite à la fermeture vers le tray pour 0 Mo VRAM en jeu).
 - **`DFWOptimizer-cli.exe`** — outil en ligne de commande portable et scriptable.
 
 ---
@@ -211,7 +211,7 @@ powercfg /list
 
 DFWOptimizer n'aurait pas existé sans le travail remarquable de ces projets open source :
 
-- **[iced](https://github.com/iced-rs/iced)** (`0.14`, renderer logiciel **`tiny-skia`**) — framework GUI pure-Rust (licence MIT) assurant le rendu natif responsive, les icônes SVG, l'anneau Canvas et le mode daemon sans WebView2 ni VRAM dédiée.
+- **[iced](https://github.com/iced-rs/iced)** (`0.14`, **`wgpu` DX12** + repli **`tiny-skia`**) — framework GUI pure-Rust (licence MIT) assurant le rendu natif fluide 60+ fps, les icônes SVG, l'anneau Canvas et le mode daemon sans WebView2.
 - **[WinMemoryCleaner](https://github.com/IgorMundstein/WinMemoryCleaner)** par **Igor Mundstein** — source d'inspiration et de référence pour le moteur de nettoyage mémoire natif Windows (API documentées et ordre optimal de purge), entièrement réécrit en Rust dans DFWOptimizer.
 - **[FluentCleaner](https://github.com/builtbybel/FluentCleaner)** par **builtbybel** — source d'inspiration pour le moteur de nettoyage disque moderne, sans pub ni télémétrie, et l'intégration des handlers Windows Disk Cleanup (`VolumeCaches`), entièrement réécrit en Rust.
 - **[AetherRoute](https://github.com/Lakshay-exec/AetherRoute)** par **Lakshay-exec** — source d'inspiration pour le Split Routing Ethernet/Wi-Fi, la liste Riot Direct, le sniffer UDP passif et le relais transparent DNS/TLS dual-endpoint (Render + Cloudflare Worker), entièrement réécrits en Rust natif (WinHTTP + DPAPI).

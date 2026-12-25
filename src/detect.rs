@@ -81,6 +81,7 @@ const LAUNCHER_PARENT_PROCESSES: &[&str] = &[
     "riotclientux",
     "riotclientelectron",
     "riotclient",
+    "riot client",
     "leagueclient",
     "leagueclientux",
     "epicgameslauncher",
@@ -134,6 +135,7 @@ pub const GAME_LAUNCHER_PROCESSES: &[&str] = &[
     "riotclientuxrender",
     "riotclientelectron",
     "riotclient",
+    "riot client",
     "riotclientcrashhandler",
     "riotclientfoundation",
     "leagueclient",
@@ -444,20 +446,28 @@ pub fn is_game_launcher_or_non_game(name: &str) -> bool {
     {
         return true;
     }
+    let compact: String = norm
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_' | '.'))
+        .collect();
     const PREFIXES: &[&str] = &[
         "riotclient",
         "leagueclient",
         "steam",
-        "epic",
-        "battle.net",
+        "epicgames",
+        "battlenet",
         "uplay",
         "ubisoft",
         "galaxyclient",
         "overwolf",
         "eadesktop",
         "ealauncher",
+        "xboxpcapp",
     ];
-    if PREFIXES.iter().any(|p| norm.starts_with(p)) {
+    if PREFIXES
+        .iter()
+        .any(|p| norm.starts_with(p) || compact.starts_with(p))
+    {
         return true;
     }
     const SUFFIXES: &[&str] = &[
@@ -1080,6 +1090,7 @@ mod tests {
     #[test]
     fn launchers_are_never_detected_as_games() {
         let non_games = [
+            "Riot Client.exe",
             "RiotClientUx.exe",
             "RiotClientServices.exe",
             "RiotClientElectron.exe",

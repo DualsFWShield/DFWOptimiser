@@ -493,6 +493,33 @@ mod win_impl {
     const ERROR_SUCCESS_U32: u32 = 0;
     const PDH_MORE_DATA_U32: u32 = 0x8000_07D2;
 
+    fn is_technical_window_title(trimmed: &str) -> bool {
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("Default IME")
+            || trimmed.eq_ignore_ascii_case("MSCTFIME UI")
+            || trimmed.eq_ignore_ascii_case("Program Manager")
+            || trimmed.eq_ignore_ascii_case("DDE Server Window")
+            || trimmed.eq_ignore_ascii_case("OleMainThreadWndName")
+            || trimmed.eq_ignore_ascii_case("Hidden Window")
+            || trimmed.eq_ignore_ascii_case("Task Host Window")
+            || trimmed.eq_ignore_ascii_case("MS_WebcheckMonitor")
+            || trimmed.eq_ignore_ascii_case("CiceroUIWndFrame")
+        {
+            return true;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        const NOISE: &[&str] = &[
+            ".net-broadcasteventwindow",
+            "broadcasteventwindow",
+            "gdi+ window",
+            "mci command handling",
+            "mediacontextnotificationwindow",
+            "systemresourcenotifywindow",
+            "bluetoothnotificationareaicon",
+        ];
+        NOISE.iter().any(|n| low.contains(n))
+    }
+
     fn read_window_title(hwnd: HWND) -> Option<String> {
         unsafe {
             let len = GetWindowTextLengthW(hwnd);
@@ -506,11 +533,7 @@ mod win_impl {
             }
             let title = String::from_utf16_lossy(&buf[..copied as usize]);
             let trimmed = title.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("Default IME")
-                || trimmed.eq_ignore_ascii_case("MSCTFIME UI")
-                || trimmed.eq_ignore_ascii_case("Program Manager")
-            {
+            if is_technical_window_title(trimmed) {
                 None
             } else {
                 Some(trimmed.to_string())

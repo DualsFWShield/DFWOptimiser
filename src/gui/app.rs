@@ -14,10 +14,10 @@ use crate::gui::icon;
 use crate::gui::theme::{self, Palette, Tone};
 use crate::gui::tray::{self, TrayEvent, TrayHandle};
 use crate::gui::view_model::{
-    self, AnalyzerFilter, AnalyzerSort, AppsSubTab, CleanSubTab, DiskFilter, NavTab,
-    ProtectableApp, SystemSubTab, WlAppFilter,
+    self, AnalyzerFilter, AnalyzerSort, AppsSubTab, CleanSubTab, DiskFilter, GameEntry,
+    KillRuleMeta, NavTab, ProtectableApp, ServiceRuleMeta, SystemSubTab, WlAppFilter,
 };
-use crate::gui::widgets::{self, ScoreRing, FONT_MONO};
+use crate::gui::widgets::{self, IconHandles, ScoreRing, FONT_MONO};
 use crate::gui::GuiOptions;
 use crate::memory_cleaner::MemoryArea;
 use crate::network::{DnsPreset, NetworkRoutingMode};
@@ -182,6 +182,12 @@ struct DfwApp {
     last_notif_seq: u64,
     logo_idle: svg::Handle,
     logo_active: svg::Handle,
+    icons: IconHandles,
+    cached_games: Vec<GameEntry>,
+    cached_protectable: Vec<ProtectableApp>,
+    cached_kill_rules: Vec<KillRuleMeta>,
+    cached_service_rules: Vec<ServiceRuleMeta>,
+    cached_armed_kill: usize,
     dark: bool,
     tab: NavTab,
     sub_apps: AppsSubTab,
@@ -257,15 +263,26 @@ impl DfwApp {
         );
     }
 
-    fn ensure_selected_game(&mut self) -> Option<view_model::GameEntry> {
-        let games = view_model::build_game_list(&self.snap, &self.draft_games);
+    fn refresh_view_caches(&mut self) {
+        self.cached_games = view_model::build_game_list(&self.snap, &self.draft_games);
+        self.cached_protectable = view_model::build_protectable_apps(&self.snap);
+        self.cached_kill_rules = view_model::build_kill_rules_meta(&self.snap);
+        self.cached_service_rules = view_model::build_service_rules_meta(&self.snap);
+        self.cached_armed_kill = self
+            .cached_kill_rules
+            .iter()
+            .filter(|r| r.enabled && !r.denied && !r.whitelisted)
+            .count();
+    }
+
+    fn ensure_selected_game(&mut self) -> Option<GameEntry> {
         let cur = safety::normalize_process_name(&self.selected_game_wl);
         if !cur.is_empty() {
-            if let Some(found) = games.iter().find(|g| g.norm == cur) {
+            if let Some(found) = self.cached_games.iter().find(|g| g.norm == cur) {
                 return Some(found.clone());
             }
         }
-        if let Some(first) = games.first() {
+        if let Some(first) = self.cached_games.first() {
             self.selected_game_wl = first.name.clone();
             return Some(first.clone());
         }
@@ -273,15 +290,14 @@ impl DfwApp {
         None
     }
 
-    fn current_selected_game_ref(&self) -> Option<view_model::GameEntry> {
-        let games = view_model::build_game_list(&self.snap, &self.draft_games);
+    fn current_selected_game_ref(&self) -> Option<GameEntry> {
         let cur = safety::normalize_process_name(&self.selected_game_wl);
         if !cur.is_empty() {
-            if let Some(found) = games.iter().find(|g| g.norm == cur) {
+            if let Some(found) = self.cached_games.iter().find(|g| g.norm == cur) {
                 return Some(found.clone());
             }
         }
-        games.into_iter().next()
+        self.cached_games.first().cloned()
     }
 
     fn sync_pinned_order(&mut self, force_resort: bool) {
@@ -407,6 +423,12 @@ fn boot() -> (DfwApp, Task<Message>) {
         last_notif_seq: 0,
         logo_idle,
         logo_active,
+        icons: IconHandles::new(),
+        cached_games: Vec::new(),
+        cached_protectable: Vec::new(),
+        cached_kill_rules: Vec::new(),
+        cached_service_rules: Vec::new(),
+        cached_armed_kill: 0,
         dark: prefs.dark,
         tab: NavTab::Dashboard,
         sub_apps: AppsSubTab::Analyze,
@@ -434,6 +456,7 @@ fn boot() -> (DfwApp, Task<Message>) {
         shutting_down: false,
     };
     app.sync_tray();
+    app.refresh_view_caches();
     app.sync_pinned_order(true);
     if let Some(ver) = app.opts.updated_to.clone() {
         app.push_toast(format!("DFWOptimizer mis à jour vers {ver} !"), Tone::Success);
@@ -477,6 +500,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                 return app.shutdown_and_exit();
             }
             app.sync_tray();
+            app.refresh_view_caches();
             app.sync_pinned_order(false);
             if app.snap.notification_seq > app.last_notif_seq {
                 app.last_notif_seq = app.snap.notification_seq;
@@ -657,6 +681,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             if safety::normalize_process_name(&app.selected_game_wl) == norm {
                 app.selected_game_wl.clear();
             }
+            app.refresh_view_caches();
             app.controller.send(WorkerCommand::RemoveDetectedGame(g));
             Task::none()
         }
@@ -686,6 +711,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             }
             app.selected_game_wl = raw.clone();
             app.new_wl_game.clear();
+            app.refresh_view_caches();
             app.push_toast(
                 format!(
                     "Jeu « {} » sélectionné — choisissez les apps à protéger.",
@@ -857,13 +883,13 @@ fn logo_widget<'a>(app: &'a DfwApp, size: f32) -> Element<'a, Message> {
     svg(handle).width(size).height(size).into()
 }
 
-fn nav_items() -> [(NavTab, &'static [u8], &'static str); 5] {
+fn nav_items<'a>(icons: &'a IconHandles) -> [(NavTab, &'a svg::Handle, &'static str); 5] {
     [
-        (NavTab::Dashboard, widgets::ICON_HOME, "Accueil"),
-        (NavTab::Apps, widgets::ICON_APPS, "Applications"),
-        (NavTab::Cleaning, widgets::ICON_BOLT, "Nettoyage"),
-        (NavTab::System, widgets::ICON_CHART, "Système"),
-        (NavTab::Settings, widgets::ICON_SETTINGS, "Paramètres"),
+        (NavTab::Dashboard, &icons.home, "Accueil"),
+        (NavTab::Apps, &icons.apps, "Applications"),
+        (NavTab::Cleaning, &icons.bolt, "Nettoyage"),
+        (NavTab::System, &icons.chart, "Système"),
+        (NavTab::Settings, &icons.settings, "Paramètres"),
     ]
 }
 
@@ -901,24 +927,14 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
         .into()
     };
 
-    let armed = app
-        .snap
-        .config
-        .kill_processes
-        .iter()
-        .filter(|r| {
-            r.enabled
-                && !safety::is_process_denied(&r.name)
-                && !safety::is_whitelisted_process(&r.name, &app.snap.config.whitelist_processes)
-        })
-        .count();
+    let armed = app.cached_armed_kill;
 
     let mut nav = column![].spacing(4).width(Length::Fill);
-    for (tab, ic_bytes, label) in nav_items() {
+    for (tab, ic_handle, label) in nav_items(&app.icons) {
         let active = app.tab == tab;
         let fg = if active { p.accent } else { p.text_dim };
         let content: Element<'a, Message> = if rail {
-            container(widgets::icon(ic_bytes, 18.0, fg))
+            container(widgets::icon(ic_handle, 18.0, fg))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Horizontal::Center)
@@ -926,7 +942,7 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
                 .into()
         } else {
             let mut r = row![
-                widgets::icon(ic_bytes, 18.0, fg),
+                widgets::icon(ic_handle, 18.0, fg),
                 text(label).size(13).color(fg).width(Length::Fill),
             ]
             .spacing(10)
@@ -988,7 +1004,7 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
     let game_fg = if has_game { p.success } else { p.text_dim };
     let game_pill: Element<'a, Message> = if rail {
         tooltip(
-            container(widgets::icon(widgets::ICON_GAMEPAD, 15.0, game_fg))
+            container(widgets::icon(&app.icons.gamepad, 15.0, game_fg))
                 .width(44)
                 .height(34)
                 .align_x(Horizontal::Center)
@@ -1003,7 +1019,7 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
     } else {
         container(
             row![
-                widgets::icon(widgets::ICON_GAMEPAD, 15.0, game_fg),
+                widgets::icon(&app.icons.gamepad, 15.0, game_fg),
                 text(app.snap.detected_game.clone())
                     .size(11.5)
                     .color(game_fg)
@@ -1054,9 +1070,9 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
 
     let theme_btn = button(widgets::icon(
         if app.dark {
-            widgets::ICON_SUN
+            &app.icons.sun
         } else {
-            widgets::ICON_MOON
+            &app.icons.moon
         },
         15.0,
         p.text_dim,
@@ -1067,7 +1083,7 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
     .on_press(Message::ToggleTheme)
     .style(theme::btn_ghost(p));
 
-    let cfg_btn = button(widgets::icon(widgets::ICON_FILE, 15.0, p.text_dim))
+    let cfg_btn = button(widgets::icon(&app.icons.file, 15.0, p.text_dim))
         .width(30)
         .height(30)
         .padding(7)
@@ -1080,7 +1096,7 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
             .align_x(Alignment::Center);
         if !app.snap.elevated {
             col = col.push(
-                button(widgets::icon(widgets::ICON_SHIELD, 15.0, p.warning))
+                button(widgets::icon(&app.icons.shield, 15.0, p.warning))
                     .width(30)
                     .height(30)
                     .padding(7)
@@ -1109,7 +1125,7 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
         if !app.snap.elevated {
             r = r.push(
                 tooltip(
-                    button(widgets::icon(widgets::ICON_SHIELD, 15.0, p.warning))
+                    button(widgets::icon(&app.icons.shield, 15.0, p.warning))
                         .width(30)
                         .height(30)
                         .padding(7)
@@ -1163,19 +1179,19 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
 
 fn view_topbar<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     let mut nav = row![].spacing(3).align_y(Alignment::Center);
-    for (tab, ic_bytes, label) in nav_items() {
+    for (tab, ic_handle, label) in nav_items(&app.icons) {
         let active = app.tab == tab;
         let fg = if active { p.accent } else { p.text_dim };
         let inner: Element<'a, Message> = if active {
             row![
-                widgets::icon(ic_bytes, 16.0, fg),
+                widgets::icon(ic_handle, 16.0, fg),
                 text(label).size(12).color(fg).wrapping(text::Wrapping::None),
             ]
             .spacing(5)
             .align_y(Alignment::Center)
             .into()
         } else {
-            widgets::icon(ic_bytes, 16.0, fg)
+            widgets::icon(ic_handle, 16.0, fg)
         };
         nav = nav.push(
             button(
@@ -1194,7 +1210,7 @@ fn view_topbar<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     let mut right = row![].spacing(2).align_y(Alignment::Center);
     if !app.snap.elevated {
         right = right.push(
-            button(widgets::icon(widgets::ICON_SHIELD, 15.0, p.warning))
+            button(widgets::icon(&app.icons.shield, 15.0, p.warning))
                 .width(30)
                 .height(30)
                 .padding(7)
@@ -1205,9 +1221,9 @@ fn view_topbar<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     right = right.push(
         button(widgets::icon(
             if app.dark {
-                widgets::ICON_SUN
+                &app.icons.sun
             } else {
-                widgets::ICON_MOON
+                &app.icons.moon
             },
             15.0,
             p.text_dim,
@@ -1433,17 +1449,7 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
     let busy = app.is_busy();
     let stats = &app.snap.lifetime_stats;
     let free_pct = 100u32.saturating_sub(app.snap.metrics.ram_load_percent);
-    let kill_count = app
-        .snap
-        .config
-        .kill_processes
-        .iter()
-        .filter(|r| {
-            r.enabled
-                && !safety::is_process_denied(&r.name)
-                && !safety::is_whitelisted_process(&r.name, &app.snap.config.whitelist_processes)
-        })
-        .count();
+    let kill_count = app.cached_armed_kill;
     let wl_global = app.snap.config.whitelist_processes.len();
     let wl_game = app.snap.config.game_whitelists.len();
     let excl = app.snap.config.relaunch_exclusions.len();
@@ -1490,7 +1496,7 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         button(
             container(
                 row![
-                    widgets::icon(widgets::ICON_STOP, 15.0, p.danger),
+                    widgets::icon(&app.icons.stop, 15.0, p.danger),
                     text("Désactiver & Restaurer").size(13.5),
                 ]
                 .spacing(8)
@@ -1510,7 +1516,7 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         button(
             container(
                 row![
-                    widgets::icon(widgets::ICON_PLAY, 15.0, p.on_accent),
+                    widgets::icon(&app.icons.play, 15.0, p.on_accent),
                     text("Activer le mode jeu").size(13.5),
                 ]
                 .spacing(8)
@@ -1531,7 +1537,7 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
     let optimize_btn = button(
         container(
             row![
-                widgets::icon(widgets::ICON_BOLT, 15.0, p.text),
+                widgets::icon(&app.icons.bolt, 15.0, p.text),
                 text("Optimiser sans fermer d'app").size(13),
             ]
             .spacing(8)
@@ -1683,7 +1689,7 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
             row![
                 small_btn_icon(
                     p,
-                    widgets::ICON_BOLT,
+                    &app.icons.bolt,
                     "Nettoyer RAM",
                     (!app.snap.memory_clean_in_progress).then_some(Message::SendWorker(
                         WorkerCommand::CleanMemoryNow("manuel (GUI)".to_string())
@@ -1866,7 +1872,7 @@ fn small_btn<'a>(p: Palette, label: &'static str, msg: Option<Message>) -> Eleme
 
 fn small_btn_icon<'a>(
     p: Palette,
-    ic: &'static [u8],
+    ic: &svg::Handle,
     label: &'static str,
     msg: Option<Message>,
 ) -> Element<'a, Message> {
@@ -2171,7 +2177,7 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
 }
 
 fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
-    let rules = view_model::build_kill_rules_meta(&app.snap);
+    let rules = &app.cached_kill_rules;
     let eligible = rules.iter().filter(|r| !r.non_relaunchable).count();
     let armed_rel = rules
         .iter()
@@ -2186,7 +2192,7 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
             .style(theme::toggler_style(p)),
         small_btn_icon(
             p,
-            widgets::ICON_CHECK,
+            &app.icons.check,
             "Tout réarmer",
             Some(Message::SendWorker(WorkerCommand::SetAllRelaunch(true))),
         ),
@@ -2312,7 +2318,7 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                         theme::btn_outline(p)(t, s)
                     }
                 }),
-            button(widgets::icon(widgets::ICON_TRASH, 13.0, p.text_dim))
+            button(widgets::icon(&app.icons.trash, 13.0, p.text_dim))
                 .width(28)
                 .height(26)
                 .padding(6)
@@ -2357,7 +2363,7 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
 fn view_global_whitelist<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     let banner = widgets::alert_banner(
         p,
-        widgets::ICON_SHIELD,
+        &app.icons.shield,
         "Windows, Defender, pilotes GPU, Steam, Riot, Vanguard, EAC, BattlEye et DFWOptimizer sont toujours protégés automatiquement.".to_string(),
         Tone::Neutral,
     );
@@ -2372,7 +2378,7 @@ fn view_global_whitelist<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message
         button(
             container(
                 row![
-                    widgets::icon(widgets::ICON_PLUS, 13.0, p.on_accent),
+                    widgets::icon(&app.icons.plus, 13.0, p.on_accent),
                     text("Ajouter").size(12.5),
                 ]
                 .spacing(6)
@@ -2437,7 +2443,7 @@ fn view_global_whitelist<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message
 }
 
 fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
-    let games = view_model::build_game_list(&app.snap, &app.draft_games);
+    let games = &app.cached_games;
     let selected = app.current_selected_game_ref();
 
     let mut game_rows = column![].spacing(6).width(Length::Fill);
@@ -2447,7 +2453,7 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
             "Aucun jeu détecté.\nLancez un jeu ou ajoutez son .exe ci-dessous.".to_string(),
         ));
     } else {
-        for g in &games {
+        for g in games {
             let count = app
                 .snap
                 .config
@@ -2495,7 +2501,7 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
                 .padding([6, 8])
                 .on_press(Message::SelectGameWl(g.name.clone()))
                 .style(theme::btn_ghost(p));
-            let rm_btn = button(widgets::icon(widgets::ICON_X, 12.0, p.text_dim))
+            let rm_btn = button(widgets::icon(&app.icons.x, 12.0, p.text_dim))
                 .width(26)
                 .height(26)
                 .padding(6)
@@ -2529,7 +2535,7 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
                     .style(theme::text_input_style(p)),
                 button(
                     row![
-                        widgets::icon(widgets::ICON_PLUS, 12.0, p.text),
+                        widgets::icon(&app.icons.plus, 12.0, p.text),
                         text("Jeu").size(12),
                     ]
                     .spacing(4)
@@ -2563,7 +2569,7 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
         .style(move |_| theme::card(p))
         .into(),
         Some(sel) => {
-            let protectable = view_model::build_protectable_apps(&app.snap);
+            let protectable = &app.cached_protectable;
             let existing: HashSet<String> = app
                 .snap
                 .config
@@ -2634,7 +2640,7 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
                         }
                         let meta = parts.join(" · ");
                         let chk = container(widgets::icon(
-                            widgets::ICON_CHECK,
+                            &app.icons.check,
                             11.0,
                             if is_prot {
                                 p.on_accent
@@ -2674,11 +2680,7 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
                     }
                     gcol = gcol.push(r);
                 }
-                scrollable(gcol)
-                    .height(Length::Fixed(360.0))
-                    .width(Length::Fill)
-                    .style(theme::scrollable_style(p))
-                    .into()
+                gcol.into()
             };
 
             let filters = container(
@@ -2739,7 +2741,7 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
                             .style(theme::text_input_style(p)),
                         button(
                             row![
-                                widgets::icon(widgets::ICON_PLUS, 12.0, p.on_accent),
+                                widgets::icon(&app.icons.plus, 12.0, p.on_accent),
                                 text("Protéger").size(12),
                             ]
                             .spacing(5)
@@ -2834,7 +2836,7 @@ fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Messag
             button(
                 container(
                     row![
-                        widgets::icon(widgets::ICON_BOLT, 14.0, p.on_accent),
+                        widgets::icon(&app.icons.bolt, 14.0, p.on_accent),
                         text(if app.snap.memory_clean_in_progress {
                             "Nettoyage…"
                         } else {
@@ -2857,8 +2859,7 @@ fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Messag
             .style(theme::btn_primary(p)),
         ]
         .spacing(12)
-        .align_y(Alignment::Center)
-        .wrap(),
+        .align_y(Alignment::Center),
     )
     .padding(16)
     .width(Length::Fill)
@@ -2905,7 +2906,7 @@ fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Messag
                 container(
                     row![
                         text(ex.clone()).size(11).color(p.text_dim),
-                        button(widgets::icon(widgets::ICON_X, 10.0, p.text_dim))
+                        button(widgets::icon(&app.icons.x, 10.0, p.text_dim))
                             .width(16)
                             .height(16)
                             .padding(2)
@@ -3000,14 +3001,14 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
         row![
             small_btn_icon(
                 p,
-                widgets::ICON_SEARCH,
+                &app.icons.search,
                 "Analyser",
                 Some(Message::SendWorker(WorkerCommand::ScanDiskNow)),
             ),
             button(
                 container(
                     row![
-                        widgets::icon(widgets::ICON_BOLT, 13.0, p.on_accent),
+                        widgets::icon(&app.icons.bolt, 13.0, p.on_accent),
                         text("Nettoyer").size(12),
                     ]
                     .spacing(5)
@@ -3101,7 +3102,7 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     } else {
         let mut col = column![].spacing(6).width(Length::Fill);
         let mut count = 0usize;
-        for e in &app.snap.disk_entries {
+        for e in app.snap.disk_entries.iter() {
             match app.disk_filter {
                 DiskFilter::Selected if !e.selected => continue,
                 DiskFilter::Results
@@ -3156,7 +3157,7 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
             let entry_name = e.name.clone();
             let mut title_row = row![].spacing(6).align_y(Alignment::Center);
             if e.warning.is_some() || risky {
-                title_row = title_row.push(widgets::icon(widgets::ICON_WARN, 13.0, p.warning));
+                title_row = title_row.push(widgets::icon(&app.icons.warn, 13.0, p.warning));
             }
             title_row = title_row
                 .push(text(e.name.clone()).size(12.5).color(p.text))
@@ -3221,8 +3222,7 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 actions,
             ]
             .spacing(12)
-            .align_y(Alignment::Center)
-            .wrap(),
+            .align_y(Alignment::Center),
             preset_row,
             row![
                 filters,
@@ -3293,7 +3293,7 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     .style(move |_| theme::card(p));
 
     let mut list = column![].spacing(6).width(Length::Fill);
-    for r in view_model::build_service_rules_meta(&app.snap) {
+    for r in &app.cached_service_rules {
         let sw = iced::widget::toggler(r.enabled && !r.denied)
             .size(20)
             .on_toggle_maybe(
@@ -3304,7 +3304,7 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
         let desc = if let Some(reason) = r.denied_reason {
             reason.to_string()
         } else if !r.note.is_empty() {
-            r.note
+            r.note.clone()
         } else {
             "Arrêté pendant le jeu puis relancé automatiquement.".to_string()
         };
@@ -3315,7 +3315,7 @@ fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                     sw,
                     column![
                         row![
-                            text(r.name).size(12.5).font(FONT_MONO).color(p.text),
+                            text(r.name.clone()).size(12.5).font(FONT_MONO).color(p.text),
                             widgets::pill_badge(
                                 p,
                                 if is_denied { "BLOQUÉ" } else { "SVC" }.to_string(),
@@ -3402,7 +3402,7 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
             row![
                 small_btn_icon(
                     p,
-                    widgets::ICON_SEARCH,
+                    &app.icons.search,
                     "Analyser",
                     (!app.snap.net_busy).then_some(Message::SendWorker(WorkerCommand::AnalyzeNetworkNow)),
                 ),
@@ -3437,8 +3437,7 @@ fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Me
             .align_y(Alignment::Center),
         ]
         .spacing(12)
-        .align_y(Alignment::Center)
-        .wrap(),
+        .align_y(Alignment::Center),
     )
     .padding(16)
     .width(Length::Fill)
@@ -3658,7 +3657,7 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
         button(
             container(
                 row![
-                    widgets::icon(widgets::ICON_SHIELD, 13.0, p.on_accent),
+                    widgets::icon(&app.icons.shield, 13.0, p.on_accent),
                     text("Relancer").size(12),
                 ]
                 .spacing(5)
@@ -3739,7 +3738,7 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
             button(
                 container(
                     row![
-                        widgets::icon(widgets::ICON_SHIELD, 14.0, p.text),
+                        widgets::icon(&app.icons.shield, 14.0, p.text),
                         text(format!(
                             "Configurer la whitelist par jeu ({})",
                             app.snap.config.game_whitelists.len()
@@ -3785,7 +3784,7 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
                 container(
                     row![
                         text(ex.clone()).size(11).color(p.text_dim),
-                        button(widgets::icon(widgets::ICON_X, 10.0, p.text_dim))
+                        button(widgets::icon(&app.icons.x, 10.0, p.text_dim))
                             .width(16)
                             .height(16)
                             .padding(2)
@@ -3829,7 +3828,7 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
                     .size(12)
                     .width(Length::Fill)
                     .style(theme::text_input_style(p)),
-                small_btn_icon(p, widgets::ICON_PLUS, "Exclure", Some(Message::SubmitRelaunchExcl)),
+                small_btn_icon(p, &app.icons.plus, "Exclure", Some(Message::SubmitRelaunchExcl)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -4067,9 +4066,9 @@ fn view_log_drawer<'a>(app: &'a DfwApp, p: Palette, narrow: bool) -> Element<'a,
         .map(String::as_str)
         .unwrap_or("Prêt.");
     let chev = if app.logs_expanded {
-        widgets::ICON_CHEVRON_DOWN
+        &app.icons.chevron_down
     } else {
-        widgets::ICON_CHEVRON_UP
+        &app.icons.chevron_up
     };
 
     let mut header_row = row![
@@ -4106,7 +4105,7 @@ fn view_log_drawer<'a>(app: &'a DfwApp, p: Palette, narrow: bool) -> Element<'a,
             button(
                 container(
                     row![
-                        widgets::icon(widgets::ICON_COPY, 12.0, p.text_dim),
+                        widgets::icon(&app.icons.copy, 12.0, p.text_dim),
                         text("Copier").size(11.5).color(p.text_dim),
                     ]
                     .spacing(5)
