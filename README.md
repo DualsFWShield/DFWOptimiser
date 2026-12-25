@@ -1,3 +1,15 @@
+<p align="center">
+  <video src="./film/DFWOptimizer-showcase-tts.mp4" poster="./film/preview.png" controls playsinline width="100%">
+    <a href="./film/DFWOptimizer-showcase-tts.mp4">
+      <img src="./film/preview.png" alt="DFWOptimizer — Showcase Video (1080p 60 fps)" width="100%" />
+    </a>
+  </video>
+  <br />
+  <a href="./film/DFWOptimizer-showcase-tts.mp4">▶ Watch showcase video (1080p · 60 fps · voiceover)</a>
+  &nbsp;·&nbsp;
+  <a href="./film/DFWOptimizer-showcase.mp4">Sound design only</a>
+</p>
+
 # DFWOptimizer
 
 <p align="center">

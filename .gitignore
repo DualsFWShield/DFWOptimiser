@@ -2,3 +2,9 @@
 /dist
 state.json
 *.tmp.*
+/film/add-gemini-tts.mjs
+/film/brief.md
+/film/film.html
+/film/generate-audio.mjs
+/film/render.mjs
+/film/script.md
