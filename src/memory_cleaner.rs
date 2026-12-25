@@ -646,12 +646,28 @@ mod win_impl {
         let _ = enable_privilege(SE_DEBUG_PRIVILEGE);
         let self_pid = unsafe { GetCurrentProcessId() };
         let processes = detect::enumerate_processes()?;
+        let self_tree = detect::collect_descendant_pids(&processes, &[self_pid]);
         // Protection passive anti-cheat (0 OpenProcess) : descendants des launchers + fenêtre premier plan
         let launcher_descendants = if game_active && protect_games_and_whitelist {
             detect::collect_launcher_descendant_pids(&processes)
         } else {
             HashSet::new()
         };
+        // Whitelist par jeu + protection de l'arbre de processus (ex: Overwolf + OverwolfBrowser)
+        let mut protected_wl_pids = HashSet::new();
+        if protect_games_and_whitelist {
+            let mut wl_roots: Vec<u32> = Vec::new();
+            for p in &processes {
+                let n = safety::normalize_process_name(&p.name);
+                if exclusions.contains(&n) {
+                    wl_roots.push(p.pid);
+                }
+            }
+            protected_wl_pids = detect::collect_descendant_pids(&processes, &wl_roots);
+            for pid in wl_roots {
+                protected_wl_pids.insert(pid);
+            }
+        }
         let fg_pid = if game_active && protect_games_and_whitelist {
             detect::get_foreground_window_pid()
         } else {
@@ -660,7 +676,11 @@ mod win_impl {
         let mut trimmed_count: usize = 0;
 
         for proc_info in processes {
-            if proc_info.pid <= 4 || proc_info.pid == self_pid {
+            if proc_info.pid <= 4
+                || proc_info.pid == self_pid
+                || self_tree.contains(&proc_info.pid)
+                || protected_wl_pids.contains(&proc_info.pid)
+            {
                 continue;
             }
             if safety::is_process_denied(&proc_info.name) {
@@ -888,9 +908,24 @@ mod win_impl {
         let _ = enable_privilege(SE_DEBUG_PRIVILEGE);
         let self_pid = unsafe { GetCurrentProcessId() };
         let processes = detect::enumerate_processes()?;
+        let self_tree = detect::collect_descendant_pids(&processes, &[self_pid]);
+        let (_, game_wl_names) = crate::optimizer::active_game_whitelist(config, &processes);
+        let wl_roots: Vec<u32> = processes
+            .iter()
+            .filter(|p| {
+                let n = safety::normalize_process_name(&p.name);
+                exclusions.contains(&n) || game_wl_names.contains(&n)
+            })
+            .map(|p| p.pid)
+            .collect();
+        let protected_wl_tree = detect::collect_descendant_pids(&processes, &wl_roots);
         let mut trimmed = 0usize;
         for proc_info in processes {
-            if proc_info.pid <= 4 || proc_info.pid == self_pid {
+            if proc_info.pid <= 4
+                || proc_info.pid == self_pid
+                || self_tree.contains(&proc_info.pid)
+                || protected_wl_tree.contains(&proc_info.pid)
+            {
                 continue;
             }
             let norm = safety::normalize_process_name(&proc_info.name);
@@ -900,6 +935,7 @@ mod win_impl {
             if safety::is_process_denied(&proc_info.name)
                 || detect::is_known_game_process(&proc_info.name)
                 || exclusions.contains(&norm)
+                || game_wl_names.contains(&norm)
                 || win_utils::query_process_session_id(proc_info.pid) == Some(0)
             {
                 continue;
@@ -1033,7 +1069,13 @@ pub fn clean_memory(
         };
     }
 
-    let exclusions = build_working_set_exclusions(config);
+    let mut exclusions = build_working_set_exclusions(config);
+    if config.memory_cleaner.protect_games_and_whitelist {
+        if let Ok(procs) = crate::detect::enumerate_processes() {
+            let (_, game_wl) = crate::optimizer::active_game_whitelist(config, &procs);
+            exclusions.extend(game_wl);
+        }
+    }
     let mut outcomes = Vec::with_capacity(pipeline.len());
 
     for area in pipeline {

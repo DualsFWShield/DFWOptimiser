@@ -338,6 +338,7 @@ impl Config {
         let trimmed = game.trim();
         let norm = safety::normalize_process_name(trimmed);
         if norm.is_empty()
+            || crate::detect::is_game_launcher_or_non_game(trimmed)
             || self
                 .detected_games
                 .iter()
@@ -349,14 +350,29 @@ impl Config {
         true
     }
 
+    /// Purge les launchers et outils non-jeux présents par erreur dans `detected_games`
+    /// et `observed_game_apps`. Retourne `true` si la configuration a changé.
+    pub fn sanitize_detected_games(&mut self) -> bool {
+        let before_games = self.detected_games.len();
+        self.detected_games
+            .retain(|g| !crate::detect::is_game_launcher_or_non_game(g));
+        let before_obs = self.observed_game_apps.len();
+        self.observed_game_apps
+            .retain(|e| !crate::detect::is_game_launcher_or_non_game(&e.game));
+        self.detected_games.len() != before_games || self.observed_game_apps.len() != before_obs
+    }
+
     /// Enregistre les applications observées ouvertes pendant un jeu détecté
     /// (stockées à titre de suggestions pour la whitelist par jeu, plafonnées).
     /// Retourne `true` si la liste a changé.
     pub fn record_observed_apps(&mut self, game: &str, app_names: &[String]) -> bool {
-        const MAX_APPS_PER_GAME: usize = 12;
+        const MAX_APPS_PER_GAME: usize = 64;
         let game_trimmed = game.trim();
         let game_norm = safety::normalize_process_name(game_trimmed);
-        if game_norm.is_empty() || app_names.is_empty() {
+        if game_norm.is_empty()
+            || app_names.is_empty()
+            || crate::detect::is_game_launcher_or_non_game(game_trimmed)
+        {
             return false;
         }
         let entry = match self
@@ -377,7 +393,10 @@ impl Config {
         for name in app_names {
             let name_trimmed = name.trim();
             let norm = safety::normalize_process_name(name_trimmed);
-            if norm.is_empty() || norm == game_norm || entry.processes.len() >= MAX_APPS_PER_GAME
+            if norm.is_empty()
+                || norm == game_norm
+                || safety::is_windows_internal_process(name_trimmed)
+                || entry.processes.len() >= MAX_APPS_PER_GAME
             {
                 continue;
             }
@@ -829,5 +848,33 @@ mod tests {
         let errs = cfg.validate().unwrap_err();
         assert_eq!(errs.len(), 3);
         assert!(errs.iter().any(|e| e.contains("relaunch_exclusions")));
+    }
+
+    #[test]
+    fn sanitizes_launchers_from_detected_games() {
+        let mut cfg = Config::default();
+        assert!(!cfg.record_detected_game("RiotClientUx.exe"));
+        assert!(!cfg.record_detected_game("steam.exe"));
+        assert!(!cfg.record_detected_game("Overwolf.exe"));
+        assert!(cfg.record_detected_game("League of Legends.exe"));
+        assert!(cfg.detected_games.len() == 1);
+
+        // Simule un ancien config.json pollué par des launchers
+        cfg.detected_games.push("RiotClientServices.exe".to_string());
+        cfg.detected_games.push("EpicGamesLauncher.exe".to_string());
+        cfg.observed_game_apps.push(GameWhitelist {
+            game: "steam.exe".to_string(),
+            processes: vec!["Discord.exe".to_string()],
+        });
+        cfg.observed_game_apps.push(GameWhitelist {
+            game: "League of Legends.exe".to_string(),
+            processes: vec!["Overwolf.exe".to_string(), "Spotify.exe".to_string()],
+        });
+
+        assert!(cfg.sanitize_detected_games());
+        assert_eq!(cfg.detected_games, vec!["League of Legends.exe".to_string()]);
+        assert_eq!(cfg.observed_game_apps.len(), 1);
+        assert_eq!(cfg.observed_game_apps[0].game, "League of Legends.exe");
+        assert!(!cfg.sanitize_detected_games());
     }
 }

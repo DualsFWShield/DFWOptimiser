@@ -78,9 +78,17 @@ pub const KNOWN_GAME_PROCESSES: &[&str] = &[
 const LAUNCHER_PARENT_PROCESSES: &[&str] = &[
     "steam",
     "riotclientservices",
+    "riotclientux",
+    "riotclientelectron",
+    "riotclient",
+    "leagueclient",
+    "leagueclientux",
     "epicgameslauncher",
     "battlenet",
+    "battle.net",
     "eadesktop",
+    "ealauncher",
+    "origin",
     "ubisoftconnect",
     "upc",
     "galaxyclient",
@@ -88,6 +96,166 @@ const LAUNCHER_PARENT_PROCESSES: &[&str] = &[
     "xboxapp",
     "playnite.desktopapp",
     "playnite.fullscreenapp",
+    "minecraftlauncher",
+    "hyp",
+    "amazongames",
+    "ankamalauncher",
+    "wgc",
+    "bsglauncher",
+];
+
+/// Launchers, lobbies, clients compagnons, overlays et utilitaires qui ne doivent jamais
+/// être considérés comme des jeux.
+pub const GAME_LAUNCHER_PROCESSES: &[&str] = &[
+    // Steam
+    "steam",
+    "steamservice",
+    "steamwebhelper",
+    "gameoverlayui",
+    "gameoverlayui64",
+    "steamerrorreporter",
+    "steamerrorreporter64",
+    "steam_monitor",
+    "streaming_client",
+    "gldriverquery",
+    "gldriverquery64",
+    "vulkandriverquery",
+    "vulkandriverquery64",
+    "fossilize_replay",
+    "steamxboxutil",
+    "steamxboxutil64",
+    "vrmonitor",
+    "vrserver",
+    "vrcompositor",
+    "vrdashboard",
+    // Riot / League lobby
+    "riotclientservices",
+    "riotclientux",
+    "riotclientuxrender",
+    "riotclientelectron",
+    "riotclient",
+    "riotclientcrashhandler",
+    "riotclientfoundation",
+    "leagueclient",
+    "leagueclientux",
+    "leagueclientuxrender",
+    "leaguecrashhandler",
+    "leaguecrashhandler64",
+    "valorant",
+    // Epic
+    "epicgameslauncher",
+    "epicwebhelper",
+    "epiconlineservicesuserhelper",
+    "epiconlineserviceshost",
+    "unrealcefsubprocess",
+    "eosoverlayrenderer-win64-shipping",
+    "eosoverlayrenderer-win32-shipping",
+    "crashreportclient",
+    // Battle.net
+    "battle.net",
+    "battlenet",
+    "battle.net helper",
+    "agent",
+    "blizzardbrowser",
+    "blizzarderror",
+    // EA / Origin
+    "eadesktop",
+    "ealauncher",
+    "eabackgroundservice",
+    "ealocalhostsvc",
+    "eaconnect_microsoft",
+    "link2ea",
+    "igoproxy",
+    "igoproxy64",
+    "eacefsubprocess",
+    "eaerrorreporter",
+    "origin",
+    "originwebhelperservice",
+    "originthinsetupinternal",
+    // Ubisoft
+    "ubisoftconnect",
+    "upc",
+    "uplaywebcore",
+    "ubisoftgamelauncher",
+    "ubisoftgamelauncher64",
+    "ubisoftextension",
+    "uplayservice",
+    "uplaycrashreporter",
+    // GOG / Xbox / Rockstar / Playnite / Autres launchers
+    "galaxyclient",
+    "galaxyclientservice",
+    "galaxyclient helper",
+    "galaxycommunication",
+    "xboxpcapp",
+    "xboxapp",
+    "xboxpcappft",
+    "gamingservices",
+    "gamingservicesnet",
+    "gamebar",
+    "gamebarftserver",
+    "playnite.desktopapp",
+    "playnite.fullscreenapp",
+    "launcher",
+    "launcherpatcher",
+    "socialclubhelper",
+    "rockstarservice",
+    "rockstarerrorhandler",
+    "minecraftlauncher",
+    "hyp",
+    "hyphelper",
+    "zfgamebrowser",
+    "amazongames",
+    "amazongamesui",
+    "paradox launcher",
+    "dowser",
+    "2klauncher",
+    "redprelauncher",
+    "larilauncher",
+    "bsglauncher",
+    "wgc",
+    "ankamalauncher",
+    // Overlays & outils bureau
+    "overwolf",
+    "overwolfbrowser",
+    "overwolfhelper",
+    "overwolfhelper64",
+    "overwolflauncher",
+    "curseforge",
+    "blitz",
+    "porofessor",
+    "outplayed",
+    "medal",
+    "medalencoder",
+    "wemod",
+    "wallpaper64",
+    "wallpaper32",
+    "ui32",
+    "webwallpaper32",
+    "lively",
+    "losslessscaling",
+    "borderlessgaming",
+    "crosshairx",
+    "soundpad",
+    "rtss",
+    "msiafterburner",
+    "nvidia overlay",
+    "nvidia share",
+    "geforceexperience",
+];
+
+/// AppIDs Steam correspondant à des outils / fonds d'écran / utilitaires (pas des jeux).
+pub const NON_GAME_STEAM_APP_IDS: &[u32] = &[
+    431960,  // Wallpaper Engine
+    993090,  // Lossless Scaling
+    629520,  // Soundpad
+    1366800, // Crosshair X
+    388080,  // Borderless Gaming
+    1905180, // OBS Studio
+    250820,  // SteamVR
+    365670,  // Blender
+    431730,  // Aseprite
+    367670,  // Controller Companion
+    400040,  // ShareX
 ];
 
 /// Applications non-jeux susceptibles d'être en plein écran Direct3D (vidéo, navigateur, éditeur…).
@@ -249,7 +417,7 @@ pub fn read_steam_running_app_id() -> Option<u32> {
         )
     };
 
-    if status == ERROR_SUCCESS && data != 0 {
+    if status == ERROR_SUCCESS && data != 0 && !NON_GAME_STEAM_APP_IDS.contains(&data) {
         Some(data)
     } else {
         None
@@ -261,7 +429,54 @@ pub fn read_steam_running_app_id() -> Option<u32> {
     None
 }
 
-/// Recherche le premier processus surveillé actif dans un snapshot.
+/// Indique si le processus est un launcher, un client compagnon, un overlay ou un outil
+/// non-jeu qui ne doit jamais être détecté comme jeu.
+pub fn is_game_launcher_or_non_game(name: &str) -> bool {
+    if is_known_game_process(name) {
+        return false;
+    }
+    let norm = safety::normalize_process_name(name);
+    if norm.is_empty()
+        || GAME_LAUNCHER_PROCESSES.contains(&norm.as_str())
+        || NON_GAME_FULLSCREEN_PROCESSES.contains(&norm.as_str())
+        || safety::is_windows_internal_process(name)
+        || safety::is_process_denied(name)
+    {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "riotclient",
+        "leagueclient",
+        "steam",
+        "epic",
+        "battle.net",
+        "uplay",
+        "ubisoft",
+        "galaxyclient",
+        "overwolf",
+        "eadesktop",
+        "ealauncher",
+    ];
+    if PREFIXES.iter().any(|p| norm.starts_with(p)) {
+        return true;
+    }
+    const SUFFIXES: &[&str] = &[
+        "ux",
+        "uxrender",
+        "launcher",
+        "updater",
+        "helper",
+        "helper64",
+        "webhelper",
+        "crashhandler",
+        "crashreporter",
+        "service",
+        "services",
+    ];
+    SUFFIXES.iter().any(|s| norm.ends_with(s))
+}
+
+/// Recherche le premier processus surveillé actif dans un snapshot (exclut les launchers).
 pub fn find_watched_process(
     processes: &[RunningProcess],
     watch_processes: &[String],
@@ -270,7 +485,9 @@ pub fn find_watched_process(
         return None;
     }
     processes.iter().find_map(|p| {
-        if safety::is_watched_process(&p.name, watch_processes) {
+        if safety::is_watched_process(&p.name, watch_processes)
+            && !is_game_launcher_or_non_game(&p.name)
+        {
             Some(p.name.clone())
         } else {
             None
@@ -295,12 +512,16 @@ pub fn find_known_game_process(processes: &[RunningProcess]) -> Option<String> {
     })
 }
 
-/// PIDs possédant au moins une fenêtre visible (`EnumWindows`, 0 `OpenProcess`).
+/// PIDs possédant au moins une fenêtre principale visible, non-cloaked et de taille réelle
+/// (`EnumWindows` + `DwmGetWindowAttribute`, 0 `OpenProcess`).
 #[cfg(windows)]
 fn visible_window_pids() -> HashSet<u32> {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+        EnumWindows, GetParent, GetWindow, GetWindowRect, GetWindowThreadProcessId,
+        IsWindowVisible, GW_OWNER,
     };
 
     struct Ctx {
@@ -309,12 +530,38 @@ fn visible_window_pids() -> HashSet<u32> {
 
     unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam as *mut Ctx);
-        if IsWindowVisible(hwnd) != 0 {
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != 0 {
-                ctx.pids.insert(pid);
-            }
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        if !GetParent(hwnd).is_null() || !GetWindow(hwnd, GW_OWNER).is_null() {
+            return 1;
+        }
+        let mut cloaked: u32 = 0;
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        if hr == 0 && cloaked != 0 {
+            return 1;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        if (rect.right - rect.left) <= 160 || (rect.bottom - rect.top) <= 120 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            ctx.pids.insert(pid);
         }
         1
     }
@@ -345,6 +592,7 @@ const LAUNCHER_HELPER_MARKERS: &[&str] = &[
     "crashpad",
     "crash",
     "renderer",
+    "render",
     "gpu-process",
     "utility",
     "updater",
@@ -355,75 +603,34 @@ const LAUNCHER_HELPER_MARKERS: &[&str] = &[
     "setup",
     "install",
     "services",
+    "cef",
+    "webview",
+    "browser",
+    "agent",
+    "error",
+    "reporter",
+    "patcher",
+    "background",
+    "proxy",
+    "watchdog",
+    "anticheat",
 ];
 
-/// Détecte dynamiquement un jeu comme processus descendant d'un launcher de jeux
-/// (Steam, Riot Client, Epic, Battle.net, EA, Ubisoft, Xbox…) possédant une fenêtre visible.
-/// Aucun catalogue de jeux n'est nécessaire et aucun `OpenProcess` n'est appelé.
-pub fn find_launcher_game_process(processes: &[RunningProcess]) -> Option<String> {
-    let mut children: HashMap<u32, Vec<&RunningProcess>> = HashMap::new();
-    let mut queue: Vec<u32> = Vec::new();
-    for p in processes {
-        if p.parent_pid != 0 {
-            children.entry(p.parent_pid).or_default().push(p);
-        }
-        let norm = safety::normalize_process_name(&p.name);
-        if LAUNCHER_PARENT_PROCESSES.contains(&norm.as_str()) {
-            queue.push(p.pid);
-        }
-    }
-    if queue.is_empty() {
-        return None;
-    }
-    let visible = visible_window_pids();
-    let mut visited: HashSet<u32> = queue.iter().copied().collect();
-    let mut candidates: Vec<&RunningProcess> = Vec::new();
-    while let Some(parent_pid) = queue.pop() {
-        if let Some(list) = children.get(&parent_pid) {
-            for child in list {
-                if !visited.insert(child.pid) {
-                    continue;
-                }
-                queue.push(child.pid);
-                let norm = safety::normalize_process_name(&child.name);
-                if norm.is_empty()
-                    || LAUNCHER_PARENT_PROCESSES.contains(&norm.as_str())
-                    || NON_GAME_FULLSCREEN_PROCESSES.contains(&norm.as_str())
-                    || safety::is_windows_internal_process(&child.name)
-                    || safety::is_process_denied(&child.name)
-                    || norm.ends_with("ux")
-                    || LAUNCHER_HELPER_MARKERS.iter().any(|m| norm.contains(m))
-                {
-                    continue;
-                }
-                candidates.push(child);
-            }
-        }
-    }
-    // Priorité aux processus ayant une fenêtre visible (le jeu réel plutôt qu'un outil).
-    candidates
-        .iter()
-        .find(|p| visible.contains(&p.pid))
-        .or_else(|| candidates.first())
-        .map(|p| p.name.clone())
-}
-
 /// Collecte passivement (via `parent_pid`, sans `OpenProcess`) tous les PIDs descendants
-/// d'un launcher de jeux connu afin de ne jamais les toucher avec `EmptyWorkingSet`.
-pub fn collect_launcher_descendant_pids(processes: &[RunningProcess]) -> HashSet<u32> {
+/// des processus racines fournis.
+pub fn collect_descendant_pids(processes: &[RunningProcess], root_pids: &[u32]) -> HashSet<u32> {
     let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut queue = Vec::new();
-    let mut visited = HashSet::new();
-
     for p in processes {
         if p.parent_pid != 0 {
-            children_by_parent.entry(p.parent_pid).or_default().push(p.pid);
-        }
-        let norm = safety::normalize_process_name(&p.name);
-        if LAUNCHER_PARENT_PROCESSES.contains(&norm.as_str()) {
-            queue.push(p.pid);
+            children_by_parent
+                .entry(p.parent_pid)
+                .or_default()
+                .push(p.pid);
         }
     }
+
+    let mut queue: Vec<u32> = root_pids.iter().copied().filter(|&id| id != 0).collect();
+    let mut visited = HashSet::new();
 
     while let Some(parent_pid) = queue.pop() {
         if let Some(children) = children_by_parent.get(&parent_pid) {
@@ -436,6 +643,61 @@ pub fn collect_launcher_descendant_pids(processes: &[RunningProcess]) -> HashSet
     }
 
     visited
+}
+
+/// Variante testable de `find_launcher_game_process` utilisant un ensemble explicite de PIDs
+/// ayant une fenêtre principale visible. Ne retourne JAMAIS de processus sans fenêtre visible.
+pub fn find_launcher_game_process_with_visible(
+    processes: &[RunningProcess],
+    visible: &HashSet<u32>,
+) -> Option<String> {
+    let root_pids: Vec<u32> = processes
+        .iter()
+        .filter(|p| {
+            let norm = safety::normalize_process_name(&p.name);
+            LAUNCHER_PARENT_PROCESSES.contains(&norm.as_str())
+        })
+        .map(|p| p.pid)
+        .collect();
+    if root_pids.is_empty() {
+        return None;
+    }
+
+    let descendants = collect_descendant_pids(processes, &root_pids);
+    processes.iter().find_map(|child| {
+        if !descendants.contains(&child.pid) || !visible.contains(&child.pid) {
+            return None;
+        }
+        let norm = safety::normalize_process_name(&child.name);
+        if is_game_launcher_or_non_game(&child.name)
+            || LAUNCHER_HELPER_MARKERS.iter().any(|m| norm.contains(m))
+        {
+            return None;
+        }
+        Some(child.name.clone())
+    })
+}
+
+/// Détecte dynamiquement un jeu comme processus descendant d'un launcher de jeux
+/// (Steam, Riot Client, Epic, Battle.net, EA, Ubisoft, Xbox…) possédant une fenêtre visible.
+/// Aucun catalogue de jeux n'est nécessaire et aucun `OpenProcess` n'est appelé.
+pub fn find_launcher_game_process(processes: &[RunningProcess]) -> Option<String> {
+    let visible = visible_window_pids();
+    find_launcher_game_process_with_visible(processes, &visible)
+}
+
+/// Collecte passivement (via `parent_pid`, sans `OpenProcess`) tous les PIDs descendants
+/// d'un launcher de jeux connu afin de ne jamais les toucher avec `EmptyWorkingSet`.
+pub fn collect_launcher_descendant_pids(processes: &[RunningProcess]) -> HashSet<u32> {
+    let root_pids: Vec<u32> = processes
+        .iter()
+        .filter(|p| {
+            let norm = safety::normalize_process_name(&p.name);
+            LAUNCHER_PARENT_PROCESSES.contains(&norm.as_str())
+        })
+        .map(|p| p.pid)
+        .collect();
+    collect_descendant_pids(processes, &root_pids)
 }
 
 /// Retourne le PID de la fenêtre actuellement au premier plan (0 `OpenProcess`).
@@ -483,12 +745,7 @@ pub fn detect_fullscreen_d3d_game(processes: &[RunningProcess]) -> Option<String
         return None;
     }
     let proc_info = processes.iter().find(|p| p.pid == fg_pid)?;
-    let norm = safety::normalize_process_name(&proc_info.name);
-    if norm.is_empty()
-        || safety::is_windows_internal_process(&proc_info.name)
-        || safety::is_process_denied(&proc_info.name)
-        || NON_GAME_FULLSCREEN_PROCESSES.contains(&norm.as_str())
-    {
+    if is_game_launcher_or_non_game(&proc_info.name) {
         return None;
     }
     Some(proc_info.name.clone())
@@ -510,9 +767,9 @@ pub fn detect_game_with_options(
     let processes = enumerate_processes().unwrap_or_default();
     let matched_process = find_watched_process(&processes, watch_processes).or_else(|| {
         if detect_known_games {
-            // Détection dynamique d'abord (processus enfants des launchers),
-            // puis catalogue de secours pour les jeux lancés hors launcher suivi.
-            find_launcher_game_process(&processes).or_else(|| find_known_game_process(&processes))
+            // Priorité aux jeux connus réels (ex: League of Legends.exe), puis détection
+            // dynamique parmi les processus descendants d'un launcher ayant une fenêtre visible.
+            find_known_game_process(&processes).or_else(|| find_launcher_game_process(&processes))
         } else {
             None
         }
@@ -801,14 +1058,110 @@ mod tests {
             mk(20, 1, "explorer.exe"),
             mk(21, 20, "notepad.exe"),
         ];
+        // Sans fenêtre visible, aucun enfant de launcher n'est considéré comme jeu.
         assert_eq!(
-            find_launcher_game_process(&procs),
+            find_launcher_game_process_with_visible(&procs, &HashSet::new()),
+            None
+        );
+        let visible = HashSet::from([13]);
+        assert_eq!(
+            find_launcher_game_process_with_visible(&procs, &visible),
             Some("SomeUnlistedGame-Win64-Shipping.exe".to_string())
         );
 
         // Sans launcher, aucun jeu n'est inventé.
         let no_launcher = vec![mk(1, 0, "explorer.exe"), mk(2, 1, "notepad.exe")];
-        assert_eq!(find_launcher_game_process(&no_launcher), None);
+        assert_eq!(
+            find_launcher_game_process_with_visible(&no_launcher, &HashSet::from([2])),
+            None
+        );
+    }
+
+    #[test]
+    fn launchers_are_never_detected_as_games() {
+        let non_games = [
+            "RiotClientUx.exe",
+            "RiotClientServices.exe",
+            "RiotClientElectron.exe",
+            "RiotClientUxRender.exe",
+            "LeagueClient.exe",
+            "LeagueClientUx.exe",
+            "LeagueClientUxRender.exe",
+            "VALORANT.exe",
+            "steam.exe",
+            "steamwebhelper.exe",
+            "gameoverlayui.exe",
+            "EpicGamesLauncher.exe",
+            "EpicWebHelper.exe",
+            "Battle.net.exe",
+            "Agent.exe",
+            "EADesktop.exe",
+            "EALauncher.exe",
+            "UbisoftConnect.exe",
+            "UplayWebCore.exe",
+            "GalaxyClient.exe",
+            "XboxPcApp.exe",
+            "Overwolf.exe",
+            "OverwolfBrowser.exe",
+            "OverwolfHelper64.exe",
+            "wallpaper64.exe",
+            "Blitz.exe",
+            "Medal.exe",
+            "MedalEncoder.exe",
+            "discord.exe",
+            "chrome.exe",
+        ];
+        for name in non_games {
+            assert!(
+                is_game_launcher_or_non_game(name),
+                "{name} ne doit jamais être détecté comme un jeu"
+            );
+        }
+
+        let real_games = [
+            "VALORANT-Win64-Shipping.exe",
+            "League of Legends.exe",
+            "cs2.exe",
+            "FortniteClient-Win64-Shipping.exe",
+            "eldenring.exe",
+            "SomeIndieGame-Win64-Shipping.exe",
+        ];
+        for name in real_games {
+            assert!(
+                !is_game_launcher_or_non_game(name),
+                "{name} doit pouvoir être détecté comme jeu"
+            );
+        }
+
+        // Même si Riot/Steam/Overwolf ont une fenêtre visible, ils sont rejetés.
+        let mk = |pid, parent_pid, name: &str| RunningProcess {
+            pid,
+            parent_pid,
+            name: name.to_string(),
+        };
+        let procs = vec![
+            mk(1, 0, "RiotClientServices.exe"),
+            mk(2, 1, "RiotClientUx.exe"),
+            mk(3, 1, "RiotClientElectron.exe"),
+            mk(4, 1, "LeagueClientUx.exe"),
+            mk(5, 0, "steam.exe"),
+            mk(6, 5, "wallpaper64.exe"),
+            mk(7, 5, "Overwolf.exe"),
+        ];
+        let all_visible = HashSet::from([1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(find_launcher_game_process_with_visible(&procs, &all_visible), None);
+
+        // Enfant réel avec fenêtre visible : détecté.
+        let mut procs_with_game = procs;
+        procs_with_game.push(mk(8, 5, "MySteamGame.exe"));
+        assert_eq!(
+            find_launcher_game_process_with_visible(&procs_with_game, &HashSet::from([2, 6, 7, 8])),
+            Some("MySteamGame.exe".to_string())
+        );
+
+        // watch_processes ignore aussi les launchers.
+        let watch = vec!["RiotClientUx.exe".to_string(), "steam.exe".to_string()];
+        assert_eq!(find_watched_process(&procs_with_game, &watch), None);
     }
 
     #[test]

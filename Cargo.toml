@@ -18,12 +18,12 @@ path = "src/bin/dfw-optimizer-gui.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-peak-rust = { git = "https://github.com/isaiahagi/peak-rust.git", rev = "30877de24e1f42dea38725c1757d3c89b9c4cab3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ctrlc = "3"
 
 [target.'cfg(windows)'.dependencies]
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "svg", "canvas"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

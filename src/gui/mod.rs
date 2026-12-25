@@ -1,12 +1,18 @@
-//! Interface graphique moderne (`peak-rust` liquid glass) hébergée dans une fenêtre Win32 native
-//! ultra-légère (sans WebView2 ni Electron, zéro surcoût VRAM).
+//! Interface graphique native pure-Rust (`iced 0.14` + `tiny-skia` CPU, 0 Mo VRAM,
+//! zéro WebView2/Electron) avec daemon en arrière-plan et zone de notification Win32.
 
 pub mod controller;
 pub mod icon;
-pub mod peak_ui;
+pub mod view_model;
 
 #[cfg(windows)]
-mod host;
+mod app;
+#[cfg(windows)]
+mod theme;
+#[cfg(windows)]
+mod tray;
+#[cfg(windows)]
+mod widgets;
 
 use std::path::PathBuf;
 
@@ -21,7 +27,7 @@ pub struct GuiOptions {
 /// Démarre l'interface graphique native sous Windows.
 #[cfg(windows)]
 pub fn run(opts: GuiOptions) -> Result<(), String> {
-    host::run(opts)
+    app::run(opts)
 }
 
 #[cfg(not(windows))]

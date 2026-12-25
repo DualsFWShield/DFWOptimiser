@@ -150,18 +150,51 @@ fn match_allowed_rule<'a>(
         .find(|rule| rule.enabled && safety::normalize_process_name(&rule.name) == normalized)
 }
 
-/// Détermine la whitelist d'applications propre au jeu actuellement détecté.
+/// Applications fond d'écran / widgets bureau légitimement actives sans fenêtre barre des tâches.
+const ALWAYS_ACTIVE_DESKTOP_APPS: &[&str] = &[
+    "wallpaper64",
+    "wallpaper32",
+    "lively",
+    "rainmeter",
+    "translucenttb",
+];
+
+/// Détermine si une application fermée doit être enregistrée pour relance automatique.
 ///
-/// Retourne `(nom du jeu détecté, noms normalisés des processus à préserver)`. La whitelist
-/// n'est active que si un processus en cours correspond (nom normalisé) au champ `game`
-/// d'une entrée de `config.game_whitelists`.
+/// N'enregistre une app QUE si :
+/// 1. la relance globale est activée et l'app n'est pas exclue / helper / console ;
+/// 2. au moins un processus bureau du groupe existait ;
+/// 3. au moins un PID bureau possédait une vraie fenêtre ouverte (visible ou minimisée,
+///    non-cloaked DWM) avant fermeture — ou fait partie de `ALWAYS_ACTIVE_DESKTOP_APPS`.
+pub fn is_app_eligible_for_relaunch(
+    norm_name: &str,
+    desktop_pids: &[u32],
+    open_window_pids: &HashSet<u32>,
+    rule: &ProcessRule,
+    config: &Config,
+) -> bool {
+    if !should_relaunch_rule(rule, config) || desktop_pids.is_empty() {
+        return false;
+    }
+    ALWAYS_ACTIVE_DESKTOP_APPS.contains(&norm_name)
+        || desktop_pids.iter().any(|pid| open_window_pids.contains(pid))
+}
+
+/// Détermine la whitelist d'applications propre à TOUS les jeux actuellement détectés.
+///
+/// Retourne `(noms des jeux détectés joints par ", ", noms normalisés des processus à préserver)`.
+/// Fusionne les whitelists de tous les jeux actifs correspondants.
 pub fn active_game_whitelist(
     config: &Config,
     running: &[RunningProcess],
 ) -> (Option<String>, HashSet<String>) {
+    let mut matched_games: Vec<String> = Vec::new();
+    let mut seen_games: HashSet<String> = HashSet::new();
+    let mut processes: HashSet<String> = HashSet::new();
+
     for proc_info in running {
         let norm = safety::normalize_process_name(&proc_info.name);
-        if norm.is_empty() {
+        if norm.is_empty() || seen_games.contains(&norm) {
             continue;
         }
         if let Some(entry) = config
@@ -169,16 +202,22 @@ pub fn active_game_whitelist(
             .iter()
             .find(|e| safety::normalize_process_name(&e.game) == norm)
         {
-            let processes = entry
-                .processes
-                .iter()
-                .map(|p| safety::normalize_process_name(p))
-                .filter(|p| !p.is_empty())
-                .collect();
-            return (Some(proc_info.name.clone()), processes);
+            seen_games.insert(norm);
+            matched_games.push(proc_info.name.clone());
+            for p in &entry.processes {
+                let pnorm = safety::normalize_process_name(p);
+                if !pnorm.is_empty() {
+                    processes.insert(pnorm);
+                }
+            }
         }
     }
-    (None, HashSet::new())
+
+    if matched_games.is_empty() {
+        (None, processes)
+    } else {
+        (Some(matched_games.join(", ")), processes)
+    }
 }
 
 /// Indique si une application figure dans la liste « Ne pas relancer » des paramètres.
@@ -300,8 +339,32 @@ fn query_process_image_path(pid: u32) -> Option<String> {
 struct VisibleWindowCtx {
     pids: HashSet<u32>,
     target_filter: Option<HashSet<u32>>,
+    uwp_host_pids: HashSet<u32>,
     send_close: bool,
     sent_count: usize,
+}
+
+#[cfg(windows)]
+struct UwpChildPidCtx {
+    host_pid: u32,
+    child_pid: Option<u32>,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn find_uwp_child_pid_cb(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::BOOL {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let ctx = &mut *(lparam as *mut UwpChildPidCtx);
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid != 0 && pid != ctx.host_pid {
+        ctx.child_pid = Some(pid);
+        return 0;
+    }
+    1
 }
 
 #[cfg(windows)]
@@ -309,9 +372,13 @@ unsafe extern "system" fn enum_top_level_visible_cb(
     hwnd: windows_sys::Win32::Foundation::HWND,
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::BOOL {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetParent, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
-        WM_CLOSE,
+        EnumChildWindows, GetParent, GetWindow, GetWindowLongW, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, GWL_EXSTYLE, GW_OWNER,
+        WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
     let ctx = &mut *(lparam as *mut VisibleWindowCtx);
@@ -322,17 +389,65 @@ unsafe extern "system" fn enum_top_level_visible_cb(
     if !GetParent(hwnd).is_null() || !GetWindow(hwnd, GW_OWNER).is_null() {
         return 1;
     }
+    // Exclut les fenêtres cloaked DWM (apps UWP suspendues, Edge préchargé invisible, etc.)
+    let mut cloaked: u32 = 0;
+    let hr = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        (&mut cloaked as *mut u32).cast::<c_void>(),
+        std::mem::size_of::<u32>() as u32,
+    );
+    if hr == 0 && cloaked != 0 {
+        return 1;
+    }
+    // Exclut les tool windows flottantes sans bouton barre des tâches
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    if (ex_style & WS_EX_TOOLWINDOW as i32) != 0 && (ex_style & WS_EX_APPWINDOW as i32) == 0 {
+        return 1;
+    }
+    // Une fenêtre minimisée est bien ouverte ; sinon elle doit avoir des dimensions réelles
+    if IsIconic(hwnd) == 0 {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        if (rect.right - rect.left) <= 1 || (rect.bottom - rect.top) <= 1 {
+            return 1;
+        }
+    }
+
     let mut win_pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut win_pid);
     if win_pid == 0 {
         return 1;
     }
+    // Résolution des apps Microsoft Store / UWP hébergées dans ApplicationFrameHost.exe
+    let mut resolved_pid = win_pid;
+    if ctx.uwp_host_pids.contains(&win_pid) {
+        let mut child_ctx = UwpChildPidCtx {
+            host_pid: win_pid,
+            child_pid: None,
+        };
+        EnumChildWindows(
+            hwnd,
+            Some(find_uwp_child_pid_cb),
+            (&mut child_ctx as *mut UwpChildPidCtx) as windows_sys::Win32::Foundation::LPARAM,
+        );
+        if let Some(child_pid) = child_ctx.child_pid {
+            resolved_pid = child_pid;
+        }
+    }
     let matched = match &ctx.target_filter {
-        Some(filter) => filter.contains(&win_pid),
+        Some(filter) => filter.contains(&resolved_pid) || filter.contains(&win_pid),
         None => true,
     };
     if matched {
-        ctx.pids.insert(win_pid);
+        ctx.pids.insert(resolved_pid);
         if ctx.send_close {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             ctx.sent_count += 1;
@@ -342,13 +457,22 @@ unsafe extern "system" fn enum_top_level_visible_cb(
 }
 
 #[cfg(windows)]
-fn collect_visible_main_window_pids(filter: Option<&HashSet<u32>>) -> HashSet<u32> {
+fn collect_visible_main_window_pids(
+    running: &[RunningProcess],
+    filter: Option<&HashSet<u32>>,
+) -> HashSet<u32> {
     use windows_sys::Win32::Foundation::LPARAM;
     use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
 
+    let uwp_host_pids: HashSet<u32> = running
+        .iter()
+        .filter(|p| safety::normalize_process_name(&p.name) == "applicationframehost")
+        .map(|p| p.pid)
+        .collect();
     let mut ctx = VisibleWindowCtx {
         pids: HashSet::new(),
         target_filter: filter.cloned(),
+        uwp_host_pids,
         send_close: false,
         sent_count: 0,
     };
@@ -369,9 +493,16 @@ fn send_wm_close_to_main_windows(target_pids: &HashSet<u32>) -> usize {
     if target_pids.is_empty() {
         return 0;
     }
+    let uwp_host_pids: HashSet<u32> = detect::enumerate_processes()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| safety::normalize_process_name(&p.name) == "applicationframehost")
+        .map(|p| p.pid)
+        .collect();
     let mut ctx = VisibleWindowCtx {
         pids: HashSet::new(),
         target_filter: Some(target_pids.clone()),
+        uwp_host_pids,
         send_close: true,
         sent_count: 0,
     };
@@ -543,7 +674,8 @@ fn close_target_groups(
     }
 
     // Phase 1 : WM_CLOSE uniquement sur les fenêtres principales visibles
-    let initial_visible = collect_visible_main_window_pids(Some(&all_target_pids));
+    let initial_running = detect::enumerate_processes().unwrap_or_default();
+    let initial_visible = collect_visible_main_window_pids(&initial_running, Some(&all_target_pids));
     let sent = send_wm_close_to_main_windows(&all_target_pids);
     if verbose {
         println!("[VERBOSE] WM_CLOSE envoyé à {sent} fenêtre(s) principale(s) visible(s).");
@@ -566,7 +698,8 @@ fn close_target_groups(
         .filter(|pid| alive.contains(pid))
         .collect();
     let visible_after_wait = if !remaining_pids.is_empty() {
-        collect_visible_main_window_pids(Some(&remaining_pids))
+        let now_running = detect::enumerate_processes().unwrap_or_default();
+        collect_visible_main_window_pids(&now_running, Some(&remaining_pids))
     } else {
         HashSet::new()
     };
@@ -588,7 +721,8 @@ fn close_target_groups(
         .filter(|pid| alive.contains(pid))
         .collect();
     let visible_phase2 = if !remaining_pids_phase2.is_empty() {
-        collect_visible_main_window_pids(Some(&remaining_pids_phase2))
+        let now_running = detect::enumerate_processes().unwrap_or_default();
+        collect_visible_main_window_pids(&now_running, Some(&remaining_pids_phase2))
     } else {
         HashSet::new()
     };
@@ -885,7 +1019,10 @@ fn query_process_image_path(_pid: u32) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn collect_visible_main_window_pids(_filter: Option<&HashSet<u32>>) -> HashSet<u32> {
+fn collect_visible_main_window_pids(
+    _running: &[RunningProcess],
+    _filter: Option<&HashSet<u32>>,
+) -> HashSet<u32> {
     HashSet::new()
 }
 
@@ -1039,8 +1176,20 @@ pub fn simulate_dry_run(config: &Config, verbose: bool) -> DryRunReport {
     report
 }
 
-/// Phase de fermeture des applications armées : snapshot des apps ouvertes, préparation
-/// des relances, sauvegarde atomique puis fermeture propre par groupe.
+/// Fusionne un état nouvellement lu ou existant dans `SessionState` sans écraser les entrées.
+fn merge_session_state(existing: Option<SessionState>, reason: &str) -> SessionState {
+    match existing {
+        Some(mut s) => {
+            s.reason = reason.to_string();
+            s.touch();
+            s
+        }
+        None => SessionState::new(reason),
+    }
+}
+
+/// Phase de fermeture des applications armées : snapshot des apps ouvertes (fenêtre visible ou
+/// minimisée non-cloaked DWM), préparation des relances, sauvegarde atomique puis fermeture propre.
 fn run_close_phase(
     config: &Config,
     state_path: &Path,
@@ -1049,24 +1198,46 @@ fn run_close_phase(
     session: &mut SessionState,
     matched_services: &mut Vec<String>,
 ) -> Result<(), String> {
-    // 1. Snapshot AVANT fermeture : toutes les applications de bureau actuellement ouvertes.
-    // Seules celles effectivement fermées ci-dessous seront enregistrées pour relance.
+    // 1. Snapshot AVANT fermeture : énumère tous les processus et protège l'arbre propre
+    //    de DFWOptimizer (y compris ses propres processus enfants WebView2).
     let running = detect::enumerate_processes().unwrap_or_default();
-    let open_apps_before_close: HashSet<String> = running
-        .iter()
-        .filter(|p| win_utils::query_process_session_id(p.pid) != Some(0))
-        .map(|p| safety::normalize_process_name(&p.name))
-        .collect();
+    let self_pid = std::process::id();
+    let mut self_tree = detect::collect_descendant_pids(&running, &[self_pid]);
+    self_tree.insert(self_pid);
+
     let service_pid_map = map_own_process_service_pids();
     let mut grouped_procs: HashMap<String, Vec<&RunningProcess>> = HashMap::new();
     let mut grouped_rules: HashMap<String, &ProcessRule> = HashMap::new();
-    // Whitelist conditionnée au jeu détecté (ex. Blitz + Spotify préservés seulement pour LoL).
+
+    // Whitelist conditionnée au(x) jeu(x) détecté(s) + protection des descendants.
     let (game_wl_name, game_wl_processes) = active_game_whitelist(config, &running);
+    let mut wl_root_pids: Vec<u32> = Vec::new();
+    for p in &running {
+        let norm = safety::normalize_process_name(&p.name);
+        if game_wl_processes.contains(&norm)
+            || safety::is_whitelisted_process(&p.name, &config.whitelist_processes)
+        {
+            wl_root_pids.push(p.pid);
+        }
+    }
+    let mut protected_wl_pids = detect::collect_descendant_pids(&running, &wl_root_pids);
+    for pid in wl_root_pids {
+        protected_wl_pids.insert(pid);
+    }
     let mut game_wl_preserved: HashSet<String> = HashSet::new();
 
     for proc_info in &running {
+        if self_tree.contains(&proc_info.pid) {
+            continue;
+        }
+        let norm = safety::normalize_process_name(&proc_info.name);
+        if protected_wl_pids.contains(&proc_info.pid) {
+            if game_wl_processes.contains(&norm) {
+                game_wl_preserved.insert(norm);
+            }
+            continue;
+        }
         if let Some(rule) = match_allowed_rule(&proc_info.name, proc_info.pid, config) {
-            let norm = safety::normalize_process_name(&proc_info.name);
             if game_wl_processes.contains(&norm) {
                 game_wl_preserved.insert(norm);
                 continue;
@@ -1087,10 +1258,17 @@ fn run_close_phase(
         .values()
         .flat_map(|v| v.iter().map(|p| p.pid))
         .collect();
-    let visible_pids = collect_visible_main_window_pids(Some(&all_group_pids));
+    // Vraies fenêtres utilisateur ouvertes (visible ou minimisée, non-cloaked DWM, UWP résolu).
+    let open_window_pids = collect_visible_main_window_pids(&running, Some(&all_group_pids));
 
     let mut groups: Vec<TargetGroup<'_>> = Vec::with_capacity(grouped_procs.len());
     let mut non_relaunch_rules: HashSet<String> = HashSet::new();
+    let pre_existing_relaunch: HashSet<String> = session
+        .relaunch_processes
+        .iter()
+        .map(|e| safety::normalize_process_name(&e.name))
+        .collect();
+    let mut already_queued_relaunch: HashSet<String> = pre_existing_relaunch.clone();
 
     for (norm_name, procs) in grouped_procs {
         let Some(&rule) = grouped_rules.get(&norm_name) else {
@@ -1119,19 +1297,21 @@ fn run_close_phase(
             desktop_procs.push(p);
         }
 
-        if desktop_procs.is_empty() || !open_apps_before_close.contains(&norm_name) {
+        if desktop_procs.is_empty() {
             continue;
         }
 
-        let root_pids = find_group_root_pids(&desktop_procs, &visible_pids);
+        let desktop_pids: Vec<u32> = desktop_procs.iter().map(|p| p.pid).collect();
+        let root_pids = find_group_root_pids(&desktop_procs, &open_window_pids);
         let is_non_relaunchable = safety::is_non_relaunchable_console_or_helper(&display_name)
             || safety::is_os_auto_respawn_helper(&display_name);
 
-        if should_relaunch_rule(rule, config) {
-            if is_non_relaunchable {
-                summary.notes.push(format!(
-                    "{display_name} (console/helper) : non relancé automatiquement"
-                ));
+        let had_open_window = ALWAYS_ACTIVE_DESKTOP_APPS.contains(&norm_name.as_str())
+            || desktop_pids.iter().any(|pid| open_window_pids.contains(pid));
+
+        if is_app_eligible_for_relaunch(&norm_name, &desktop_pids, &open_window_pids, rule, config) {
+            if already_queued_relaunch.contains(&norm_name) {
+                // Déjà enregistré dans state.json (session précédente fusionnée)
             } else {
                 let mut aumid: Option<String> = None;
                 for &rpid in &root_pids {
@@ -1180,6 +1360,7 @@ fn run_close_phase(
                             "{display_name} (application console) : non relancé automatiquement"
                         ));
                     } else {
+                        already_queued_relaunch.insert(norm_name.clone());
                         session.relaunch_processes.push(RelaunchEntry {
                             name: display_name.clone(),
                             executable_path: final_exe,
@@ -1188,6 +1369,7 @@ fn run_close_phase(
                         });
                     }
                 } else if let Some(id) = aumid {
+                    already_queued_relaunch.insert(norm_name.clone());
                     session.relaunch_processes.push(RelaunchEntry {
                         name: display_name.clone(),
                         executable_path: String::new(),
@@ -1196,22 +1378,29 @@ fn run_close_phase(
                     });
                 }
             }
-        } else if config.relaunch_all_closed_apps && !is_non_relaunchable {
+        } else if !had_open_window && verbose {
+            println!(
+                "[VERBOSE] {display_name} tournait en arrière-plan sans fenêtre ouverte : fermé mais non relancé."
+            );
+        } else if config.relaunch_all_closed_apps && !is_non_relaunchable && had_open_window {
             non_relaunch_rules.insert(norm_name.clone());
+        } else if should_relaunch_rule(rule, config) && is_non_relaunchable {
+            summary.notes.push(format!(
+                "{display_name} (console/helper) : non relancé automatiquement"
+            ));
         }
-        // (Les apps listées dans relaunch_exclusions sont volontairement absentes de
-        // session.relaunch_processes et signalées dans les notes de fin de session.)
 
         groups.push(TargetGroup {
             norm_name,
             display_name,
             rule,
-            pids: desktop_procs.into_iter().map(|p| p.pid).collect(),
+            pids: desktop_pids,
             root_pids,
         });
     }
 
     // Sauvegarde atomique initiale AVANT toute action destructive/système
+    let newly_targeted_norms: HashSet<String> = groups.iter().map(|g| g.norm_name.clone()).collect();
     state::save_atomic(state_path, session)?;
 
     // 2. Fermeture propre par groupe (fenêtres visibles d'abord, puis tray/orphelins/force)
@@ -1236,11 +1425,17 @@ fn run_close_phase(
         }
     }
 
-    // Ne conserve dans state.json QUE les applications réellement fermées (tous PIDs ou racines)
+    // Ne conserve dans state.json QUE les applications réellement fermées (ou déjà présentes
+    // depuis une session précédente fusionnée)
     let before_relaunch_len = session.relaunch_processes.len();
-    session
-        .relaunch_processes
-        .retain(|entry| closed_groups.contains(&safety::normalize_process_name(&entry.name)));
+    session.relaunch_processes.retain(|entry| {
+        let n = safety::normalize_process_name(&entry.name);
+        if newly_targeted_norms.contains(&n) {
+            closed_groups.contains(&n)
+        } else {
+            pre_existing_relaunch.contains(&n)
+        }
+    });
     if session.relaunch_processes.len() != before_relaunch_len {
         session.touch();
         state::save_atomic(state_path, session)?;
@@ -1271,7 +1466,8 @@ pub fn apply_optimization_with_options(
     close_apps: bool,
 ) -> Result<ActivationSummary, String> {
     let mut summary = ActivationSummary::default();
-    let mut session = SessionState::new(reason);
+    let existing_state = state::load(state_path).ok().flatten();
+    let mut session = merge_session_state(existing_state, reason);
     let elevated = win_utils::is_elevated();
     let mut matched_services: Vec<String> = Vec::new();
 
@@ -1377,9 +1573,13 @@ pub fn apply_optimization_with_options(
                             Some(format!("GUID cible {target_guid} introuvable"));
                     } else {
                         // Sauvegarder le GUID d'origine AVANT d'appeler powercfg /setactive
-                        session.original_power_plan_guid = Some(current.clone());
-                        session.touch();
-                        state::save_atomic(state_path, &session)?;
+                        // (sans écraser le plan d'origine si une session existante est fusionnée)
+                        let saved_new_plan = session.original_power_plan_guid.is_none();
+                        if saved_new_plan {
+                            session.original_power_plan_guid = Some(current.clone());
+                            session.touch();
+                            state::save_atomic(state_path, &session)?;
+                        }
 
                         match set_power_plan_guid(&target_guid) {
                             Ok(()) => {
@@ -1388,9 +1588,11 @@ pub fn apply_optimization_with_options(
                             }
                             Err(e) => {
                                 eprintln!("[AVERTISSEMENT] {e}");
-                                session.original_power_plan_guid = None;
-                                session.touch();
-                                state::save_atomic(state_path, &session)?;
+                                if saved_new_plan {
+                                    session.original_power_plan_guid = None;
+                                    session.touch();
+                                    state::save_atomic(state_path, &session)?;
+                                }
                                 summary.power_plan_summary = Some("échec du changement".to_string());
                             }
                         }
@@ -1494,7 +1696,30 @@ pub fn apply_optimization_with_options(
 }
 
 /// Implémentation Windows de `SystemRestorer`.
-pub struct WindowsSystemRestorer;
+pub struct WindowsSystemRestorer {
+    relaunch_enabled: bool,
+    relaunch_exclusions: Vec<String>,
+}
+
+impl Default for WindowsSystemRestorer {
+    fn default() -> Self {
+        Self {
+            relaunch_enabled: true,
+            relaunch_exclusions: Vec::new(),
+        }
+    }
+}
+
+impl WindowsSystemRestorer {
+    /// Construit un restaurateur qui respecte en direct la configuration utilisateur
+    /// (`relaunch_all_closed_apps` et `relaunch_exclusions`).
+    pub fn new_from_config(config: &Config) -> Self {
+        Self {
+            relaunch_enabled: config.relaunch_all_closed_apps,
+            relaunch_exclusions: config.relaunch_exclusions.clone(),
+        }
+    }
+}
 
 impl SystemRestorer for WindowsSystemRestorer {
     fn start_service(&self, service_name: &str) -> Result<(), String> {
@@ -1515,6 +1740,17 @@ impl SystemRestorer for WindowsSystemRestorer {
     }
 
     fn relaunch_process(&self, entry: &RelaunchEntry) -> Result<(), String> {
+        if !self.relaunch_enabled {
+            return Ok(());
+        }
+        let target_norm = safety::normalize_process_name(&entry.name);
+        if self
+            .relaunch_exclusions
+            .iter()
+            .any(|e| safety::normalize_process_name(e) == target_norm)
+        {
+            return Ok(());
+        }
         if safety::is_process_denied(&entry.name) {
             return Err("processus protégé par la denylist".to_string());
         }
@@ -1527,7 +1763,6 @@ impl SystemRestorer for WindowsSystemRestorer {
         {
             return Ok(());
         }
-        let target_norm = safety::normalize_process_name(&entry.name);
         if let Ok(running) = detect::enumerate_processes() {
             if running.iter().any(|p| {
                 safety::normalize_process_name(&p.name) == target_norm
@@ -1721,5 +1956,115 @@ mod tests {
         let group = vec![&p_root_hidden, &p_root_vis, &p_child];
         let visible = HashSet::from([200]);
         assert_eq!(find_group_root_pids(&group, &visible), vec![200, 100]);
+    }
+
+    #[test]
+    fn never_relaunches_apps_without_open_window() {
+        let mut cfg = Config::default();
+        let edge_rule = ProcessRule {
+            name: "msedge.exe".to_string(),
+            category: ResourceCategory::Gpu,
+            enabled: true,
+            force_kill: true,
+            relaunch_on_exit: true,
+            note: String::new(),
+        };
+        let wallpaper_rule = ProcessRule {
+            name: "wallpaper64.exe".to_string(),
+            category: ResourceCategory::Gpu,
+            enabled: true,
+            force_kill: true,
+            relaunch_on_exit: true,
+            note: String::new(),
+        };
+
+        // Processus en arrière-plan sans fenêtre visible ni minimisée : JAMAIS relancé
+        assert!(!is_app_eligible_for_relaunch(
+            "msedge",
+            &[101, 102],
+            &HashSet::new(),
+            &edge_rule,
+            &cfg
+        ));
+        // Avec une fenêtre ouverte (visible ou minimisée) : relancé
+        assert!(is_app_eligible_for_relaunch(
+            "msedge",
+            &[101, 102],
+            &HashSet::from([101]),
+            &edge_rule,
+            &cfg
+        ));
+        // Fond d'écran bureau : toujours éligible même sans fenêtre barre des tâches
+        assert!(is_app_eligible_for_relaunch(
+            "wallpaper64",
+            &[205],
+            &HashSet::new(),
+            &wallpaper_rule,
+            &cfg
+        ));
+        // Si exclu dans relaunch_exclusions : jamais relancé
+        cfg.relaunch_exclusions.push("msedge.exe".to_string());
+        assert!(!is_app_eligible_for_relaunch(
+            "msedge",
+            &[101, 102],
+            &HashSet::from([101]),
+            &edge_rule,
+            &cfg
+        ));
+        // Si aucun PID bureau : jamais relancé
+        assert!(!is_app_eligible_for_relaunch(
+            "wallpaper64",
+            &[],
+            &HashSet::new(),
+            &wallpaper_rule,
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn active_game_whitelist_merges_and_protects_children() {
+        let mut cfg = Config::default();
+        cfg.game_whitelists.push(crate::config::GameWhitelist {
+            game: "League of Legends.exe".to_string(),
+            processes: vec!["Blitz.exe".to_string()],
+        });
+        cfg.game_whitelists.push(crate::config::GameWhitelist {
+            game: "VALORANT-Win64-Shipping.exe".to_string(),
+            processes: vec!["Overwolf.exe".to_string()],
+        });
+        let running = vec![
+            RunningProcess { pid: 1, parent_pid: 0, name: "League of Legends.exe".to_string() },
+            RunningProcess { pid: 2, parent_pid: 0, name: "VALORANT-Win64-Shipping.exe".to_string() },
+            RunningProcess { pid: 10, parent_pid: 0, name: "Overwolf.exe".to_string() },
+            RunningProcess { pid: 11, parent_pid: 10, name: "OverwolfBrowser.exe".to_string() },
+        ];
+        let (games, procs) = active_game_whitelist(&cfg, &running);
+        assert!(games.unwrap().contains("League of Legends.exe"));
+        assert!(procs.contains("blitz"));
+        assert!(procs.contains("overwolf"));
+        let descendants = detect::collect_descendant_pids(&running, &[10]);
+        assert!(descendants.contains(&11));
+    }
+
+    #[test]
+    fn preserves_existing_state_when_merging() {
+        let mut existing = SessionState::new("session 1");
+        existing.original_power_plan_guid = Some("381b4222-f694-41f0-9685-ff5bb260df2e".to_string());
+        existing.stopped_services.push("DiagTrack".to_string());
+        existing.relaunch_processes.push(RelaunchEntry {
+            name: "Spotify.exe".to_string(),
+            executable_path: r"C:\Spotify.exe".to_string(),
+            aumid: None,
+            args: Vec::new(),
+        });
+
+        let merged = merge_session_state(Some(existing), "session 2");
+        assert_eq!(merged.reason, "session 2");
+        assert_eq!(
+            merged.original_power_plan_guid.as_deref(),
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+        );
+        assert_eq!(merged.stopped_services, vec!["DiagTrack".to_string()]);
+        assert_eq!(merged.relaunch_processes.len(), 1);
     }
 }

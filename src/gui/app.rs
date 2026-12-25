@@ -1,0 +1,3840 @@
+//! Application native pure-Rust `DFWOptimizer` bâtie sur `iced 0.14` (`tiny-skia` CPU).
+//!
+//! - Zéro WebView2, zéro Chromium, zéro VRAM dédiée même fenêtre ouverte.
+//! - Mode `iced::daemon` : fermer la fenêtre la détruit proprement vers le System Tray
+//!   sans interrompre la surveillance passive des jeux.
+//! - Mise en page responsive native : sidebar (`>= 900px`), rail d'icônes (`660..899px`),
+//!   barre supérieure compacte (`< 660px`, jusqu'à `480×520`).
+
+use crate::analyzer::{AnalyzedApp, AppStopStatus};
+use crate::config::ResourceCategory;
+use crate::disk_cleaner::DiskCleanPreset;
+use crate::gui::controller::{GuiController, UiSnapshot, WorkerCommand};
+use crate::gui::icon;
+use crate::gui::theme::{self, Palette, Tone};
+use crate::gui::tray::{self, TrayEvent, TrayHandle};
+use crate::gui::view_model::{
+    self, AnalyzerFilter, AnalyzerSort, AppsSubTab, CleanSubTab, DiskFilter, NavTab,
+    ProtectableApp, SystemSubTab, WlAppFilter,
+};
+use crate::gui::widgets::{self, ScoreRing, FONT_MONO};
+use crate::gui::GuiOptions;
+use crate::memory_cleaner::MemoryArea;
+use crate::network::{DnsPreset, NetworkRoutingMode};
+use crate::safety;
+use iced::alignment::{Horizontal, Vertical};
+use iced::clipboard;
+use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use iced::futures::Stream;
+use iced::widget::{
+    button, canvas, column, container, row, scrollable, stack, svg, text, text_input, tooltip,
+    Space,
+};
+use iced::{window, Alignment, Element, Font, Length, Size, Subscription, Task, Theme};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const MIN_WINDOW_SIZE: Size = Size::new(480.0, 520.0);
+const DEFAULT_WINDOW_SIZE: Size = Size::new(1180.0, 780.0);
+const MAX_CONTENT_WIDTH: f32 = 1200.0;
+
+#[derive(Debug, Clone)]
+enum AppEvent {
+    StateUpdated,
+    ExpireToasts,
+    Tray(TrayEvent),
+}
+
+static EVENT_RX: OnceLock<Mutex<Option<UnboundedReceiver<AppEvent>>>> = OnceLock::new();
+static BOOT_CONFIG: OnceLock<Mutex<Option<BootPayload>>> = OnceLock::new();
+
+struct BootPayload {
+    opts: GuiOptions,
+    controller: GuiController,
+    tray: TrayHandle,
+    event_tx: UnboundedSender<AppEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UiPrefs {
+    dark: bool,
+}
+
+fn prefs_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .map(|p| p.join("ui_prefs.json"))
+        .unwrap_or_else(|| PathBuf::from("ui_prefs.json"))
+}
+
+fn load_prefs(config_path: &Path) -> UiPrefs {
+    let path = prefs_path(config_path);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(UiPrefs { dark: true })
+}
+
+fn save_prefs(config_path: &Path, dark: bool) {
+    let path = prefs_path(config_path);
+    if let Ok(json) = serde_json::to_string_pretty(&UiPrefs { dark }) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn make_window_icon(active: bool) -> Option<window::Icon> {
+    let rgba = icon::render_logo_rgba_top_down(32, active);
+    window::icon::from_rgba(rgba, 32, 32).ok()
+}
+
+fn main_window_settings(active: bool) -> window::Settings {
+    window::Settings {
+        size: DEFAULT_WINDOW_SIZE,
+        min_size: Some(MIN_WINDOW_SIZE),
+        position: window::Position::Centered,
+        exit_on_close_request: false,
+        icon: make_window_icon(active),
+        ..window::Settings::default()
+    }
+}
+
+fn event_stream() -> impl Stream<Item = Message> {
+    let rx = EVENT_RX
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|mut g| g.take()));
+    iced::futures::stream::unfold(rx, |mut maybe_rx| async move {
+        use iced::futures::StreamExt;
+        let rx = maybe_rx.as_mut()?;
+        let ev = rx.next().await?;
+        Some((Message::External(ev), maybe_rx))
+    })
+}
+
+#[derive(Debug, Clone)]
+struct Toast {
+    text: String,
+    tone: Tone,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    External(AppEvent),
+    WindowOpened(window::Id),
+    RawWindowId(window::Id, u64),
+    CloseRequested(window::Id),
+    SelectTab(NavTab),
+    SelectAppsSub(AppsSubTab),
+    SelectCleanSub(CleanSubTab),
+    SelectSystemSub(SystemSubTab),
+    Goto(NavTab, Option<AppsSubTab>, Option<CleanSubTab>, Option<SystemSubTab>),
+    ToggleTheme,
+    ToggleLogs,
+    CopyLogs,
+    OpenConfig,
+    RelaunchAdmin,
+    ToggleWatch,
+    SendWorker(WorkerCommand),
+    // Analyseur
+    AnalyzerFilterChanged(AnalyzerFilter),
+    AnalyzerSortChanged(AnalyzerSort),
+    AnalyzerSearchChanged(String),
+    ResortAnalyzer,
+    // À fermer
+    KillSearchChanged(String),
+    // Whitelist globale
+    NewGlobalWlChanged(String),
+    SubmitGlobalWl,
+    // Whitelist par jeu
+    SelectGameWl(String),
+    RemoveDetectedGame(String),
+    NewWlGameChanged(String),
+    SubmitNewWlGame,
+    WlAppSearchChanged(String),
+    WlAppFilterChanged(WlAppFilter),
+    ToggleGameWlApp(String, bool),
+    NewWlProcChanged(String),
+    SubmitNewWlProc,
+    // RAM
+    NewMemExclChanged(String),
+    SubmitMemExcl,
+    // Disque
+    DiskFilterChanged(DiskFilter),
+    DiskSearchChanged(String),
+    // Paramètres
+    NewRelaunchExclChanged(String),
+    SubmitRelaunchExcl,
+}
+
+struct DfwApp {
+    opts: GuiOptions,
+    controller: GuiController,
+    tray: TrayHandle,
+    event_tx: UnboundedSender<AppEvent>,
+    snap: UiSnapshot,
+    window_id: Option<window::Id>,
+    window_raw_hwnd: u64,
+    last_active_icon: bool,
+    last_notif_seq: u64,
+    logo_idle: svg::Handle,
+    logo_active: svg::Handle,
+    dark: bool,
+    tab: NavTab,
+    sub_apps: AppsSubTab,
+    sub_clean: CleanSubTab,
+    sub_system: SystemSubTab,
+    logs_expanded: bool,
+    // États locaux UI
+    analyzer_filter: AnalyzerFilter,
+    analyzer_sort: AnalyzerSort,
+    analyzer_search: String,
+    pinned_order: Vec<String>,
+    kill_search: String,
+    new_global_wl: String,
+    selected_game_wl: String,
+    draft_games: Vec<String>,
+    new_wl_game: String,
+    wl_app_search: String,
+    wl_app_filter: WlAppFilter,
+    new_wl_proc: String,
+    new_mem_excl: String,
+    disk_filter: DiskFilter,
+    disk_search: String,
+    disk_requested: bool,
+    new_relaunch_excl: String,
+    toasts: Vec<Toast>,
+    shutting_down: bool,
+}
+
+impl DfwApp {
+    fn palette(&self) -> Palette {
+        Palette::from_mode(self.dark, self.snap.active)
+    }
+
+    fn is_busy(&self) -> bool {
+        self.snap.optimize_in_progress
+            || self.snap.disk_busy
+            || self.snap.net_busy
+            || self.snap.memory_clean_in_progress
+    }
+
+    fn status_meta(&self) -> (&'static str, Tone) {
+        if self.is_busy() {
+            ("Optimisation en cours", Tone::Warning)
+        } else if self.snap.active {
+            ("Mode jeu activé", Tone::Success)
+        } else {
+            ("Mode jeu désactivé", Tone::Neutral)
+        }
+    }
+
+    fn push_toast(&mut self, msg: impl Into<String>, tone: Tone) {
+        self.toasts.push(Toast {
+            text: msg.into(),
+            tone,
+            expires_at: Instant::now() + Duration::from_secs(4),
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(4100));
+            let _ = tx.unbounded_send(AppEvent::ExpireToasts);
+        });
+    }
+
+    fn sync_tray(&self) {
+        self.tray.update(
+            self.snap.active,
+            self.snap.watching,
+            &self.snap.detected_game,
+            self.snap.config.memory_cleaner.enable_hotkey,
+        );
+    }
+
+    fn ensure_selected_game(&mut self) -> Option<view_model::GameEntry> {
+        let games = view_model::build_game_list(&self.snap, &self.draft_games);
+        let cur = safety::normalize_process_name(&self.selected_game_wl);
+        if !cur.is_empty() {
+            if let Some(found) = games.iter().find(|g| g.norm == cur) {
+                return Some(found.clone());
+            }
+        }
+        if let Some(first) = games.first() {
+            self.selected_game_wl = first.name.clone();
+            return Some(first.clone());
+        }
+        self.selected_game_wl.clear();
+        None
+    }
+
+    fn current_selected_game_ref(&self) -> Option<view_model::GameEntry> {
+        let games = view_model::build_game_list(&self.snap, &self.draft_games);
+        let cur = safety::normalize_process_name(&self.selected_game_wl);
+        if !cur.is_empty() {
+            if let Some(found) = games.iter().find(|g| g.norm == cur) {
+                return Some(found.clone());
+            }
+        }
+        games.into_iter().next()
+    }
+
+    fn sync_pinned_order(&mut self, force_resort: bool) {
+        let filtered: Vec<&AnalyzedApp> = self
+            .snap
+            .analyzed_apps
+            .iter()
+            .filter(|a| match self.analyzer_filter {
+                AnalyzerFilter::Armed => matches!(a.status, AppStopStatus::KillEnabled),
+                AnalyzerFilter::All => true,
+                AnalyzerFilter::NonEssential => {
+                    a.stoppable || matches!(a.status, AppStopStatus::Whitelisted)
+                }
+            })
+            .collect();
+
+        let cmp = |a: &&AnalyzedApp, b: &&AnalyzedApp| {
+            let ord = match self.analyzer_sort {
+                AnalyzerSort::Ram => b.ram_mb.cmp(&a.ram_mb),
+                AnalyzerSort::Cpu => b
+                    .cpu_percent
+                    .partial_cmp(&a.cpu_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                AnalyzerSort::Gpu => b
+                    .vram_mb
+                    .cmp(&a.vram_mb)
+                    .then_with(|| {
+                        b.gpu_percent
+                            .partial_cmp(&a.gpu_percent)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    }),
+                AnalyzerSort::Name => a
+                    .display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase()),
+                AnalyzerSort::Impact => b
+                    .impact_score
+                    .partial_cmp(&a.impact_score)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            };
+            ord.then_with(|| a.normalized_name.cmp(&b.normalized_name))
+        };
+
+        if force_resort || self.pinned_order.is_empty() {
+            let mut sorted = filtered;
+            sorted.sort_by(cmp);
+            self.pinned_order = sorted.into_iter().map(|a| a.normalized_name.clone()).collect();
+        } else {
+            let present: HashSet<&str> =
+                filtered.iter().map(|a| a.normalized_name.as_str()).collect();
+            let mut next: Vec<String> = self
+                .pinned_order
+                .iter()
+                .filter(|k| present.contains(k.as_str()))
+                .cloned()
+                .collect();
+            let kept: HashSet<&str> = next.iter().map(String::as_str).collect();
+            let mut newcomers: Vec<&AnalyzedApp> = filtered
+                .into_iter()
+                .filter(|a| !kept.contains(a.normalized_name.as_str()))
+                .collect();
+            newcomers.sort_by(cmp);
+            for app in newcomers {
+                next.push(app.normalized_name.clone());
+            }
+            self.pinned_order = next;
+        }
+    }
+
+    fn open_or_focus_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.window_id {
+            return Task::batch([
+                window::minimize(id, false),
+                window::gain_focus(id),
+            ]);
+        }
+        let (id, task) = window::open(main_window_settings(self.snap.active));
+        self.window_id = Some(id);
+        self.last_active_icon = self.snap.active;
+        task.map(Message::WindowOpened)
+    }
+
+    fn maybe_load_disk(&mut self) {
+        if self.tab == NavTab::Cleaning
+            && self.sub_clean == CleanSubTab::Disk
+            && !self.snap.disk_loaded
+            && !self.snap.disk_busy
+            && !self.disk_requested
+        {
+            self.disk_requested = true;
+            self.controller.send(WorkerCommand::LoadDiskEntries);
+        }
+    }
+
+    fn shutdown_and_exit(&mut self) -> Task<Message> {
+        if !self.shutting_down {
+            self.shutting_down = true;
+            self.controller.shutdown();
+            self.tray.shutdown();
+        }
+        iced::exit()
+    }
+}
+
+fn boot() -> (DfwApp, Task<Message>) {
+    let payload = BOOT_CONFIG
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|mut g| g.take()))
+        .expect("BootPayload manquant");
+    let snap = payload.controller.snapshot();
+    let prefs = load_prefs(&payload.opts.config_path);
+    let (logo_idle, logo_active) = widgets::build_logo_handles();
+
+    let mut app = DfwApp {
+        opts: payload.opts,
+        controller: payload.controller,
+        tray: payload.tray,
+        event_tx: payload.event_tx,
+        snap,
+        window_id: None,
+        window_raw_hwnd: 0,
+        last_active_icon: false,
+        last_notif_seq: 0,
+        logo_idle,
+        logo_active,
+        dark: prefs.dark,
+        tab: NavTab::Dashboard,
+        sub_apps: AppsSubTab::Analyze,
+        sub_clean: CleanSubTab::Ram,
+        sub_system: SystemSubTab::Services,
+        logs_expanded: false,
+        analyzer_filter: AnalyzerFilter::NonEssential,
+        analyzer_sort: AnalyzerSort::Impact,
+        analyzer_search: String::new(),
+        pinned_order: Vec::new(),
+        kill_search: String::new(),
+        new_global_wl: String::new(),
+        selected_game_wl: String::new(),
+        draft_games: Vec::new(),
+        new_wl_game: String::new(),
+        wl_app_search: String::new(),
+        wl_app_filter: WlAppFilter::All,
+        new_wl_proc: String::new(),
+        new_mem_excl: String::new(),
+        disk_filter: DiskFilter::All,
+        disk_search: String::new(),
+        disk_requested: false,
+        new_relaunch_excl: String::new(),
+        toasts: Vec::new(),
+        shutting_down: false,
+    };
+    app.sync_tray();
+    app.sync_pinned_order(true);
+
+    let init_task = if app.opts.start_minimized {
+        Task::none()
+    } else {
+        app.open_or_focus_window()
+    };
+    (app, init_task)
+}
+
+fn title(_app: &DfwApp, _id: window::Id) -> String {
+    "DFWOptimizer".to_string()
+}
+
+fn theme(app: &DfwApp, _id: window::Id) -> Theme {
+    app.palette().to_iced_theme()
+}
+
+fn subscription(_app: &DfwApp) -> Subscription<Message> {
+    Subscription::batch([
+        Subscription::run(event_stream),
+        window::close_requests().map(Message::CloseRequested),
+    ])
+}
+
+fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
+    match message {
+        Message::External(AppEvent::ExpireToasts) => {
+            let now = Instant::now();
+            app.toasts.retain(|t| t.expires_at > now);
+            Task::none()
+        }
+        Message::External(AppEvent::StateUpdated) => {
+            let now = Instant::now();
+            app.toasts.retain(|t| t.expires_at > now);
+            app.snap = app.controller.snapshot();
+            app.sync_tray();
+            app.sync_pinned_order(false);
+            if app.snap.notification_seq > app.last_notif_seq {
+                app.last_notif_seq = app.snap.notification_seq;
+                if let Some((title, body)) = app.snap.last_notification.clone() {
+                    if app.window_id.is_some() {
+                        app.push_toast(format!("{title} — {body}"), Tone::Success);
+                    } else {
+                        app.tray.show_balloon(&title, &body);
+                    }
+                }
+            }
+            if let Some(id) = app.window_id {
+                if app.last_active_icon != app.snap.active {
+                    app.last_active_icon = app.snap.active;
+                    if let Some(ic) = make_window_icon(app.snap.active) {
+                        return window::set_icon(id, ic);
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::External(AppEvent::Tray(ev)) => match ev {
+            TrayEvent::ShowWindow => app.open_or_focus_window(),
+            TrayEvent::ActivateNow => {
+                app.controller.send(WorkerCommand::ActivateNow);
+                Task::none()
+            }
+            TrayEvent::RestoreNow => {
+                app.controller.send(WorkerCommand::RestoreNow);
+                Task::none()
+            }
+            TrayEvent::CleanMemory(reason) => {
+                app.controller.send(WorkerCommand::CleanMemoryNow(reason));
+                Task::none()
+            }
+            TrayEvent::ToggleWatching => {
+                app.controller
+                    .send(WorkerCommand::SetWatching(!app.snap.watching));
+                Task::none()
+            }
+            TrayEvent::OpenConfig => Task::none(),
+            TrayEvent::Quit => app.shutdown_and_exit(),
+        },
+        Message::WindowOpened(id) => {
+            app.window_id = Some(id);
+            window::raw_id::<u64>(id).map(move |raw| Message::RawWindowId(id, raw))
+        }
+        Message::RawWindowId(_id, raw) => {
+            app.window_raw_hwnd = raw;
+            tray::apply_dwm_dark_mode(raw, app.dark);
+            Task::none()
+        }
+        Message::CloseRequested(id) => {
+            if app.window_id == Some(id) {
+                app.window_id = None;
+                app.window_raw_hwnd = 0;
+            }
+            window::close(id)
+        }
+        Message::SelectTab(tab) => {
+            app.tab = tab;
+            app.maybe_load_disk();
+            Task::none()
+        }
+        Message::SelectAppsSub(sub) => {
+            app.sub_apps = sub;
+            if sub == AppsSubTab::GameWhitelist {
+                let _ = app.ensure_selected_game();
+            }
+            Task::none()
+        }
+        Message::SelectCleanSub(sub) => {
+            app.sub_clean = sub;
+            app.maybe_load_disk();
+            Task::none()
+        }
+        Message::SelectSystemSub(sub) => {
+            app.sub_system = sub;
+            Task::none()
+        }
+        Message::Goto(tab, sa, sc, ss) => {
+            app.tab = tab;
+            if let Some(v) = sa {
+                app.sub_apps = v;
+            }
+            if let Some(v) = sc {
+                app.sub_clean = v;
+            }
+            if let Some(v) = ss {
+                app.sub_system = v;
+            }
+            if tab == NavTab::Apps && app.sub_apps == AppsSubTab::GameWhitelist {
+                let _ = app.ensure_selected_game();
+            }
+            app.maybe_load_disk();
+            Task::none()
+        }
+        Message::ToggleTheme => {
+            app.dark = !app.dark;
+            save_prefs(&app.opts.config_path, app.dark);
+            if app.window_raw_hwnd != 0 {
+                tray::apply_dwm_dark_mode(app.window_raw_hwnd, app.dark);
+            }
+            Task::none()
+        }
+        Message::ToggleLogs => {
+            app.logs_expanded = !app.logs_expanded;
+            Task::none()
+        }
+        Message::CopyLogs => {
+            let txt = app.snap.formatted_logs_crlf();
+            app.push_toast("Journal copié dans le presse-papiers.", Tone::Success);
+            clipboard::write(txt)
+        }
+        Message::OpenConfig => {
+            tray::open_config_file(&app.opts.config_path);
+            Task::none()
+        }
+        Message::RelaunchAdmin => {
+            if tray::relaunch_elevated() {
+                app.shutdown_and_exit()
+            } else {
+                app.push_toast("Relance administrateur annulée.", Tone::Warning);
+                Task::none()
+            }
+        }
+        Message::ToggleWatch => {
+            app.controller
+                .send(WorkerCommand::SetWatching(!app.snap.watching));
+            Task::none()
+        }
+        Message::SendWorker(cmd) => {
+            app.controller.send(cmd);
+            Task::none()
+        }
+        Message::AnalyzerFilterChanged(f) => {
+            app.analyzer_filter = f;
+            app.sync_pinned_order(true);
+            Task::none()
+        }
+        Message::AnalyzerSortChanged(s) => {
+            app.analyzer_sort = s;
+            app.sync_pinned_order(true);
+            Task::none()
+        }
+        Message::AnalyzerSearchChanged(v) => {
+            app.analyzer_search = v;
+            Task::none()
+        }
+        Message::ResortAnalyzer => {
+            app.sync_pinned_order(true);
+            Task::none()
+        }
+        Message::KillSearchChanged(v) => {
+            app.kill_search = v;
+            Task::none()
+        }
+        Message::NewGlobalWlChanged(v) => {
+            app.new_global_wl = v;
+            Task::none()
+        }
+        Message::SubmitGlobalWl => {
+            let name = app.new_global_wl.trim().to_string();
+            if !name.is_empty() {
+                app.controller.send(WorkerCommand::AddToWhitelist { name });
+                app.new_global_wl.clear();
+            }
+            Task::none()
+        }
+        Message::SelectGameWl(g) => {
+            app.selected_game_wl = g;
+            Task::none()
+        }
+        Message::RemoveDetectedGame(g) => {
+            let norm = safety::normalize_process_name(&g);
+            app.draft_games
+                .retain(|d| safety::normalize_process_name(d) != norm);
+            if safety::normalize_process_name(&app.selected_game_wl) == norm {
+                app.selected_game_wl.clear();
+            }
+            app.controller.send(WorkerCommand::RemoveDetectedGame(g));
+            Task::none()
+        }
+        Message::NewWlGameChanged(v) => {
+            app.new_wl_game = v;
+            Task::none()
+        }
+        Message::SubmitNewWlGame => {
+            let raw = app.new_wl_game.trim().to_string();
+            if raw.is_empty() {
+                return Task::none();
+            }
+            if view_model::is_blocked_launcher_input(&raw) {
+                app.push_toast(
+                    format!("« {raw} » est un launcher ou outil, pas un jeu."),
+                    Tone::Warning,
+                );
+                return Task::none();
+            }
+            let norm = safety::normalize_process_name(&raw);
+            if !app
+                .draft_games
+                .iter()
+                .any(|g| safety::normalize_process_name(g) == norm)
+            {
+                app.draft_games.push(raw.clone());
+            }
+            app.selected_game_wl = raw.clone();
+            app.new_wl_game.clear();
+            app.push_toast(
+                format!(
+                    "Jeu « {} » sélectionné — choisissez les apps à protéger.",
+                    view_model::pretty_game_name(&raw)
+                ),
+                Tone::Accent,
+            );
+            Task::none()
+        }
+        Message::WlAppSearchChanged(v) => {
+            app.wl_app_search = v;
+            Task::none()
+        }
+        Message::WlAppFilterChanged(f) => {
+            app.wl_app_filter = f;
+            Task::none()
+        }
+        Message::ToggleGameWlApp(proc_name, currently_protected) => {
+            if let Some(selected) = app.ensure_selected_game() {
+                if currently_protected {
+                    app.controller.send(WorkerCommand::RemoveGameWhitelist {
+                        game: selected.name,
+                        process: proc_name,
+                    });
+                } else {
+                    app.controller.send(WorkerCommand::AddGameWhitelist {
+                        game: selected.name,
+                        process: proc_name,
+                    });
+                }
+            }
+            Task::none()
+        }
+        Message::NewWlProcChanged(v) => {
+            app.new_wl_proc = v;
+            Task::none()
+        }
+        Message::SubmitNewWlProc => {
+            let proc_name = app.new_wl_proc.trim().to_string();
+            if !proc_name.is_empty() {
+                if let Some(selected) = app.ensure_selected_game() {
+                    app.controller.send(WorkerCommand::AddGameWhitelist {
+                        game: selected.name,
+                        process: proc_name,
+                    });
+                    app.new_wl_proc.clear();
+                }
+            }
+            Task::none()
+        }
+        Message::NewMemExclChanged(v) => {
+            app.new_mem_excl = v;
+            Task::none()
+        }
+        Message::SubmitMemExcl => {
+            let name = app.new_mem_excl.trim().to_string();
+            if !name.is_empty() {
+                app.controller.send(WorkerCommand::AddMemoryExclusion(name));
+                app.new_mem_excl.clear();
+            }
+            Task::none()
+        }
+        Message::DiskFilterChanged(f) => {
+            app.disk_filter = f;
+            Task::none()
+        }
+        Message::DiskSearchChanged(v) => {
+            app.disk_search = v;
+            Task::none()
+        }
+        Message::NewRelaunchExclChanged(v) => {
+            app.new_relaunch_excl = v;
+            Task::none()
+        }
+        Message::SubmitRelaunchExcl => {
+            let name = app.new_relaunch_excl.trim().to_string();
+            if !name.is_empty() {
+                app.controller
+                    .send(WorkerCommand::AddRelaunchExclusion(name));
+                app.new_relaunch_excl.clear();
+            }
+            Task::none()
+        }
+    }
+}
+
+// -------- Rendu responsive --------
+
+fn view<'a>(app: &'a DfwApp, _id: window::Id) -> Element<'a, Message> {
+    let p = app.palette();
+    let root = iced::widget::responsive(move |size| view_for_size(app, p, size));
+    let base = container(root)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| theme::app_bg(p));
+
+    if app.toasts.is_empty() {
+        base.into()
+    } else {
+        let mut toast_col = column![].spacing(8).align_x(Alignment::End);
+        for t in &app.toasts {
+            let tone = t.tone;
+            toast_col = toast_col.push(
+                container(text(t.text.clone()).size(12).color(p.text))
+                    .padding([10, 14])
+                    .max_width(360)
+                    .style(move |_| theme::toast(p, tone)),
+            );
+        }
+        let overlay = container(toast_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Right)
+            .align_y(Vertical::Bottom)
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 16.0,
+                bottom: 46.0,
+                left: 16.0,
+            });
+        stack![base, overlay].into()
+    }
+}
+
+fn view_for_size<'a>(app: &'a DfwApp, p: Palette, size: Size) -> Element<'a, Message> {
+    let narrow = size.width < 660.0;
+    let rail = size.width >= 660.0 && size.width < 900.0;
+    let content_w = if narrow {
+        size.width
+    } else if rail {
+        size.width - 65.0
+    } else {
+        size.width - 225.0
+    };
+
+    let main_col = column![
+        view_telemetry_bar(app, p, content_w),
+        widgets::hairline_h(p),
+        view_workspace(app, p, content_w),
+        widgets::hairline_h(p),
+        view_log_drawer(app, p, narrow),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    if narrow {
+        column![view_topbar(app, p), widgets::hairline_h(p), main_col]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        row![
+            view_sidebar(app, p, rail),
+            widgets::hairline_v(p),
+            main_col,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+}
+
+fn logo_widget<'a>(app: &'a DfwApp, size: f32) -> Element<'a, Message> {
+    let handle = if app.snap.active {
+        app.logo_active.clone()
+    } else {
+        app.logo_idle.clone()
+    };
+    svg(handle).width(size).height(size).into()
+}
+
+fn nav_items() -> [(NavTab, &'static [u8], &'static str); 5] {
+    [
+        (NavTab::Dashboard, widgets::ICON_HOME, "Accueil"),
+        (NavTab::Apps, widgets::ICON_APPS, "Applications"),
+        (NavTab::Cleaning, widgets::ICON_BOLT, "Nettoyage"),
+        (NavTab::System, widgets::ICON_CHART, "Système"),
+        (NavTab::Settings, widgets::ICON_SETTINGS, "Paramètres"),
+    ]
+}
+
+fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Message> {
+    let (status_lbl, status_tone) = app.status_meta();
+    let dot_color = match status_tone {
+        Tone::Success => p.success,
+        Tone::Warning => p.warning,
+        _ => p.text_faint,
+    };
+
+    let brand: Element<'a, Message> = if rail {
+        container(logo_widget(app, 32.0))
+            .width(Length::Fill)
+            .align_x(Horizontal::Center)
+            .into()
+    } else {
+        row![
+            logo_widget(app, 32.0),
+            column![
+                text("DFWOptimizer").size(14.5).color(p.text),
+                row![
+                    container(Space::new().width(7).height(7))
+                        .style(move |_| theme::dot_box(dot_color)),
+                    text(status_lbl).size(11).color(p.text_dim),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(1),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding([2, 4])
+        .into()
+    };
+
+    let armed = app
+        .snap
+        .config
+        .kill_processes
+        .iter()
+        .filter(|r| {
+            r.enabled
+                && !safety::is_process_denied(&r.name)
+                && !safety::is_whitelisted_process(&r.name, &app.snap.config.whitelist_processes)
+        })
+        .count();
+
+    let mut nav = column![].spacing(4).width(Length::Fill);
+    for (tab, ic_bytes, label) in nav_items() {
+        let active = app.tab == tab;
+        let fg = if active { p.accent } else { p.text_dim };
+        let content: Element<'a, Message> = if rail {
+            container(widgets::icon(ic_bytes, 18.0, fg))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center)
+                .into()
+        } else {
+            let mut r = row![
+                widgets::icon(ic_bytes, 18.0, fg),
+                text(label).size(13).color(fg).width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            if tab == NavTab::Apps && armed > 0 {
+                r = r.push(widgets::pill_badge(
+                    p,
+                    armed.to_string(),
+                    if active { Tone::Accent } else { Tone::Neutral },
+                    false,
+                ));
+            }
+            container(r)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Vertical::Center)
+                .into()
+        };
+        let btn = button(content)
+            .width(if rail {
+                Length::Fixed(44.0)
+            } else {
+                Length::Fill
+            })
+            .height(38)
+            .padding(if rail { [0, 0] } else { [0, 11] })
+            .on_press(Message::SelectTab(tab))
+            .style(theme::btn_nav(p, active));
+        let wrapped: Element<'a, Message> = if rail {
+            tooltip(
+                btn,
+                container(text(label).size(11.5).color(p.text))
+                    .padding([4, 8])
+                    .style(move |_| theme::tooltip_box(p)),
+                tooltip::Position::Right,
+            )
+            .into()
+        } else {
+            btn.into()
+        };
+        nav = nav.push(wrapped);
+    }
+
+    let has_game = app.snap.detected_game_process.is_some()
+        || !app
+            .snap
+            .detected_game
+            .to_ascii_lowercase()
+            .contains("aucun jeu");
+    let game_fg = if has_game { p.success } else { p.text_dim };
+    let game_pill: Element<'a, Message> = if rail {
+        tooltip(
+            container(widgets::icon(widgets::ICON_GAMEPAD, 15.0, game_fg))
+                .width(44)
+                .height(34)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center)
+                .style(move |_| theme::game_pill(p, has_game)),
+            container(text(app.snap.detected_game.clone()).size(11.5).color(p.text))
+                .padding([4, 8])
+                .style(move |_| theme::tooltip_box(p)),
+            tooltip::Position::Right,
+        )
+        .into()
+    } else {
+        container(
+            row![
+                widgets::icon(widgets::ICON_GAMEPAD, 15.0, game_fg),
+                text(app.snap.detected_game.clone())
+                    .size(11.5)
+                    .color(game_fg)
+                    .wrapping(text::Wrapping::None)
+                    .width(Length::Fill),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 10])
+        .width(Length::Fill)
+        .style(move |_| theme::game_pill(p, has_game))
+        .into()
+    };
+
+    let watch_pill = widgets::pill_badge(
+        p,
+        if app.snap.watching { "ON" } else { "OFF" }.to_string(),
+        if app.snap.watching {
+            Tone::Success
+        } else {
+            Tone::Neutral
+        },
+        false,
+    );
+    let watch_btn = button(if rail {
+        container(watch_pill)
+            .width(Length::Fill)
+            .align_x(Horizontal::Center)
+            .into()
+    } else {
+        Element::from(
+            row![
+                text("Surveillance").size(12).color(p.text).width(Length::Fill),
+                watch_pill,
+            ]
+            .align_y(Alignment::Center),
+        )
+    })
+    .width(if rail {
+        Length::Fixed(44.0)
+    } else {
+        Length::Fill
+    })
+    .padding(if rail { [6, 2] } else { [6, 10] })
+    .on_press(Message::ToggleWatch)
+    .style(theme::btn_secondary(p));
+
+    let theme_btn = button(widgets::icon(
+        if app.dark {
+            widgets::ICON_SUN
+        } else {
+            widgets::ICON_MOON
+        },
+        15.0,
+        p.text_dim,
+    ))
+    .width(30)
+    .height(30)
+    .padding(7)
+    .on_press(Message::ToggleTheme)
+    .style(theme::btn_ghost(p));
+
+    let cfg_btn = button(widgets::icon(widgets::ICON_FILE, 15.0, p.text_dim))
+        .width(30)
+        .height(30)
+        .padding(7)
+        .on_press(Message::OpenConfig)
+        .style(theme::btn_ghost(p));
+
+    let footer_admin: Element<'a, Message> = if rail {
+        let mut col = column![theme_btn, cfg_btn]
+            .spacing(4)
+            .align_x(Alignment::Center);
+        if !app.snap.elevated {
+            col = col.push(
+                button(widgets::icon(widgets::ICON_SHIELD, 15.0, p.warning))
+                    .width(30)
+                    .height(30)
+                    .padding(7)
+                    .on_press(Message::RelaunchAdmin)
+                    .style(theme::btn_ghost(p)),
+            );
+        }
+        col.into()
+    } else {
+        let mut r = row![
+            text(if app.snap.elevated {
+                "Admin actif"
+            } else {
+                "Non-Admin"
+            })
+            .size(11)
+            .color(if app.snap.elevated {
+                p.success
+            } else {
+                p.warning
+            })
+            .width(Length::Fill),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+        if !app.snap.elevated {
+            r = r.push(
+                tooltip(
+                    button(widgets::icon(widgets::ICON_SHIELD, 15.0, p.warning))
+                        .width(30)
+                        .height(30)
+                        .padding(7)
+                        .on_press(Message::RelaunchAdmin)
+                        .style(theme::btn_ghost(p)),
+                    container(text("Relancer en administrateur").size(11.5).color(p.text))
+                        .padding([4, 8])
+                        .style(move |_| theme::tooltip_box(p)),
+                    tooltip::Position::Top,
+                ),
+            );
+        }
+        r.push(theme_btn).push(cfg_btn).into()
+    };
+
+    let footer = column![
+        widgets::hairline_h(p),
+        game_pill,
+        watch_btn,
+        footer_admin,
+    ]
+    .spacing(8)
+    .align_x(if rail {
+        Alignment::Center
+    } else {
+        Alignment::Start
+    })
+    .width(Length::Fill);
+
+    container(
+        column![
+            brand,
+            nav,
+            Space::new().height(Length::Fill),
+            footer,
+        ]
+        .spacing(16)
+        .align_x(if rail {
+            Alignment::Center
+        } else {
+            Alignment::Start
+        })
+        .height(Length::Fill),
+    )
+    .width(if rail { 64 } else { 224 })
+    .height(Length::Fill)
+    .padding(if rail { [12, 8] } else { [16, 12] })
+    .style(move |_| theme::sidebar(p))
+    .into()
+}
+
+fn view_topbar<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let mut nav = row![].spacing(3).align_y(Alignment::Center);
+    for (tab, ic_bytes, label) in nav_items() {
+        let active = app.tab == tab;
+        let fg = if active { p.accent } else { p.text_dim };
+        let inner: Element<'a, Message> = if active {
+            row![
+                widgets::icon(ic_bytes, 16.0, fg),
+                text(label).size(12).color(fg).wrapping(text::Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            widgets::icon(ic_bytes, 16.0, fg)
+        };
+        nav = nav.push(
+            button(
+                container(inner)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .height(34)
+            .padding(if active { [0, 10] } else { [0, 8] })
+            .on_press(Message::SelectTab(tab))
+            .style(theme::btn_nav(p, active)),
+        );
+    }
+
+    let mut right = row![].spacing(2).align_y(Alignment::Center);
+    if !app.snap.elevated {
+        right = right.push(
+            button(widgets::icon(widgets::ICON_SHIELD, 15.0, p.warning))
+                .width(30)
+                .height(30)
+                .padding(7)
+                .on_press(Message::RelaunchAdmin)
+                .style(theme::btn_ghost(p)),
+        );
+    }
+    right = right.push(
+        button(widgets::icon(
+            if app.dark {
+                widgets::ICON_SUN
+            } else {
+                widgets::ICON_MOON
+            },
+            15.0,
+            p.text_dim,
+        ))
+        .width(30)
+        .height(30)
+        .padding(7)
+        .on_press(Message::ToggleTheme)
+        .style(theme::btn_ghost(p)),
+    );
+
+    container(
+        row![
+            logo_widget(app, 28.0),
+            nav,
+            Space::new().width(Length::Fill),
+            right,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .padding([8, 10])
+    .width(Length::Fill)
+    .style(move |_| theme::elevated_bar(p))
+    .into()
+}
+
+fn view_telemetry_bar<'a>(app: &'a DfwApp, p: Palette, content_w: f32) -> Element<'a, Message> {
+    let m = &app.snap.metrics;
+    let ram_pct = m.ram_load_percent.min(100) as f32;
+    let ram_val = if m.ram_total_mb > 0 {
+        format!("{}%", m.ram_load_percent)
+    } else {
+        "—".to_string()
+    };
+    let freed_tag = app
+        .snap
+        .ram_freed_mb()
+        .filter(|&v| v > 0)
+        .map(|v| format!(" · +{v} Mo"))
+        .unwrap_or_default();
+    let ram_sub = if m.ram_total_mb > 0 {
+        format!("{} Mo libres{freed_tag}", m.ram_free_mb)
+    } else {
+        "—".to_string()
+    };
+    let ram_chip = metric_chip(
+        p,
+        "RAM".to_string(),
+        ram_val,
+        ram_pct,
+        if m.ram_load_percent > 85 {
+            p.warning
+        } else {
+            p.accent
+        },
+        ram_sub,
+    );
+
+    let cpu_pct = (m.cpu_percent as f32).clamp(0.0, 100.0);
+    let cpu_chip = metric_chip(
+        p,
+        "CPU".to_string(),
+        format!("{:.1}%", m.cpu_percent),
+        cpu_pct,
+        if cpu_pct > 80.0 { p.warning } else { p.success },
+        format!("État : {}", app.snap.debounce_state),
+    );
+
+    let non_ess = app
+        .snap
+        .analyzed_apps
+        .iter()
+        .filter(|a| a.stoppable)
+        .count();
+    let vram_chip = metric_chip(
+        p,
+        "VRAM".to_string(),
+        m.vram_used_mb
+            .map(view_model::format_mb_fr)
+            .unwrap_or_else(|| "N/A".to_string()),
+        if m.vram_used_mb.is_some() { 35.0 } else { 0.0 },
+        p.accent,
+        format!("{} · {non_ess} non ess.", m.vram_source),
+    );
+
+    let net = &m.net;
+    let mut net_lbl = match net.link_type {
+        "Ethernet" => "ETH".to_string(),
+        "Wi-Fi" => "WI-FI".to_string(),
+        _ => "RÉSEAU".to_string(),
+    };
+    if app.snap.net_active {
+        net_lbl.push_str(" · ACTIF");
+    }
+    let (net_val, net_pct, net_color) = match net.ping_ms {
+        Some(ms) => {
+            let pct = (((120.0 - ms) / 120.0) * 100.0).clamp(12.0, 100.0) as f32;
+            let c = if ms <= 35.0 {
+                p.success
+            } else if ms <= 75.0 {
+                p.accent
+            } else {
+                p.warning
+            };
+            (format!("{:.0} ms", ms), pct, c)
+        }
+        None => (
+            if net.link_type == "Hors ligne" {
+                "Hors ligne".to_string()
+            } else {
+                "—".to_string()
+            },
+            0.0,
+            p.accent,
+        ),
+    };
+    let net_sub = format!(
+        "↓ {}  ↑ {}",
+        view_model::format_rate_fr(net.rx_bytes_per_sec),
+        view_model::format_rate_fr(net.tx_bytes_per_sec)
+    );
+    let net_chip_btn = button(
+        column![
+            row![
+                text(net_lbl).size(10.5).color(p.text_faint).width(Length::Fill),
+                text(net_val).size(13.5).color(p.text),
+            ]
+            .align_y(Alignment::Center),
+            widgets::meter_bar(p, net_pct, net_color),
+            text(net_sub).size(11).color(p.text_dim).wrapping(text::Wrapping::None),
+        ]
+        .spacing(4),
+    )
+    .padding([8, 12])
+    .width(Length::Fill)
+    .on_press(Message::Goto(NavTab::System, None, None, Some(SystemSubTab::Network)))
+    .style(theme::btn_metric_chip(p));
+
+    let grid: Element<'a, Message> = if content_w >= 640.0 {
+        row![ram_chip, cpu_chip, vram_chip, net_chip_btn]
+            .spacing(10)
+            .width(Length::Fill)
+            .into()
+    } else {
+        column![
+            row![ram_chip, cpu_chip].spacing(8).width(Length::Fill),
+            row![vram_chip, net_chip_btn].spacing(8).width(Length::Fill),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into()
+    };
+
+    container(container(grid).max_width(MAX_CONTENT_WIDTH).width(Length::Fill))
+        .padding(if content_w < 640.0 {
+            [8, 10]
+        } else {
+            [12, 20]
+        })
+        .width(Length::Fill)
+        .align_x(Horizontal::Center)
+        .style(move |_| theme::elevated_bar(p))
+        .into()
+}
+
+fn metric_chip<'a>(
+    p: Palette,
+    label: String,
+    value: String,
+    pct: f32,
+    fill: iced::Color,
+    sub: String,
+) -> Element<'a, Message> {
+    container(
+        column![
+            row![
+                text(label).size(10.5).color(p.text_faint).width(Length::Fill),
+                text(value).size(13.5).color(p.text),
+            ]
+            .align_y(Alignment::Center),
+            widgets::meter_bar(p, pct, fill),
+            text(sub).size(11).color(p.text_dim).wrapping(text::Wrapping::None),
+        ]
+        .spacing(4),
+    )
+    .padding([8, 12])
+    .width(Length::Fill)
+    .style(move |_| theme::stat_card(p))
+    .into()
+}
+
+fn view_workspace<'a>(app: &'a DfwApp, p: Palette, content_w: f32) -> Element<'a, Message> {
+    let inner_w = (content_w - 40.0).min(MAX_CONTENT_WIDTH).max(260.0);
+    let page = match app.tab {
+        NavTab::Dashboard => view_dashboard(app, p, inner_w),
+        NavTab::Apps => view_apps_page(app, p, inner_w),
+        NavTab::Cleaning => view_cleaning_page(app, p, inner_w),
+        NavTab::System => view_system_page(app, p, inner_w),
+        NavTab::Settings => view_settings_page(app, p, inner_w),
+    };
+    let centered = container(container(page).max_width(MAX_CONTENT_WIDTH).width(Length::Fill))
+        .padding(if content_w < 640.0 {
+            [12, 10]
+        } else {
+            [20, 20]
+        })
+        .width(Length::Fill)
+        .align_x(Horizontal::Center);
+
+    scrollable(centered)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::scrollable_style(p))
+        .into()
+}
+
+// -------- Page 1 : Accueil --------
+
+fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let (status_lbl, status_tone) = app.status_meta();
+    let busy = app.is_busy();
+    let stats = &app.snap.lifetime_stats;
+    let free_pct = 100u32.saturating_sub(app.snap.metrics.ram_load_percent);
+    let kill_count = app
+        .snap
+        .config
+        .kill_processes
+        .iter()
+        .filter(|r| {
+            r.enabled
+                && !safety::is_process_denied(&r.name)
+                && !safety::is_whitelisted_process(&r.name, &app.snap.config.whitelist_processes)
+        })
+        .count();
+    let wl_global = app.snap.config.whitelist_processes.len();
+    let wl_game = app.snap.config.game_whitelists.len();
+    let excl = app.snap.config.relaunch_exclusions.len();
+
+    let hero_copy = column![
+        widgets::pill_badge(p, status_lbl.to_string(), status_tone, true),
+        text(if app.snap.active {
+            "Votre PC est optimisé pour le jeu"
+        } else {
+            "Prêt à optimiser votre session"
+        })
+        .size(21)
+        .color(p.text),
+        row![
+            text(format!("Détection : {}", app.snap.detected_game)).size(12).color(p.text_dim),
+            text(format!(
+                "Mode auto : {}",
+                if app.snap.config.auto_optimize_on_game_start {
+                    "activé"
+                } else {
+                    "désactivé"
+                }
+            ))
+            .size(12)
+            .color(p.text_dim),
+            text(format!(
+                "Relance : {}",
+                if app.snap.config.relaunch_all_closed_apps {
+                    format!("ON ({excl} excl.)")
+                } else {
+                    "OFF".to_string()
+                }
+            ))
+            .size(12)
+            .color(p.text_dim),
+        ]
+        .spacing(14)
+        .wrap(),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
+
+    let primary_btn = if app.snap.active {
+        button(
+            container(
+                row![
+                    widgets::icon(widgets::ICON_STOP, 15.0, p.danger),
+                    text("Désactiver & Restaurer").size(13.5),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+        )
+        .height(44)
+        .padding([0, 16])
+        .width(Length::Fill)
+        .on_press(Message::SendWorker(WorkerCommand::RestoreNow))
+        .style(theme::btn_danger(p))
+    } else {
+        button(
+            container(
+                row![
+                    widgets::icon(widgets::ICON_PLAY, 15.0, p.on_accent),
+                    text("Activer le mode jeu").size(13.5),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+        )
+        .height(44)
+        .padding([0, 16])
+        .width(Length::Fill)
+        .on_press(Message::SendWorker(WorkerCommand::ActivateNow))
+        .style(theme::btn_primary(p))
+    };
+
+    let optimize_btn = button(
+        container(
+            row![
+                widgets::icon(widgets::ICON_BOLT, 15.0, p.text),
+                text("Optimiser sans fermer d'app").size(13),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center),
+    )
+    .height(42)
+    .padding([0, 14])
+    .width(Length::Fill)
+    .on_press_maybe((!busy).then_some(Message::SendWorker(WorkerCommand::OptimizeAll)))
+    .style(theme::btn_secondary(p));
+
+    let hero_actions = column![primary_btn, optimize_btn]
+        .spacing(10)
+        .width(if inner_w >= 680.0 {
+            Length::Fixed(272.0)
+        } else {
+            Length::Fill
+        });
+
+    let hero_inner: Element<'a, Message> = if inner_w >= 680.0 {
+        row![hero_copy, hero_actions]
+            .spacing(20)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        column![hero_copy, hero_actions].spacing(16).into()
+    };
+
+    let active_flag = app.snap.active;
+    let hero = container(hero_inner)
+        .padding(if inner_w < 540.0 { 16 } else { 22 })
+        .width(Length::Fill)
+        .style(move |_| theme::hero_card(p, active_flag));
+
+    // KPI grid (4 -> 2 -> 1)
+    let c1 = widgets::stat_card(
+        p,
+        "STOCKAGE LIBÉRÉ",
+        view_model::format_bytes_fr(stats.disk_bytes_freed),
+        app.snap
+            .disk_last_freed_bytes
+            .filter(|&b| b > 0)
+            .map(|b| format!("Dernier : {}", view_model::format_bytes_fr(b)))
+            .unwrap_or_else(|| "Depuis le début".to_string()),
+    );
+    let c2 = widgets::stat_card(
+        p,
+        "RAM LIBÉRÉE",
+        view_model::format_mb_fr(stats.ram_mb_freed),
+        "Depuis le début".to_string(),
+    );
+    let c3 = widgets::stat_card(
+        p,
+        "APPS FERMÉES",
+        stats.apps_closed.to_string(),
+        "Depuis le début".to_string(),
+    );
+    let c4 = widgets::stat_card(
+        p,
+        "RAM LIBRE ACTUELLE",
+        format!("{free_pct}%"),
+        format!(
+            "{} / {} Mo",
+            app.snap.metrics.ram_free_mb, app.snap.metrics.ram_total_mb
+        ),
+    );
+    let kpis: Element<'a, Message> = if inner_w >= 820.0 {
+        row![c1, c2, c3, c4].spacing(12).width(Length::Fill).into()
+    } else if inner_w >= 430.0 {
+        column![
+            row![c1, c2].spacing(10).width(Length::Fill),
+            row![c3, c4].spacing(10).width(Length::Fill),
+        ]
+        .spacing(10)
+        .into()
+    } else {
+        column![c1, c2, c3, c4].spacing(10).into()
+    };
+
+    // Protection & règles actives
+    let quick_tile = |val: usize, lbl: &'static str, msg: Message| -> Element<'a, Message> {
+        button(
+            column![
+                text(val.to_string()).size(17).color(p.text),
+                text(lbl).size(11.5).color(p.text_dim),
+            ]
+            .spacing(3),
+        )
+        .padding([11, 12])
+        .width(Length::Fill)
+        .on_press(msg)
+        .style(theme::btn_quick_tile(p))
+        .into()
+    };
+
+    let prot_card = container(
+        column![
+            text("Protection & règles actives").size(14).color(p.text),
+            row![
+                quick_tile(
+                    kill_count,
+                    "Apps armées à fermer",
+                    Message::Goto(NavTab::Apps, Some(AppsSubTab::Kill), None, None)
+                ),
+                quick_tile(
+                    wl_game,
+                    "Whitelists par jeu",
+                    Message::Goto(NavTab::Apps, Some(AppsSubTab::GameWhitelist), None, None)
+                ),
+            ]
+            .spacing(8),
+            row![
+                quick_tile(
+                    wl_global,
+                    "Whitelist globale",
+                    Message::Goto(NavTab::Apps, Some(AppsSubTab::Whitelist), None, None)
+                ),
+                quick_tile(
+                    excl,
+                    "Exclusions de relance",
+                    Message::Goto(NavTab::Settings, None, None, None)
+                ),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    let quick_card = container(
+        column![
+            row![
+                text("Actions rapides").size(14).color(p.text).width(Length::Fill),
+                container(text("Ctrl+Shift+M").size(10.5).font(FONT_MONO).color(p.text_dim))
+                    .padding([2, 6])
+                    .style(move |_| theme::segmented_wrap(p)),
+            ]
+            .align_y(Alignment::Center),
+            text("« Activer le mode jeu » ferme les apps armées (sans nettoyer le disque). « Optimiser » nettoie RAM, VRAM, réseau et disque sans fermer d'application.")
+                .size(12)
+                .color(p.text_dim),
+            row![
+                small_btn_icon(
+                    p,
+                    widgets::ICON_BOLT,
+                    "Nettoyer RAM",
+                    (!app.snap.memory_clean_in_progress).then_some(Message::SendWorker(
+                        WorkerCommand::CleanMemoryNow("manuel (GUI)".to_string())
+                    )),
+                ),
+                small_btn(
+                    p,
+                    "Nettoyeur disque",
+                    Some(Message::Goto(NavTab::Cleaning, None, Some(CleanSubTab::Disk), None)),
+                ),
+                small_btn(
+                    p,
+                    "Tester réseau",
+                    (!app.snap.net_busy).then_some(Message::SendWorker(WorkerCommand::AnalyzeNetworkNow)),
+                ),
+                small_btn(
+                    p,
+                    "Simulation",
+                    Some(Message::SendWorker(WorkerCommand::RunDryRun)),
+                ),
+                small_btn(p, "config.json", Some(Message::OpenConfig)),
+            ]
+            .spacing(8)
+            .wrap(),
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    let bottom: Element<'a, Message> = if inner_w >= 720.0 {
+        row![prot_card, quick_card].spacing(14).width(Length::Fill).into()
+    } else {
+        column![prot_card, quick_card].spacing(14).into()
+    };
+
+    column![hero, kpis, bottom].spacing(14).width(Length::Fill).into()
+}
+
+fn small_btn<'a>(p: Palette, label: &'static str, msg: Option<Message>) -> Element<'a, Message> {
+    button(
+        container(text(label).size(12))
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .height(30)
+    .padding([0, 11])
+    .on_press_maybe(msg)
+    .style(theme::btn_secondary(p))
+    .into()
+}
+
+fn small_btn_icon<'a>(
+    p: Palette,
+    ic: &'static [u8],
+    label: &'static str,
+    msg: Option<Message>,
+) -> Element<'a, Message> {
+    button(
+        container(
+            row![
+                widgets::icon(ic, 13.0, p.text),
+                text(label).size(12),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center),
+    )
+    .height(30)
+    .padding([0, 11])
+    .on_press_maybe(msg)
+    .style(theme::btn_secondary(p))
+    .into()
+}
+
+fn seg_button<'a>(p: Palette, label: String, active: bool, msg: Message) -> Element<'a, Message> {
+    button(
+        container(text(label).size(12).wrapping(text::Wrapping::None))
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .height(28)
+    .padding([0, 11])
+    .on_press(msg)
+    .style(theme::btn_seg(p, active))
+    .into()
+}
+
+// -------- Page 2 : Applications --------
+
+fn view_apps_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let header = column![
+        text("Applications").size(19).color(p.text),
+        text("Contrôlez passivement vos applications, la liste à fermer et les protections par jeu.")
+            .size(12.5)
+            .color(p.text_dim),
+    ]
+    .spacing(2);
+
+    let subtabs = container(
+        row![
+            seg_button(
+                p,
+                "Analyse".to_string(),
+                app.sub_apps == AppsSubTab::Analyze,
+                Message::SelectAppsSub(AppsSubTab::Analyze)
+            ),
+            seg_button(
+                p,
+                format!("À fermer ({})", app.snap.config.kill_processes.len()),
+                app.sub_apps == AppsSubTab::Kill,
+                Message::SelectAppsSub(AppsSubTab::Kill)
+            ),
+            seg_button(
+                p,
+                format!("Whitelist ({})", app.snap.config.whitelist_processes.len()),
+                app.sub_apps == AppsSubTab::Whitelist,
+                Message::SelectAppsSub(AppsSubTab::Whitelist)
+            ),
+            seg_button(
+                p,
+                format!("Whitelist par jeu ({})", app.snap.config.game_whitelists.len()),
+                app.sub_apps == AppsSubTab::GameWhitelist,
+                Message::SelectAppsSub(AppsSubTab::GameWhitelist)
+            ),
+        ]
+        .spacing(2)
+        .wrap(),
+    )
+    .padding(3)
+    .style(move |_| theme::segmented_wrap(p));
+
+    let body = match app.sub_apps {
+        AppsSubTab::Analyze => view_analyzer(app, p, inner_w),
+        AppsSubTab::Kill => view_kill_list(app, p, inner_w),
+        AppsSubTab::Whitelist => view_global_whitelist(app, p),
+        AppsSubTab::GameWhitelist => view_game_whitelist(app, p, inner_w),
+    };
+
+    column![header, subtabs, body].spacing(14).width(Length::Fill).into()
+}
+
+fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let filters = container(
+        row![
+            seg_button(
+                p,
+                "Non ess.".to_string(),
+                app.analyzer_filter == AnalyzerFilter::NonEssential,
+                Message::AnalyzerFilterChanged(AnalyzerFilter::NonEssential)
+            ),
+            seg_button(
+                p,
+                "Kill ON".to_string(),
+                app.analyzer_filter == AnalyzerFilter::Armed,
+                Message::AnalyzerFilterChanged(AnalyzerFilter::Armed)
+            ),
+            seg_button(
+                p,
+                "Toutes".to_string(),
+                app.analyzer_filter == AnalyzerFilter::All,
+                Message::AnalyzerFilterChanged(AnalyzerFilter::All)
+            ),
+        ]
+        .spacing(2),
+    )
+    .padding(3)
+    .style(move |_| theme::segmented_wrap(p));
+
+    let sorts = container(
+        row![
+            seg_button(p, "Impact".to_string(), app.analyzer_sort == AnalyzerSort::Impact, Message::AnalyzerSortChanged(AnalyzerSort::Impact)),
+            seg_button(p, "RAM".to_string(), app.analyzer_sort == AnalyzerSort::Ram, Message::AnalyzerSortChanged(AnalyzerSort::Ram)),
+            seg_button(p, "CPU".to_string(), app.analyzer_sort == AnalyzerSort::Cpu, Message::AnalyzerSortChanged(AnalyzerSort::Cpu)),
+            seg_button(p, "GPU".to_string(), app.analyzer_sort == AnalyzerSort::Gpu, Message::AnalyzerSortChanged(AnalyzerSort::Gpu)),
+            seg_button(p, "Nom".to_string(), app.analyzer_sort == AnalyzerSort::Name, Message::AnalyzerSortChanged(AnalyzerSort::Name)),
+        ]
+        .spacing(2),
+    )
+    .padding(3)
+    .style(move |_| theme::segmented_wrap(p));
+
+    let search = text_input("Filtrer...", &app.analyzer_search)
+        .on_input(Message::AnalyzerSearchChanged)
+        .padding([6, 10])
+        .size(12)
+        .width(Length::Fixed(180.0))
+        .style(theme::text_input_style(p));
+
+    let toolbar = row![
+        filters,
+        sorts,
+        search,
+        small_btn(p, "Réordonner", Some(Message::ResortAnalyzer)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .wrap();
+
+    let q = app.analyzer_search.trim().to_ascii_lowercase();
+    let mut rows = column![].spacing(6).width(Length::Fill);
+    let mut count = 0usize;
+    for key in &app.pinned_order {
+        let Some(a) = app
+            .snap
+            .analyzed_apps
+            .iter()
+            .find(|x| &x.normalized_name == key)
+        else {
+            continue;
+        };
+        if !q.is_empty()
+            && !a.display_name.to_ascii_lowercase().contains(&q)
+            && !a.name.to_ascii_lowercase().contains(&q)
+            && !a.app_role.to_ascii_lowercase().contains(&q)
+        {
+            continue;
+        }
+        count += 1;
+        let is_protected = matches!(a.status, AppStopStatus::Protected(_));
+        let tone = match a.status {
+            AppStopStatus::KillEnabled => Tone::Success,
+            AppStopStatus::Whitelisted => Tone::Accent,
+            AppStopStatus::StoppableCandidate => Tone::Warning,
+            AppStopStatus::Protected(_) => Tone::Danger,
+            _ => Tone::Neutral,
+        };
+        let title = if a.instance_count > 1 {
+            format!("{} ({})", a.display_name, a.instance_count)
+        } else {
+            a.display_name.clone()
+        };
+        let sub = format!("{} · {}", a.app_role, a.name);
+        let vram_str = if a.vram_mb > 0 {
+            format!("{} Mo VRAM", a.vram_mb)
+        } else {
+            "—".to_string()
+        };
+        let mut actions = row![].spacing(6).align_y(Alignment::Center);
+        if !is_protected {
+            if matches!(a.status, AppStopStatus::Whitelisted) {
+                actions = actions.push(
+                    button(text("Retirer WL").size(11.5))
+                        .height(26)
+                        .padding([0, 9])
+                        .on_press(Message::SendWorker(WorkerCommand::RemoveFromWhitelist {
+                            name: a.name.clone(),
+                        }))
+                        .style(theme::btn_secondary(p)),
+                );
+            } else {
+                let kill_on = matches!(a.status, AppStopStatus::KillEnabled);
+                actions = actions
+                    .push(
+                        button(text(if kill_on { "Kill ON" } else { "+ Kill" }).size(11.5))
+                            .height(26)
+                            .padding([0, 9])
+                            .on_press(Message::SendWorker(WorkerCommand::ToggleKillByName {
+                                name: a.name.clone(),
+                                category: a.suggested_category,
+                            }))
+                            .style(move |t, s| {
+                                if kill_on {
+                                    theme::btn_primary(p)(t, s)
+                                } else {
+                                    theme::btn_secondary(p)(t, s)
+                                }
+                            }),
+                    )
+                    .push(
+                        button(text("+ WL").size(11.5))
+                            .height(26)
+                            .padding([0, 9])
+                            .on_press(Message::SendWorker(WorkerCommand::AddToWhitelist {
+                                name: a.name.clone(),
+                            }))
+                            .style(theme::btn_outline(p)),
+                    );
+            }
+        }
+
+        let main_info = row![
+            widgets::avatar_tile(&a.name, &a.display_name, 28.0),
+            column![
+                row![
+                    text(title).size(12.5).color(p.text),
+                    widgets::pill_badge(p, a.status.short_label().to_string(), tone, false),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                text(sub).size(11).font(FONT_MONO).color(p.text_dim),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let metrics_row = row![
+            text(format!("{} Mo", a.ram_mb)).size(11.5).color(p.text),
+            text(format!("{:.1}% CPU", a.cpu_percent))
+                .size(11.5)
+                .color(p.text_dim),
+            text(vram_str).size(11.5).color(p.text_dim),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let line: Element<'a, Message> = if inner_w >= 760.0 {
+            row![main_info, metrics_row, actions]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
+        } else {
+            column![
+                main_info,
+                row![metrics_row, Space::new().width(Length::Fill), actions]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+            ]
+            .spacing(8)
+            .into()
+        };
+
+        rows = rows.push(
+            container(line)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .style(move |_| theme::list_row(p, false, is_protected)),
+        );
+    }
+
+    let list_el: Element<'a, Message> = if count == 0 {
+        widgets::empty_state(
+            p,
+            if q.is_empty() {
+                "Aucune application à afficher pour ce filtre.".to_string()
+            } else {
+                "Aucune application ne correspond à la recherche.".to_string()
+            },
+        )
+    } else {
+        rows.into()
+    };
+
+    container(column![toolbar, list_el].spacing(12))
+        .padding(16)
+        .width(Length::Fill)
+        .style(move |_| theme::card(p))
+        .into()
+}
+
+fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let rules = view_model::build_kill_rules_meta(&app.snap);
+    let eligible = rules.iter().filter(|r| !r.non_relaunchable).count();
+    let armed_rel = rules
+        .iter()
+        .filter(|r| !r.non_relaunchable && !r.relaunch_excluded)
+        .count();
+
+    let toolbar = row![
+        iced::widget::toggler(app.snap.config.relaunch_all_closed_apps)
+            .size(20)
+            .label(format!("Relancer auto ({armed_rel}/{eligible})"))
+            .on_toggle(|_| Message::SendWorker(WorkerCommand::ToggleAutoRelaunchAll))
+            .style(theme::toggler_style(p)),
+        small_btn_icon(
+            p,
+            widgets::ICON_CHECK,
+            "Tout réarmer",
+            Some(Message::SendWorker(WorkerCommand::SetAllRelaunch(true))),
+        ),
+        text_input("Rechercher une app...", &app.kill_search)
+            .on_input(Message::KillSearchChanged)
+            .padding([6, 10])
+            .size(12)
+            .width(Length::Fixed(200.0))
+            .style(theme::text_input_style(p)),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .wrap();
+
+    let q = app.kill_search.trim().to_ascii_lowercase();
+    let mut list = column![].spacing(6).width(Length::Fill);
+    let mut count = 0usize;
+    for r in rules {
+        if !q.is_empty()
+            && !r.name.to_ascii_lowercase().contains(&q)
+            && !r.display_name.to_ascii_lowercase().contains(&q)
+        {
+            continue;
+        }
+        count += 1;
+        let sw_on = r.enabled && !r.denied && !r.whitelisted;
+        let sw = iced::widget::toggler(sw_on)
+            .size(20)
+            .on_toggle_maybe(
+                (!r.denied && !r.whitelisted)
+                    .then_some(move |_| Message::SendWorker(WorkerCommand::ToggleProcess(r.idx))),
+            )
+            .style(theme::toggler_style(p));
+        let sub = if let Some(reason) = r.denied_reason {
+            format!("{} · Protégé : {reason}", r.name)
+        } else if r.whitelisted {
+            format!("{} · Dans la whitelist globale", r.name)
+        } else if r.running {
+            let v = if r.vram_mb > 0 {
+                format!(" · {} Mo VRAM", r.vram_mb)
+            } else {
+                String::new()
+            };
+            format!("{} · En cours · {} Mo RAM{v}", r.name, r.ram_mb)
+        } else {
+            format!("{} · Inactif", r.name)
+        };
+        let cat = match r.category {
+            ResourceCategory::Ram => "RAM",
+            ResourceCategory::Cpu => "CPU",
+            ResourceCategory::Gpu => "GPU",
+        };
+        let rel_el: Element<'a, Message> = if r.non_relaunchable {
+            widgets::pill_badge(p, "CLI / Helper".to_string(), Tone::Neutral, false)
+        } else {
+            let lbl = if !app.snap.config.relaunch_all_closed_apps {
+                "Global OFF"
+            } else if r.relaunch_excluded {
+                "Exclu relance"
+            } else {
+                "Relance ON"
+            };
+            button(text(lbl).size(11.5))
+                .height(26)
+                .padding([0, 9])
+                .on_press(Message::SendWorker(WorkerCommand::ToggleRelaunch(r.idx)))
+                .style(move |t, s| {
+                    if r.will_relaunch {
+                        theme::btn_primary(p)(t, s)
+                    } else {
+                        theme::btn_secondary(p)(t, s)
+                    }
+                })
+                .into()
+        };
+
+        let left = row![
+            sw,
+            widgets::avatar_tile(&r.name, &r.display_name, 28.0),
+            column![
+                row![
+                    text(r.display_name.clone()).size(12.5).color(p.text),
+                    widgets::pill_badge(p, cat.to_string(), Tone::Neutral, false),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                text(sub).size(11).color(p.text_dim),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let wl_name = r.name.clone();
+        let wl_cmd = if r.whitelisted {
+            WorkerCommand::RemoveFromWhitelist { name: wl_name }
+        } else {
+            WorkerCommand::AddToWhitelist { name: wl_name }
+        };
+        let actions = row![
+            button(text(if r.force_kill { "Force" } else { "Doux" }).size(11.5))
+                .height(26)
+                .padding([0, 9])
+                .on_press(Message::SendWorker(WorkerCommand::ToggleForceKill(r.idx)))
+                .style(move |t, s| {
+                    if r.force_kill {
+                        theme::btn_outline(p)(t, s)
+                    } else {
+                        theme::btn_secondary(p)(t, s)
+                    }
+                }),
+            rel_el,
+            button(text(if r.whitelisted { "WL ON" } else { "+ WL" }).size(11.5))
+                .height(26)
+                .padding([0, 9])
+                .on_press(Message::SendWorker(wl_cmd))
+                .style(move |t, s| {
+                    if r.whitelisted {
+                        theme::btn_primary(p)(t, s)
+                    } else {
+                        theme::btn_outline(p)(t, s)
+                    }
+                }),
+            button(widgets::icon(widgets::ICON_TRASH, 13.0, p.text_dim))
+                .width(28)
+                .height(26)
+                .padding(6)
+                .on_press(Message::SendWorker(WorkerCommand::RemoveKillProcess(r.idx)))
+                .style(theme::btn_icon_danger(p)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .wrap();
+
+        let line: Element<'a, Message> = if inner_w >= 760.0 {
+            row![left, actions].spacing(10).align_y(Alignment::Center).into()
+        } else {
+            column![left, actions].spacing(8).into()
+        };
+        let is_wl = r.whitelisted;
+        let is_denied = r.denied;
+        list = list.push(
+            container(line)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .style(move |_| theme::list_row(p, is_wl, is_denied)),
+        );
+    }
+
+    let body: Element<'a, Message> = if count == 0 {
+        widgets::empty_state(
+            p,
+            "Aucune règle trouvée. Ajoutez des apps depuis l'onglet « Analyse ».".to_string(),
+        )
+    } else {
+        list.into()
+    };
+
+    container(column![toolbar, body].spacing(12))
+        .padding(16)
+        .width(Length::Fill)
+        .style(move |_| theme::card(p))
+        .into()
+}
+
+fn view_global_whitelist<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let banner = widgets::alert_banner(
+        p,
+        widgets::ICON_SHIELD,
+        "Windows, Defender, pilotes GPU, Steam, Riot, Vanguard, EAC, BattlEye et DFWOptimizer sont toujours protégés automatiquement.".to_string(),
+        Tone::Neutral,
+    );
+    let form = row![
+        text_input("Ajouter un processus à protéger (ex: obs64.exe)", &app.new_global_wl)
+            .on_input(Message::NewGlobalWlChanged)
+            .on_submit(Message::SubmitGlobalWl)
+            .padding([7, 11])
+            .size(12.5)
+            .width(Length::Fill)
+            .style(theme::text_input_style(p)),
+        button(
+            container(
+                row![
+                    widgets::icon(widgets::ICON_PLUS, 13.0, p.on_accent),
+                    text("Ajouter").size(12.5),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+        )
+        .height(34)
+        .padding([0, 14])
+        .on_press(Message::SubmitGlobalWl)
+        .style(theme::btn_primary(p)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let list_el: Element<'a, Message> = if app.snap.config.whitelist_processes.is_empty() {
+        widgets::empty_state(p, "Aucune application dans votre whitelist globale.".to_string())
+    } else {
+        let mut col = column![].spacing(6).width(Length::Fill);
+        for name in &app.snap.config.whitelist_processes {
+            let pretty = view_model::prettify_exe(name);
+            col = col.push(
+                container(
+                    row![
+                        widgets::avatar_tile(name, &pretty, 28.0),
+                        column![
+                            text(pretty).size(12.5).color(p.text),
+                            text(name.clone()).size(11).font(FONT_MONO).color(p.text_dim),
+                        ]
+                        .spacing(1)
+                        .width(Length::Fill),
+                        button(text("Retirer").size(11.5))
+                            .height(26)
+                            .padding([0, 10])
+                            .on_press(Message::SendWorker(WorkerCommand::RemoveFromWhitelist {
+                                name: name.clone(),
+                            }))
+                            .style(theme::btn_outline(p)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([9, 12])
+                .width(Length::Fill)
+                .style(move |_| theme::list_row(p, true, false)),
+            );
+        }
+        col.into()
+    };
+
+    column![
+        banner,
+        container(column![form, list_el].spacing(12))
+            .padding(16)
+            .width(Length::Fill)
+            .style(move |_| theme::card(p)),
+    ]
+    .spacing(12)
+    .into()
+}
+
+fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let games = view_model::build_game_list(&app.snap, &app.draft_games);
+    let selected = app.current_selected_game_ref();
+
+    let mut game_rows = column![].spacing(6).width(Length::Fill);
+    if games.is_empty() {
+        game_rows = game_rows.push(widgets::empty_state(
+            p,
+            "Aucun jeu détecté.\nLancez un jeu ou ajoutez son .exe ci-dessous.".to_string(),
+        ));
+    } else {
+        for g in &games {
+            let count = app
+                .snap
+                .config
+                .game_whitelists
+                .iter()
+                .find(|e| safety::normalize_process_name(&e.game) == g.norm)
+                .map(|e| e.processes.len())
+                .unwrap_or(0);
+            let detected = app
+                .snap
+                .detected_game_process
+                .as_deref()
+                .map(|d| safety::normalize_process_name(d) == g.norm)
+                .unwrap_or(false);
+            let active = selected.as_ref().map(|s| s.norm == g.norm).unwrap_or(false);
+
+            let mut item_row = row![
+                widgets::avatar_tile(&g.name, &g.label, 28.0),
+                column![
+                    text(g.label.clone()).size(12.5).color(p.text),
+                    text(format!(
+                        "{}{}",
+                        g.name,
+                        if detected { " · détecté" } else { "" }
+                    ))
+                    .size(10.5)
+                    .font(FONT_MONO)
+                    .color(p.text_dim),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if count > 0 {
+                item_row = item_row.push(widgets::pill_badge(
+                    p,
+                    count.to_string(),
+                    Tone::Accent,
+                    false,
+                ));
+            }
+            let sel_btn = button(item_row)
+                .width(Length::Fill)
+                .padding([6, 8])
+                .on_press(Message::SelectGameWl(g.name.clone()))
+                .style(theme::btn_ghost(p));
+            let rm_btn = button(widgets::icon(widgets::ICON_X, 12.0, p.text_dim))
+                .width(26)
+                .height(26)
+                .padding(6)
+                .on_press(Message::RemoveDetectedGame(g.name.clone()))
+                .style(theme::btn_icon_danger(p));
+
+            game_rows = game_rows.push(
+                container(row![sel_btn, rm_btn].spacing(4).align_y(Alignment::Center))
+                    .padding([2, 4])
+                    .width(Length::Fill)
+                    .style(move |_| theme::list_row(p, active, false)),
+            );
+        }
+    }
+
+    let left_panel = container(
+        column![
+            text("Jeux").size(14).color(p.text),
+            text("Les launchers (Steam, Riot Client, Epic, Battle.net…) sont exclus automatiquement.")
+                .size(11.5)
+                .color(p.text_dim),
+            game_rows,
+            widgets::hairline_h(p),
+            row![
+                text_input("Ajouter (ex: cs2.exe)", &app.new_wl_game)
+                    .on_input(Message::NewWlGameChanged)
+                    .on_submit(Message::SubmitNewWlGame)
+                    .padding([6, 9])
+                    .size(12)
+                    .width(Length::Fill)
+                    .style(theme::text_input_style(p)),
+                button(
+                    row![
+                        widgets::icon(widgets::ICON_PLUS, 12.0, p.text),
+                        text("Jeu").size(12),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .height(30)
+                .padding([0, 10])
+                .on_press(Message::SubmitNewWlGame)
+                .style(theme::btn_secondary(p)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10),
+    )
+    .padding(14)
+    .width(if inner_w >= 860.0 {
+        Length::Fixed(288.0)
+    } else {
+        Length::Fill
+    })
+    .style(move |_| theme::card(p));
+
+    let right_panel: Element<'a, Message> = match selected {
+        None => container(widgets::empty_state(
+            p,
+            "Sélectionnez ou ajoutez un jeu (ex: League of Legends.exe, VALORANT-Win64-Shipping.exe) pour choisir les apps à protéger.".to_string(),
+        ))
+        .padding(16)
+        .width(Length::Fill)
+        .style(move |_| theme::card(p))
+        .into(),
+        Some(sel) => {
+            let protectable = view_model::build_protectable_apps(&app.snap);
+            let existing: HashSet<String> = app
+                .snap
+                .config
+                .game_whitelists
+                .iter()
+                .find(|e| safety::normalize_process_name(&e.game) == sel.norm)
+                .map(|e| {
+                    e.processes
+                        .iter()
+                        .map(|p| safety::normalize_process_name(p))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let q = app.wl_app_search.trim().to_ascii_lowercase();
+            let filtered: Vec<&ProtectableApp> = protectable
+                .iter()
+                .filter(|a| {
+                    let is_prot = existing.contains(&a.normalized_name);
+                    match app.wl_app_filter {
+                        WlAppFilter::Protected if !is_prot => return false,
+                        WlAppFilter::Kill if !a.in_kill_list => return false,
+                        WlAppFilter::Running if !a.running => return false,
+                        _ => {}
+                    }
+                    q.is_empty()
+                        || a.display_name.to_ascii_lowercase().contains(&q)
+                        || a.name.to_ascii_lowercase().contains(&q)
+                        || a.role.to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+
+            let right_w = if inner_w >= 860.0 {
+                inner_w - 304.0 - 32.0
+            } else {
+                inner_w - 32.0
+            };
+            let cols = if right_w >= 720.0 {
+                3
+            } else if right_w >= 460.0 {
+                2
+            } else {
+                1
+            };
+
+            let grid_el: Element<'a, Message> = if filtered.is_empty() {
+                widgets::empty_state(
+                    p,
+                    "Aucune application ne correspond. Utilisez l'ajout manuel ci-dessous pour saisir n'importe quel .exe.".to_string(),
+                )
+            } else {
+                let mut gcol = column![].spacing(8).width(Length::Fill);
+                for chunk in filtered.chunks(cols) {
+                    let mut r = row![].spacing(8).width(Length::Fill);
+                    for a in chunk {
+                        let is_prot = existing.contains(&a.normalized_name);
+                        let mut parts = vec![a.role.clone()];
+                        if a.running {
+                            parts.push(format!("{} Mo", a.ram_mb));
+                        } else {
+                            parts.push("Fermée".to_string());
+                        }
+                        if a.kill_enabled {
+                            parts.push("À fermer".to_string());
+                        }
+                        if a.globally_whitelisted {
+                            parts.push("WL globale".to_string());
+                        }
+                        let meta = parts.join(" · ");
+                        let chk = container(widgets::icon(
+                            widgets::ICON_CHECK,
+                            11.0,
+                            if is_prot {
+                                p.on_accent
+                            } else {
+                                iced::Color::TRANSPARENT
+                            },
+                        ))
+                        .width(18)
+                        .height(18)
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center)
+                        .style(move |_| theme::check_box_visual(p, is_prot));
+
+                        r = r.push(
+                            button(
+                                row![
+                                    chk,
+                                    widgets::avatar_tile(&a.name, &a.display_name, 26.0),
+                                    column![
+                                        text(a.display_name.clone()).size(12).color(p.text),
+                                        text(meta).size(10.5).color(p.text_dim),
+                                    ]
+                                    .spacing(1)
+                                    .width(Length::Fill),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([8, 10])
+                            .width(Length::Fill)
+                            .on_press(Message::ToggleGameWlApp(a.name.clone(), is_prot))
+                            .style(theme::btn_card(p, is_prot, 10.0)),
+                        );
+                    }
+                    for _ in chunk.len()..cols {
+                        r = r.push(Space::new().width(Length::Fill));
+                    }
+                    gcol = gcol.push(r);
+                }
+                scrollable(gcol)
+                    .height(Length::Fixed(360.0))
+                    .width(Length::Fill)
+                    .style(theme::scrollable_style(p))
+                    .into()
+            };
+
+            let filters = container(
+                row![
+                    seg_button(p, "Toutes".to_string(), app.wl_app_filter == WlAppFilter::All, Message::WlAppFilterChanged(WlAppFilter::All)),
+                    seg_button(p, "Protégées".to_string(), app.wl_app_filter == WlAppFilter::Protected, Message::WlAppFilterChanged(WlAppFilter::Protected)),
+                    seg_button(p, "À fermer".to_string(), app.wl_app_filter == WlAppFilter::Kill, Message::WlAppFilterChanged(WlAppFilter::Kill)),
+                    seg_button(p, "En cours".to_string(), app.wl_app_filter == WlAppFilter::Running, Message::WlAppFilterChanged(WlAppFilter::Running)),
+                ]
+                .spacing(2),
+            )
+            .padding(3)
+            .style(move |_| theme::segmented_wrap(p));
+
+            container(
+                column![
+                    row![
+                        column![
+                            text(format!("Applications protégées pendant « {} »", sel.label))
+                                .size(14)
+                                .color(p.text),
+                            text("Les processus enfants (ex: OverwolfBrowser.exe avec Overwolf.exe) sont protégés automatiquement.")
+                                .size(11.5)
+                                .color(p.text_dim),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        widgets::pill_badge(
+                            p,
+                            format!("{} apps disponibles", protectable.len()),
+                            Tone::Accent,
+                            false,
+                        ),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    row![
+                        text_input("Chercher Overwolf, Medal, Spotify, Discord...", &app.wl_app_search)
+                            .on_input(Message::WlAppSearchChanged)
+                            .padding([6, 10])
+                            .size(12)
+                            .width(Length::Fill)
+                            .style(theme::text_input_style(p)),
+                        filters,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+                    grid_el,
+                    widgets::hairline_h(p),
+                    row![
+                        text_input("Ajouter une app manuellement (ex: Overwolf.exe)", &app.new_wl_proc)
+                            .on_input(Message::NewWlProcChanged)
+                            .on_submit(Message::SubmitNewWlProc)
+                            .padding([6, 10])
+                            .size(12)
+                            .width(Length::Fill)
+                            .style(theme::text_input_style(p)),
+                        button(
+                            row![
+                                widgets::icon(widgets::ICON_PLUS, 12.0, p.on_accent),
+                                text("Protéger").size(12),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .height(30)
+                        .padding([0, 12])
+                        .on_press(Message::SubmitNewWlProc)
+                        .style(theme::btn_primary(p)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(12),
+            )
+            .padding(16)
+            .width(Length::Fill)
+            .style(move |_| theme::card(p))
+            .into()
+        }
+    };
+
+    if inner_w >= 860.0 {
+        row![left_panel, right_panel]
+            .spacing(14)
+            .align_y(Alignment::Start)
+            .width(Length::Fill)
+            .into()
+    } else {
+        column![left_panel, right_panel]
+            .spacing(14)
+            .width(Length::Fill)
+            .into()
+    }
+}
+
+// -------- Page 3 : Nettoyage --------
+
+fn view_cleaning_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let header = column![
+        text("Nettoyage").size(19).color(p.text),
+        text("Purge mémoire native Windows et nettoyage disque sécurisé Winapp2 / COM.")
+            .size(12.5)
+            .color(p.text_dim),
+    ]
+    .spacing(2);
+
+    let subtabs = container(
+        row![
+            seg_button(p, "Mémoire RAM".to_string(), app.sub_clean == CleanSubTab::Ram, Message::SelectCleanSub(CleanSubTab::Ram)),
+            seg_button(p, "Nettoyeur Disque".to_string(), app.sub_clean == CleanSubTab::Disk, Message::SelectCleanSub(CleanSubTab::Disk)),
+        ]
+        .spacing(2),
+    )
+    .padding(3)
+    .style(move |_| theme::segmented_wrap(p));
+
+    let body = match app.sub_clean {
+        CleanSubTab::Ram => view_ram(app, p, inner_w),
+        CleanSubTab::Disk => view_disk(app, p),
+    };
+
+    column![header, subtabs, body].spacing(14).width(Length::Fill).into()
+}
+
+fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let mc = &app.snap.config.memory_cleaner;
+    let sub = if let Some(ref last) = app.snap.last_memory_clean {
+        format!("Dernier : {}", last.format_compact_summary())
+    } else if !app.snap.elevated {
+        "Privilèges administrateur requis pour purger la mémoire noyau.".to_string()
+    } else {
+        "Portage natif Rust · Raccourci global Ctrl+Shift+M".to_string()
+    };
+
+    let head = container(
+        row![
+            column![
+                text(format!(
+                    "Physique : {} / {} Mo libres · Virtuelle : {} / {} Mo libres",
+                    app.snap.metrics.ram_free_mb,
+                    app.snap.metrics.ram_total_mb,
+                    app.snap.metrics.virtual_free_mb,
+                    app.snap.metrics.virtual_total_mb
+                ))
+                .size(13.5)
+                .color(p.text),
+                text(sub).size(12).color(p.text_dim),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            button(
+                container(
+                    row![
+                        widgets::icon(widgets::ICON_BOLT, 14.0, p.on_accent),
+                        text(if app.snap.memory_clean_in_progress {
+                            "Nettoyage…"
+                        } else {
+                            "Nettoyer la RAM"
+                        })
+                        .size(12.5),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .height(34)
+            .padding([0, 14])
+            .on_press_maybe((!app.snap.memory_clean_in_progress).then_some(
+                Message::SendWorker(WorkerCommand::CleanMemoryNow("manuel (GUI)".to_string()))
+            ))
+            .style(theme::btn_primary(p)),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .wrap(),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    let mut areas_col = column![text("Zones mémoire").size(14).color(p.text)].spacing(10);
+    for &area in MemoryArea::ALL {
+        let on = mc.areas.is_enabled(area);
+        areas_col = areas_col.push(widgets::setting_row(
+            p,
+            area.label_fr().to_string(),
+            Some(area.description_fr().to_string()),
+            on,
+            Some(move |_| Message::SendWorker(WorkerCommand::ToggleMemoryArea(area))),
+        ));
+    }
+    let areas_card = container(areas_col)
+        .padding(16)
+        .width(Length::Fill)
+        .style(move |_| theme::card(p));
+
+    let interval = mc.auto_clean_interval_mins;
+    let thresh = mc.auto_clean_below_free_percent;
+    let interval_lbl = if interval == 0 {
+        "Désactivé".to_string()
+    } else if interval >= 60 && interval % 60 == 0 {
+        format!("{} h", interval / 60)
+    } else {
+        format!("{interval} min")
+    };
+    let thresh_lbl = if thresh == 0 {
+        "Désactivé".to_string()
+    } else {
+        format!("< {thresh}% libre")
+    };
+
+    let mut excl_chips = row![].spacing(6);
+    if mc.excluded_processes.is_empty() {
+        excl_chips = excl_chips.push(text("Aucune exclusion perso.").size(11.5).color(p.text_dim));
+    } else {
+        for ex in &mc.excluded_processes {
+            let ex_c = ex.clone();
+            excl_chips = excl_chips.push(
+                container(
+                    row![
+                        text(ex.clone()).size(11).color(p.text_dim),
+                        button(widgets::icon(widgets::ICON_X, 10.0, p.text_dim))
+                            .width(16)
+                            .height(16)
+                            .padding(2)
+                            .on_press(Message::SendWorker(WorkerCommand::RemoveMemoryExclusion(ex_c)))
+                            .style(theme::btn_ghost(p)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 7])
+                .style(move |_| theme::badge(p, Tone::Neutral)),
+            );
+        }
+    }
+    let excl_chips = excl_chips.wrap();
+
+    let auto_card = container(
+        column![
+            text("Automatisation & exclusions").size(14).color(p.text),
+            widgets::setting_row(p, "Nettoyer au lancement d'un jeu".to_string(), None, mc.clean_on_game_start, Some(|_| Message::SendWorker(WorkerCommand::ToggleCleanOnGameStart))),
+            widgets::setting_row(p, "Anti-stutter en jeu (Standby < 20%)".to_string(), None, mc.clean_while_gaming, Some(|_| Message::SendWorker(WorkerCommand::ToggleCleanWhileGaming))),
+            widgets::setting_row(p, "Raccourci global Ctrl+Shift+M".to_string(), None, mc.enable_hotkey, Some(|_| Message::SendWorker(WorkerCommand::ToggleMemoryHotkey))),
+            widgets::setting_row(p, "Notifications après nettoyage".to_string(), None, mc.show_notifications, Some(|_| Message::SendWorker(WorkerCommand::ToggleMemoryNotifications))),
+            widgets::setting_row(p, "Protéger jeux & Whitelist (Working Set)".to_string(), None, mc.protect_games_and_whitelist, Some(|_| Message::SendWorker(WorkerCommand::ToggleProtectGamesInCleaner))),
+            widgets::hairline_h(p),
+            row![
+                text("Toutes les X minutes").size(12.5).color(p.text).width(Length::Fill),
+                button(text("-").size(13)).width(28).height(26).on_press_maybe((interval > 0).then_some(Message::SendWorker(WorkerCommand::SetAutoCleanInterval(interval.saturating_sub(15))))).style(theme::btn_secondary(p)),
+                text(interval_lbl).size(12).color(p.text).width(78).align_x(Horizontal::Center),
+                button(text("+").size(13)).width(28).height(26).on_press_maybe((interval < 1440).then_some(Message::SendWorker(WorkerCommand::SetAutoCleanInterval((interval + 15).min(1440))))).style(theme::btn_secondary(p)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                text("Seuil RAM libre auto").size(12.5).color(p.text).width(Length::Fill),
+                button(text("-").size(13)).width(28).height(26).on_press_maybe((thresh > 0).then_some(Message::SendWorker(WorkerCommand::SetAutoCleanBelowPercent(thresh.saturating_sub(5))))).style(theme::btn_secondary(p)),
+                text(thresh_lbl).size(12).color(p.text).width(78).align_x(Horizontal::Center),
+                button(text("+").size(13)).width(28).height(26).on_press_maybe((thresh < 95).then_some(Message::SendWorker(WorkerCommand::SetAutoCleanBelowPercent((thresh + 5).min(95))))).style(theme::btn_secondary(p)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            widgets::hairline_h(p),
+            row![
+                text_input("Exclusion Working Set (ex: obs64.exe)", &app.new_mem_excl)
+                    .on_input(Message::NewMemExclChanged)
+                    .on_submit(Message::SubmitMemExcl)
+                    .padding([6, 9])
+                    .size(12)
+                    .width(Length::Fill)
+                    .style(theme::text_input_style(p)),
+                small_btn(p, "Ajouter", Some(Message::SubmitMemExcl)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            excl_chips,
+        ]
+        .spacing(10),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    let grid: Element<'a, Message> = if inner_w >= 760.0 {
+        row![areas_card, auto_card].spacing(14).width(Length::Fill).into()
+    } else {
+        column![areas_card, auto_card].spacing(14).into()
+    };
+
+    column![head, grid].spacing(14).width(Length::Fill).into()
+}
+
+fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let title = if app.snap.disk_reclaimable_bytes > 0 {
+        format!(
+            "Récupérable : {}",
+            view_model::format_bytes_fr(app.snap.disk_reclaimable_bytes)
+        )
+    } else if !app.snap.disk_source_summary.is_empty() {
+        app.snap.disk_source_summary.clone()
+    } else {
+        "Nettoyeur Disque — Winapp2.ini & Windows COM".to_string()
+    };
+
+    let actions: Element<'a, Message> = if app.snap.disk_busy {
+        button(text("Annuler").size(12))
+            .height(32)
+            .padding([0, 12])
+            .on_press(Message::SendWorker(WorkerCommand::CancelDiskOp))
+            .style(theme::btn_danger(p))
+            .into()
+    } else {
+        row![
+            small_btn_icon(
+                p,
+                widgets::ICON_SEARCH,
+                "Analyser",
+                Some(Message::SendWorker(WorkerCommand::ScanDiskNow)),
+            ),
+            button(
+                container(
+                    row![
+                        widgets::icon(widgets::ICON_BOLT, 13.0, p.on_accent),
+                        text("Nettoyer").size(12),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .height(30)
+            .padding([0, 12])
+            .on_press(Message::SendWorker(WorkerCommand::CleanDiskNow))
+            .style(theme::btn_primary(p)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    let presets = [
+        (DiskCleanPreset::Default, "Défaut"),
+        (DiskCleanPreset::Safe, "Safe"),
+        (DiskCleanPreset::LogoffRisk, "Logoff risk"),
+        (DiskCleanPreset::Aggressive, "Agressif"),
+        (DiskCleanPreset::All, "Tout"),
+    ];
+    let mut preset_row = row![].spacing(6).align_y(Alignment::Center);
+    for (preset, lbl) in presets {
+        let active = app.snap.disk_active_preset == Some(preset);
+        preset_row = preset_row.push(
+            button(text(lbl).size(11.5))
+                .height(26)
+                .padding([0, 10])
+                .on_press(Message::SendWorker(WorkerCommand::ApplyDiskPreset(preset)))
+                .style(theme::btn_pill(p, active)),
+        );
+    }
+    let selected_count = app.snap.disk_entries.iter().filter(|e| e.selected).count();
+    let preset_label = app
+        .snap
+        .disk_active_preset
+        .and_then(|ap| presets.iter().find(|(k, _)| *k == ap).map(|(_, l)| *l))
+        .unwrap_or("Personnalisée");
+    let preset_row = preset_row
+        .push(widgets::pill_badge(
+            p,
+            format!("{preset_label} · {selected_count}/{}", app.snap.disk_entries.len()),
+            if app.snap.disk_active_preset.is_some() {
+                Tone::Accent
+            } else {
+                Tone::Neutral
+            },
+            false,
+        ))
+        .wrap();
+
+    let filters = container(
+        row![
+            seg_button(p, "Toutes".to_string(), app.disk_filter == DiskFilter::All, Message::DiskFilterChanged(DiskFilter::All)),
+            seg_button(p, "Cochées".to_string(), app.disk_filter == DiskFilter::Selected, Message::DiskFilterChanged(DiskFilter::Selected)),
+            seg_button(p, "Résultats".to_string(), app.disk_filter == DiskFilter::Results, Message::DiskFilterChanged(DiskFilter::Results)),
+            seg_button(p, "Windows".to_string(), app.disk_filter == DiskFilter::Windows, Message::DiskFilterChanged(DiskFilter::Windows)),
+            seg_button(p, "Navig.".to_string(), app.disk_filter == DiskFilter::Browsers, Message::DiskFilterChanged(DiskFilter::Browsers)),
+            seg_button(p, "Apps".to_string(), app.disk_filter == DiskFilter::Apps, Message::DiskFilterChanged(DiskFilter::Apps)),
+        ]
+        .spacing(2)
+        .wrap(),
+    )
+    .padding(3)
+    .style(move |_| theme::segmented_wrap(p));
+
+    let is_win = |cat: &str| {
+        let l = cat.to_ascii_lowercase();
+        l == "windows" || l.contains("storage (by windows)")
+    };
+    let is_browser = |cat: &str| {
+        let l = cat.to_ascii_lowercase();
+        ["chrome", "edge", "firefox", "brave", "opera", "vivaldi", "arc", "safari"]
+            .iter()
+            .any(|k| l.contains(k))
+    };
+
+    let q = app.disk_search.trim().to_ascii_lowercase();
+    let list_el: Element<'a, Message> = if !app.snap.disk_loaded && app.snap.disk_busy {
+        widgets::empty_state(p, "Chargement des règles Winapp2 / Winsys…".to_string())
+    } else if !app.snap.disk_loaded {
+        widgets::empty_state(
+            p,
+            "Cliquez sur « Analyser » pour charger et scanner les règles disque.".to_string(),
+        )
+    } else {
+        let mut col = column![].spacing(6).width(Length::Fill);
+        let mut count = 0usize;
+        for e in &app.snap.disk_entries {
+            match app.disk_filter {
+                DiskFilter::Selected if !e.selected => continue,
+                DiskFilter::Results
+                    if !(e.scanned && (e.bytes > 0 || e.file_count + e.reg_count > 0)) =>
+                {
+                    continue
+                }
+                DiskFilter::Windows if !is_win(&e.category) => continue,
+                DiskFilter::Browsers if !is_browser(&e.category) => continue,
+                DiskFilter::Apps if is_win(&e.category) || is_browser(&e.category) => continue,
+                _ => {}
+            }
+            if !q.is_empty()
+                && !e.name.to_ascii_lowercase().contains(&q)
+                && !e.category.to_ascii_lowercase().contains(&q)
+                && !e.summary_fr.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            count += 1;
+            if count > 180 {
+                col = col.push(
+                    text("Affichage limité aux 180 premières règles filtrées — affinez la recherche pour voir le reste.")
+                        .size(11.5)
+                        .color(p.text_dim),
+                );
+                break;
+            }
+            let risky = !e.safe_default && e.selected;
+            let right_lbl = if e.scanned {
+                if e.bytes > 0 {
+                    format!(
+                        "{} ({})",
+                        view_model::format_bytes_fr(e.bytes),
+                        e.file_count + e.reg_count
+                    )
+                } else if e.reg_count > 0 {
+                    format!("{} clé(s) rég.", e.reg_count)
+                } else {
+                    "0 o".to_string()
+                }
+            } else if !e.safe_default {
+                "Optionnel".to_string()
+            } else {
+                e.source_label.clone()
+            };
+            let right_color = if e.scanned && e.bytes > 0 {
+                p.success
+            } else {
+                p.text_dim
+            };
+            let entry_name = e.name.clone();
+            let mut title_row = row![].spacing(6).align_y(Alignment::Center);
+            if e.warning.is_some() || risky {
+                title_row = title_row.push(widgets::icon(widgets::ICON_WARN, 13.0, p.warning));
+            }
+            title_row = title_row
+                .push(text(e.name.clone()).size(12.5).color(p.text))
+                .push(widgets::pill_badge(
+                    p,
+                    e.category.clone(),
+                    if e.is_volume_cache {
+                        Tone::Accent
+                    } else {
+                        Tone::Neutral
+                    },
+                    false,
+                ));
+
+            let sw = iced::widget::toggler(e.selected)
+                .size(18)
+                .on_toggle({
+                    let n = entry_name.clone();
+                    move |_| Message::SendWorker(WorkerCommand::ToggleDiskEntry(n.clone()))
+                })
+                .style(theme::toggler_style(p));
+
+            col = col.push(
+                button(
+                    row![
+                        sw,
+                        column![
+                            title_row,
+                            text(format!("Nettoie : {}", e.summary_fr))
+                                .size(11.5)
+                                .color(p.text_dim),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        text(right_lbl).size(12).color(right_color),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 12])
+                .on_press(Message::SendWorker(WorkerCommand::ToggleDiskEntry(entry_name)))
+                .style(theme::btn_row_clickable(p, e.selected, risky)),
+            );
+        }
+        if count == 0 {
+            widgets::empty_state(p, "Aucune règle ne correspond à ce filtre.".to_string())
+        } else {
+            col.into()
+        }
+    };
+
+    container(
+        column![
+            row![
+                column![
+                    text(title).size(14).color(p.text),
+                    text(app.snap.disk_status.clone()).size(12).color(p.text_dim),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                actions,
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .wrap(),
+            preset_row,
+            row![
+                filters,
+                text_input("Rechercher une règle...", &app.disk_search)
+                    .on_input(Message::DiskSearchChanged)
+                    .padding([6, 10])
+                    .size(12)
+                    .width(Length::Fixed(200.0))
+                    .style(theme::text_input_style(p)),
+                button(text("Tout décocher").size(11.5))
+                    .height(28)
+                    .padding([0, 9])
+                    .on_press(Message::SendWorker(WorkerCommand::DeselectAllDiskEntries))
+                    .style(theme::btn_ghost(p)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+            list_el,
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p))
+    .into()
+}
+
+// -------- Page 4 : Système --------
+
+fn view_system_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let header = column![
+        text("Système").size(19).color(p.text),
+        text("Services Windows temporaires, plan d'alimentation et optimisations réseau réversibles.")
+            .size(12.5)
+            .color(p.text_dim),
+    ]
+    .spacing(2);
+
+    let subtabs = container(
+        row![
+            seg_button(p, "Services & Alimentation".to_string(), app.sub_system == SystemSubTab::Services, Message::SelectSystemSub(SystemSubTab::Services)),
+            seg_button(p, "Réseau & Ping".to_string(), app.sub_system == SystemSubTab::Network, Message::SelectSystemSub(SystemSubTab::Network)),
+        ]
+        .spacing(2),
+    )
+    .padding(3)
+    .style(move |_| theme::segmented_wrap(p));
+
+    let body = match app.sub_system {
+        SystemSubTab::Services => view_services(app, p),
+        SystemSubTab::Network => view_network(app, p, inner_w),
+    };
+
+    column![header, subtabs, body].spacing(14).width(Length::Fill).into()
+}
+
+fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let plan_card = container(widgets::setting_row(
+        p,
+        "Plan d'alimentation Performances élevées".to_string(),
+        Some(format!("GUID cible : {}", app.snap.config.game_power_plan_guid)),
+        app.snap.config.manage_power_plan,
+        Some(|_| Message::SendWorker(WorkerCommand::TogglePowerPlan)),
+    ))
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    let mut list = column![].spacing(6).width(Length::Fill);
+    for r in view_model::build_service_rules_meta(&app.snap) {
+        let sw = iced::widget::toggler(r.enabled && !r.denied)
+            .size(20)
+            .on_toggle_maybe(
+                (!r.denied)
+                    .then_some(move |_| Message::SendWorker(WorkerCommand::ToggleService(r.idx))),
+            )
+            .style(theme::toggler_style(p));
+        let desc = if let Some(reason) = r.denied_reason {
+            reason.to_string()
+        } else if !r.note.is_empty() {
+            r.note
+        } else {
+            "Arrêté pendant le jeu puis relancé automatiquement.".to_string()
+        };
+        let is_denied = r.denied;
+        list = list.push(
+            container(
+                row![
+                    sw,
+                    column![
+                        row![
+                            text(r.name).size(12.5).font(FONT_MONO).color(p.text),
+                            widgets::pill_badge(
+                                p,
+                                if is_denied { "BLOQUÉ" } else { "SVC" }.to_string(),
+                                if is_denied { Tone::Warning } else { Tone::Neutral },
+                                false,
+                            ),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        text(desc).size(11.5).color(p.text_dim),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([9, 12])
+            .width(Length::Fill)
+            .style(move |_| theme::list_row(p, false, is_denied)),
+        );
+    }
+
+    let svc_card = container(
+        column![
+            row![
+                text("Services Windows temporaires").size(14).color(p.text).width(Length::Fill),
+                widgets::pill_badge(p, "StartType jamais modifié".to_string(), Tone::Neutral, false),
+            ]
+            .align_y(Alignment::Center),
+            list,
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    column![plan_card, svc_card].spacing(14).width(Length::Fill).into()
+}
+
+fn view_network<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let n = &app.snap.config.network;
+    let rep = app.snap.net_analysis.as_ref();
+    let score = rep.map(|r| r.quality_score);
+    let ring_color = match score {
+        None => p.border_strong,
+        Some(s) if s >= 80 => p.success,
+        Some(s) if s >= 50 => p.warning,
+        Some(_) => p.danger,
+    };
+
+    let ring = canvas(ScoreRing {
+        score,
+        track_color: p.surface_hover,
+        ring_color,
+        text_color: p.text,
+    })
+    .width(56)
+    .height(56);
+
+    let net_head_title = if let Some(r) = rep {
+        format!("Qualité réseau : {}/100 ({})", r.quality_score, r.quality_label_fr)
+    } else if app.snap.net_active {
+        "Optimisations réseau ACTIVES".to_string()
+    } else {
+        "Réseau & Ping — Diagnostic ICMP natif".to_string()
+    };
+
+    let head = container(
+        row![
+            row![
+                ring,
+                column![
+                    text(net_head_title).size(14).color(p.text),
+                    text(app.snap.net_status.clone()).size(12).color(p.text_dim),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            row![
+                small_btn_icon(
+                    p,
+                    widgets::ICON_SEARCH,
+                    "Analyser",
+                    (!app.snap.net_busy).then_some(Message::SendWorker(WorkerCommand::AnalyzeNetworkNow)),
+                ),
+                button(
+                    container(text("Optimiser").size(12))
+                        .height(Length::Fill)
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center),
+                )
+                    .height(30)
+                    .padding([0, 12])
+                    .on_press_maybe((!app.snap.net_busy).then_some(Message::SendWorker(WorkerCommand::ApplyNetworkNow)))
+                    .style(theme::btn_primary(p)),
+                button(
+                    container(text("Restaurer").size(12))
+                        .height(Length::Fill)
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center),
+                )
+                    .height(30)
+                    .padding([0, 11])
+                    .on_press(Message::SendWorker(WorkerCommand::RestoreNetworkNow))
+                    .style(move |t, s| {
+                        if app.snap.net_active {
+                            theme::btn_outline(p)(t, s)
+                        } else {
+                            theme::btn_ghost(p)(t, s)
+                        }
+                    }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .wrap(),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    let routes = container(
+        row![
+            seg_button(p, "OFF".to_string(), n.routing_mode == NetworkRoutingMode::Off, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::Off))),
+            seg_button(p, "Split Route".to_string(), n.routing_mode == NetworkRoutingMode::SplitRoute, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::SplitRoute))),
+            seg_button(p, "Wi-Fi".to_string(), n.routing_mode == NetworkRoutingMode::WifiOnly, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::WifiOnly))),
+            seg_button(p, "Eth/USB".to_string(), n.routing_mode == NetworkRoutingMode::EthernetOnly, Message::SendWorker(WorkerCommand::SetNetworkRoutingMode(NetworkRoutingMode::EthernetOnly))),
+        ]
+        .spacing(2)
+        .wrap(),
+    )
+    .padding(3)
+    .width(Length::Fill)
+    .style(move |_| theme::segmented_wrap(p));
+
+    let dns = container(
+        row![
+            seg_button(p, "Système".to_string(), n.dns_preset == DnsPreset::System, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::System))),
+            seg_button(p, "1.1.1.1".to_string(), n.dns_preset == DnsPreset::Cloudflare, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::Cloudflare))),
+            seg_button(p, "8.8.8.8".to_string(), n.dns_preset == DnsPreset::Google, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::Google))),
+            seg_button(p, "9.9.9.9".to_string(), n.dns_preset == DnsPreset::Quad9, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::Quad9))),
+            seg_button(p, "OpenDNS".to_string(), n.dns_preset == DnsPreset::OpenDns, Message::SendWorker(WorkerCommand::SetNetworkDnsPreset(DnsPreset::OpenDns))),
+        ]
+        .spacing(2)
+        .wrap(),
+    )
+    .padding(3)
+    .width(Length::Fill)
+    .style(move |_| theme::segmented_wrap(p));
+
+    let relay_lbl = if n.relay.protected_key_hex.is_empty() {
+        "Relais DNS/TLS Wi-Fi (CLI --set-relay)"
+    } else {
+        "Relais transparent DNS/TLS Wi-Fi"
+    };
+
+    let options_card = container(
+        column![
+            text("Routage & DNS").size(14).color(p.text),
+            routes,
+            dns,
+            widgets::hairline_h(p),
+            widgets::setting_row(p, "Appliquer auto au lancement d'un jeu".to_string(), None, n.optimize_on_game_start, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkOnGameStart))),
+            widgets::setting_row(p, "Désactiver Nagle (TCPNoDelay)".to_string(), None, n.disable_nagle, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkNagle))),
+            widgets::setting_row(p, "MMCSS sans bridage réseau".to_string(), None, n.disable_network_throttling, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkThrottling))),
+            widgets::setting_row(p, "QoS DSCP 46 (jeux UDP)".to_string(), None, n.qos_dscp_games, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkQos))),
+            widgets::setting_row(p, "Couper économie d'énergie NIC".to_string(), None, n.disable_nic_power_saving, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkNicPower))),
+            widgets::setting_row(p, "Désactiver LSO IPv4".to_string(), None, n.disable_lso_ipv4, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkLso))),
+            widgets::setting_row(p, "Couper scan Wi-Fi en arrière-plan".to_string(), None, n.disable_wlan_autoconfig, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkWlanAutoconfig))),
+            widgets::setting_row(p, "Ajuster MTU optimal automatiquement".to_string(), None, n.optimize_mtu, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkMtu))),
+            widgets::setting_row(p, relay_lbl.to_string(), None, n.relay.enabled, Some(|_| Message::SendWorker(WorkerCommand::ToggleNetworkRelay))),
+        ]
+        .spacing(10),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    let link_card = |title: &'static str,
+                     label: Option<&str>,
+                     stats: Option<&crate::network::PingStats>|
+     -> Element<'a, Message> {
+        let (val, col) = match stats {
+            Some(s) if s.received > 0 => (
+                format!(
+                    "{:.0} ms · {:.0}% perte · j {:.0}",
+                    s.avg_ms, s.loss_percent, s.jitter_ms
+                ),
+                if s.loss_percent == 0.0 && s.avg_ms <= 50.0 {
+                    p.success
+                } else if s.loss_percent <= 5.0 {
+                    p.warning
+                } else {
+                    p.danger
+                },
+            ),
+            Some(_) => ("Hors ligne / timeout".to_string(), p.danger),
+            None => ("Non testé".to_string(), p.text_dim),
+        };
+        container(
+            column![
+                text(title).size(10.5).color(p.text_faint),
+                text(label.unwrap_or("En attente").to_string())
+                    .size(11.5)
+                    .color(p.text_dim),
+                text(val).size(12.5).color(col),
+            ]
+            .spacing(3),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(move |_| theme::stat_card(p))
+        .into()
+    };
+
+    let table_el: Element<'a, Message> = match rep {
+        None => widgets::empty_state(
+            p,
+            "Lancez « Analyser » pour mesurer vos liens, DNS, serveurs de jeu et Path MTU.".to_string(),
+        ),
+        Some(r) => {
+            let mut t = column![].spacing(4).width(Length::Fill);
+            for (idx, row_stat) in r.dns_results.iter().chain(r.game_servers.iter()).enumerate() {
+                let ok = row_stat.received > 0;
+                let col = if !ok {
+                    p.text_faint
+                } else if row_stat.avg_ms <= 35.0 && row_stat.loss_percent == 0.0 {
+                    p.success
+                } else if row_stat.avg_ms <= 75.0 {
+                    p.warning
+                } else {
+                    p.danger
+                };
+                let val = if ok {
+                    format!("{:.1} ms ({:.0}%)", row_stat.avg_ms, row_stat.loss_percent)
+                } else {
+                    "timeout".to_string()
+                };
+                let odd = idx % 2 == 0;
+                t = t.push(
+                    container(
+                        row![
+                            row![
+                                text(row_stat.label.clone()).size(12).color(p.text),
+                                text(format!("({})", row_stat.target))
+                                    .size(11)
+                                    .font(FONT_MONO)
+                                    .color(p.text_faint),
+                            ]
+                            .spacing(6)
+                            .width(Length::Fill),
+                            text(val).size(12).color(col),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 8])
+                    .width(Length::Fill)
+                    .style(move |_| {
+                        if odd {
+                            theme::list_row(p, false, false)
+                        } else {
+                            iced::widget::container::Style::default()
+                        }
+                    }),
+                );
+            }
+            t.into()
+        }
+    };
+
+    let right_col = column![
+        row![
+            link_card(
+                "WI-FI",
+                rep.map(|r| r.links.wifi_label.as_str()),
+                rep.and_then(|r| r.links.wifi_stats.as_ref()),
+            ),
+            link_card(
+                "ETHERNET / USB",
+                rep.map(|r| r.links.eth_label.as_str()),
+                rep.and_then(|r| r.links.eth_stats.as_ref()),
+            ),
+        ]
+        .spacing(10),
+        container(
+            column![
+                row![
+                    text("DNS & serveurs de jeu").size(14).color(p.text).width(Length::Fill),
+                    widgets::pill_badge(
+                        p,
+                        rep.and_then(|r| r.discovered_mtu)
+                            .map(|m| format!("MTU {m} o"))
+                            .unwrap_or_else(|| "MTU n/a".to_string()),
+                        Tone::Accent,
+                        false,
+                    ),
+                ]
+                .align_y(Alignment::Center),
+                table_el,
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(move |_| theme::card(p)),
+    ]
+    .spacing(14)
+    .width(Length::Fill);
+
+    let grid: Element<'a, Message> = if inner_w >= 760.0 {
+        row![options_card, right_col].spacing(14).width(Length::Fill).into()
+    } else {
+        column![options_card, right_col].spacing(14).into()
+    };
+
+    column![head, grid].spacing(14).width(Length::Fill).into()
+}
+
+// -------- Page 5 : Paramètres --------
+
+fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
+    let header = column![
+        text("Paramètres").size(19).color(p.text),
+        text("Préférences, privilèges, automatisation et règles de relance.")
+            .size(12.5)
+            .color(p.text_dim),
+    ]
+    .spacing(2);
+
+    let admin_action: Element<'a, Message> = if app.snap.elevated {
+        widgets::pill_badge(p, "Admin".to_string(), Tone::Success, true)
+    } else {
+        button(
+            row![
+                widgets::icon(widgets::ICON_SHIELD, 13.0, p.on_accent),
+                text("Relancer").size(12),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .height(30)
+        .padding([0, 11])
+        .on_press(Message::RelaunchAdmin)
+        .style(theme::btn_primary(p))
+        .into()
+    };
+
+    let look_card = container(
+        column![
+            text("Apparence & Privilèges").size(14).color(p.text),
+            widgets::setting_row(
+                p,
+                "Thème sombre".to_string(),
+                Some("Synchronisé avec la barre de titre Windows.".to_string()),
+                app.dark,
+                Some(|_| Message::ToggleTheme),
+            ),
+            widgets::hairline_h(p),
+            row![
+                column![
+                    text("Privilèges administrateur").size(12.5).color(p.text),
+                    text(if app.snap.elevated {
+                        "Nettoyeur RAM, services, alimentation et réseau actifs."
+                    } else {
+                        "Relancez en administrateur pour activer toutes les fonctions."
+                    })
+                    .size(11.5)
+                    .color(p.text_dim),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                admin_action,
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            widgets::hairline_h(p),
+            row![
+                small_btn(p, "Ouvrir config.json", Some(Message::OpenConfig)),
+                small_btn(p, "Recharger", Some(Message::SendWorker(WorkerCommand::ReloadConfig))),
+                small_btn(p, "Simulation", Some(Message::SendWorker(WorkerCommand::RunDryRun))),
+            ]
+            .spacing(8)
+            .wrap(),
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    let auto_card = container(
+        column![
+            text("Automatisation & Jeux").size(14).color(p.text),
+            widgets::setting_row(
+                p,
+                "Surveillance passive".to_string(),
+                Some("Détecte les jeux sans OpenProcess ni injection.".to_string()),
+                app.snap.watching,
+                Some(|_| Message::ToggleWatch),
+            ),
+            widgets::setting_row(
+                p,
+                "Activer le mode jeu automatiquement".to_string(),
+                Some("Ferme les apps armées et applique les optimisations au lancement d'un jeu.".to_string()),
+                app.snap.config.auto_optimize_on_game_start,
+                Some(|_| Message::SendWorker(WorkerCommand::ToggleAutoOptimizeOnGameStart)),
+            ),
+            widgets::hairline_h(p),
+            button(
+                row![
+                    widgets::icon(widgets::ICON_SHIELD, 14.0, p.text),
+                    text(format!(
+                        "Configurer la whitelist par jeu ({})",
+                        app.snap.config.game_whitelists.len()
+                    ))
+                    .size(12.5),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+            )
+            .height(34)
+            .width(Length::Fill)
+            .on_press(Message::Goto(NavTab::Apps, Some(AppsSubTab::GameWhitelist), None, None))
+            .style(theme::btn_secondary(p)),
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    let top_grid: Element<'a, Message> = if inner_w >= 720.0 {
+        row![look_card, auto_card].spacing(14).width(Length::Fill).into()
+    } else {
+        column![look_card, auto_card].spacing(14).into()
+    };
+
+    let mut excl_chips = row![].spacing(6);
+    if app.snap.config.relaunch_exclusions.is_empty() {
+        excl_chips = excl_chips.push(
+            text("Aucune exclusion de relance.")
+                .size(11.5)
+                .color(p.text_dim),
+        );
+    } else {
+        for ex in &app.snap.config.relaunch_exclusions {
+            let ex_c = ex.clone();
+            excl_chips = excl_chips.push(
+                container(
+                    row![
+                        text(ex.clone()).size(11).color(p.text_dim),
+                        button(widgets::icon(widgets::ICON_X, 10.0, p.text_dim))
+                            .width(16)
+                            .height(16)
+                            .padding(2)
+                            .on_press(Message::SendWorker(WorkerCommand::RemoveRelaunchExclusion(ex_c)))
+                            .style(theme::btn_ghost(p)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 7])
+                .style(move |_| theme::badge(p, Tone::Neutral)),
+            );
+        }
+    }
+    let excl_chips = excl_chips.wrap();
+
+    let relaunch_card = container(
+        column![
+            row![
+                column![
+                    text("Relance automatique à la fin").size(14).color(p.text),
+                    text("Une application qui n'était pas ouverte (aucune fenêtre visible ou minimisée) avant l'optimisation ne sera jamais relancée.")
+                        .size(12)
+                        .color(p.text_dim),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                iced::widget::toggler(app.snap.config.relaunch_all_closed_apps)
+                    .size(20)
+                    .on_toggle(|_| Message::SendWorker(WorkerCommand::ToggleAutoRelaunchAll))
+                    .style(theme::toggler_style(p)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            widgets::hairline_h(p),
+            row![
+                text_input("Ne pas relancer cette application (ex: Discord.exe)", &app.new_relaunch_excl)
+                    .on_input(Message::NewRelaunchExclChanged)
+                    .on_submit(Message::SubmitRelaunchExcl)
+                    .padding([6, 10])
+                    .size(12)
+                    .width(Length::Fill)
+                    .style(theme::text_input_style(p)),
+                small_btn_icon(p, widgets::ICON_PLUS, "Exclure", Some(Message::SubmitRelaunchExcl)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            excl_chips,
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    column![header, top_grid, relaunch_card]
+        .spacing(14)
+        .width(Length::Fill)
+        .into()
+}
+
+// -------- Tiroir Journal --------
+
+fn view_log_drawer<'a>(app: &'a DfwApp, p: Palette, narrow: bool) -> Element<'a, Message> {
+    let preview = app
+        .snap
+        .logs
+        .back()
+        .map(String::as_str)
+        .unwrap_or("Prêt.");
+    let chev = if app.logs_expanded {
+        widgets::ICON_CHEVRON_DOWN
+    } else {
+        widgets::ICON_CHEVRON_UP
+    };
+
+    let mut header_row = row![
+        widgets::icon(chev, 15.0, p.text_dim),
+        text("Journal").size(11.5).color(p.text),
+        widgets::pill_badge(p, app.snap.logs.len().to_string(), Tone::Neutral, false),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if !narrow {
+        header_row = header_row.push(
+            text(preview)
+                .size(11)
+                .font(FONT_MONO)
+                .color(p.text_faint)
+                .wrapping(text::Wrapping::None)
+                .width(Length::Fill),
+        );
+    }
+
+    let header = container(
+        row![
+            button(
+                container(header_row)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fill)
+            .height(34)
+            .padding([0, 4])
+            .on_press(Message::ToggleLogs)
+            .style(theme::btn_ghost(p)),
+            button(
+                container(
+                    row![
+                        widgets::icon(widgets::ICON_COPY, 12.0, p.text_dim),
+                        text("Copier").size(11.5).color(p.text_dim),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .height(26)
+            .padding([0, 9])
+            .on_press(Message::CopyLogs)
+            .style(theme::btn_ghost(p)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .height(34)
+    .padding([0, 12])
+    .width(Length::Fill)
+    .style(move |_| theme::elevated_bar(p));
+
+    if !app.logs_expanded {
+        return header.into();
+    }
+
+    let mut lines = column![].spacing(2).width(Length::Fill);
+    for line in &app.snap.logs {
+        let color = if line.contains("[ERREUR]") || line.contains(" ERR]") {
+            p.danger
+        } else if line.contains("[SECURITE]") || line.contains("[AVERTISSEMENT]") {
+            p.warning
+        } else if line.contains("[RAM]")
+            || line.contains("[DISQUE]")
+            || line.contains("[RÉSEAU]")
+            || line.contains("ACTIF")
+        {
+            p.success
+        } else {
+            p.text_dim
+        };
+        lines = lines.push(text(line.clone()).size(11).font(FONT_MONO).color(color));
+    }
+
+    let body = container(
+        scrollable(container(lines).padding([8, 16]).width(Length::Fill))
+            .height(Length::Fixed(184.0))
+            .width(Length::Fill)
+            .style(theme::scrollable_style(p)),
+    )
+    .width(Length::Fill)
+    .style(move |_| theme::log_body(p));
+
+    column![header, widgets::hairline_h(p), body].into()
+}
+
+pub fn run(opts: GuiOptions) -> Result<(), String> {
+    let (event_tx, event_rx) = mpsc::unbounded();
+    let _ = EVENT_RX.set(Mutex::new(Some(event_rx)));
+
+    let notify_tx = event_tx.clone();
+    let controller = GuiController::spawn(
+        opts.clone(),
+        Box::new(move || {
+            let _ = notify_tx.unbounded_send(AppEvent::StateUpdated);
+        }),
+    );
+
+    let initial_hotkey = controller.snapshot().config.memory_cleaner.enable_hotkey;
+    let tray_tx = event_tx.clone();
+    let Some(tray) = TrayHandle::spawn(opts.config_path.clone(), initial_hotkey, move |ev| {
+        let _ = tray_tx.unbounded_send(AppEvent::Tray(ev));
+    })?
+    else {
+        // Une autre instance est déjà lancée et vient d'être réveillée.
+        return Ok(());
+    };
+
+    let _ = BOOT_CONFIG.set(Mutex::new(Some(BootPayload {
+        opts,
+        controller,
+        tray,
+        event_tx,
+    })));
+
+    iced::daemon(boot, update, view)
+        .title(title)
+        .theme(theme)
+        .subscription(subscription)
+        .default_font(Font::with_name("Segoe UI"))
+        .antialiasing(true)
+        .run()
+        .map_err(|e| format!("Échec d'exécution iced : {e}"))
+}

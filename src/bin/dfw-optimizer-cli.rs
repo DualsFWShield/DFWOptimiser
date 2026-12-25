@@ -376,7 +376,7 @@ fn run_status(config_path: &Path, state_path: &Path) -> Result<(), String> {
 }
 
 fn run_restore(state_path: &Path, verbose: bool) -> Result<(), String> {
-    let restorer = WindowsSystemRestorer;
+    let restorer = WindowsSystemRestorer::default();
     match state::restore_from_state(state_path, &restorer, verbose)? {
         Some(report) => {
             report.print_summary();
@@ -463,7 +463,7 @@ fn run_watch(
     let (config, report) = Config::load_from_path(config_path)?;
     report.print_warnings();
 
-    let restorer = WindowsSystemRestorer;
+    let restorer = WindowsSystemRestorer::default();
     if state_path.exists() {
         if dry_run {
             println!(

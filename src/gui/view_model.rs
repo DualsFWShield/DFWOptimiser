@@ -1,0 +1,602 @@
+//! Modèle de présentation pure-Rust partagé par l'interface native `iced`.
+//!
+//! Centralise les listes dérivées (`protectable_apps`, règles kill/service, jeux détectés),
+//! les filtres/tris, les formatages français et la détection anti-launcher.
+
+use crate::analyzer::AppStopStatus;
+use crate::config::ResourceCategory;
+use crate::detect;
+use crate::gui::controller::UiSnapshot;
+use crate::optimizer;
+use crate::safety;
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavTab {
+    Dashboard,
+    Apps,
+    Cleaning,
+    System,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppsSubTab {
+    Analyze,
+    Kill,
+    Whitelist,
+    GameWhitelist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanSubTab {
+    Ram,
+    Disk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemSubTab {
+    Services,
+    Network,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalyzerFilter {
+    NonEssential,
+    Armed,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalyzerSort {
+    Impact,
+    Ram,
+    Cpu,
+    Gpu,
+    Name,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WlAppFilter {
+    All,
+    Protected,
+    Kill,
+    Running,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskFilter {
+    All,
+    Selected,
+    Results,
+    Windows,
+    Browsers,
+    Apps,
+}
+
+/// Application candidate affichée dans « Whitelist par jeu »
+/// (inclut Overwolf, OverwolfBrowser, Blitz, Medal, RTSS, MSI Afterburner, etc., sans plafond à 12).
+#[derive(Debug, Clone)]
+pub struct ProtectableApp {
+    pub name: String,
+    pub normalized_name: String,
+    pub display_name: String,
+    pub role: String,
+    pub running: bool,
+    pub ram_mb: u64,
+    pub in_kill_list: bool,
+    pub kill_enabled: bool,
+    pub globally_whitelisted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct KillRuleMeta {
+    pub idx: usize,
+    pub name: String,
+    pub normalized_name: String,
+    pub display_name: String,
+    pub app_role: String,
+    pub category: ResourceCategory,
+    pub enabled: bool,
+    pub force_kill: bool,
+    pub will_relaunch: bool,
+    pub relaunch_excluded: bool,
+    pub non_relaunchable: bool,
+    pub denied: bool,
+    pub denied_reason: Option<&'static str>,
+    pub whitelisted: bool,
+    pub note: String,
+    pub running: bool,
+    pub ram_mb: u64,
+    pub vram_mb: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServiceRuleMeta {
+    pub idx: usize,
+    pub name: String,
+    pub enabled: bool,
+    pub denied: bool,
+    pub denied_reason: Option<&'static str>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GameEntry {
+    pub name: String,
+    pub norm: String,
+    pub label: String,
+}
+
+const AVATAR_PALETTE: [[u8; 3]; 10] = [
+    [37, 99, 235],
+    [8, 145, 178],
+    [5, 150, 105],
+    [217, 119, 6],
+    [220, 38, 38],
+    [79, 70, 229],
+    [13, 148, 136],
+    [234, 88, 12],
+    [2, 132, 199],
+    [71, 85, 105],
+];
+
+pub fn prettify_exe(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stem = trimmed
+        .strip_suffix(".exe")
+        .or_else(|| trimmed.strip_suffix(".EXE"))
+        .unwrap_or(trimmed);
+    let mut chars = stem.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => trimmed.to_string(),
+    }
+}
+
+pub fn pretty_game_name(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(stem) = s.strip_suffix(".exe").or_else(|| s.strip_suffix(".EXE")) {
+        s = stem;
+    }
+    for suffix in ["-Win64-Shipping", "-win64-shipping", "_x64", ".x64"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped;
+            break;
+        }
+    }
+    if s.is_empty() {
+        raw.trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+pub fn avatar_letter(name: &str, label: &str) -> String {
+    let src = if !label.trim().is_empty() {
+        label.trim()
+    } else {
+        name.trim()
+    };
+    src.chars()
+        .find(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+pub fn avatar_color_rgb(name: &str) -> [u8; 3] {
+    let norm = safety::normalize_process_name(name);
+    let mut h: u32 = 2_166_136_261;
+    for b in norm.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16_777_619);
+    }
+    AVATAR_PALETTE[(h as usize) % AVATAR_PALETTE.len()]
+}
+
+pub fn format_bytes_fr(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} o")
+    } else if b < MIB {
+        format!("{:.1} Ko", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} Mo", b / MIB)
+    } else {
+        format!("{:.2} Go", b / GIB)
+    }
+}
+
+pub fn format_mb_fr(mb: u64) -> String {
+    if mb >= 1024 {
+        format!("{:.1} Go", mb as f64 / 1024.0)
+    } else {
+        format!("{mb} Mo")
+    }
+}
+
+pub fn format_rate_fr(bps: u64) -> String {
+    if bps == 0 {
+        "0 Ko/s".to_string()
+    } else if bps < 1024 * 1024 {
+        format!("{} Ko/s", (bps / 1024).max(1))
+    } else if bps < 1024 * 1024 * 1024 {
+        format!("{:.1} Mo/s", bps as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} Go/s", bps as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+pub fn is_blocked_launcher_input(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if detect::is_game_launcher_or_non_game(trimmed) {
+        return true;
+    }
+    let norm = safety::normalize_process_name(trimmed);
+    matches!(
+        norm.as_str(),
+        "overwolf" | "overwolfbrowser" | "wallpaper64" | "wallpaper32"
+    )
+}
+
+pub fn build_game_list(snap: &UiSnapshot, draft_games: &[String]) -> Vec<GameEntry> {
+    let mut seen = HashSet::new();
+    let mut list = Vec::new();
+    let mut push_game = |raw: &str| {
+        let trimmed = raw.trim();
+        let norm = safety::normalize_process_name(trimmed);
+        if norm.is_empty() || !seen.insert(norm.clone()) {
+            return;
+        }
+        list.push(GameEntry {
+            name: trimmed.to_string(),
+            norm,
+            label: pretty_game_name(trimmed),
+        });
+    };
+
+    if let Some(ref det) = snap.detected_game_process {
+        push_game(det);
+    }
+    for g in &snap.config.detected_games {
+        push_game(g);
+    }
+    for gw in &snap.config.game_whitelists {
+        push_game(&gw.game);
+    }
+    for dg in draft_games {
+        push_game(dg);
+    }
+    list
+}
+
+/// Construit la liste complète, dédupliquée et sans plafond à 12 des applications
+/// pouvant être protégées dans « Whitelist par jeu ».
+/// IMPORTANT : ne jamais filtrer avec `is_game_launcher_or_non_game` afin de préserver
+/// les overlays et utilitaires (Overwolf, Medal, Blitz, etc.).
+pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
+    let mut map: BTreeMap<String, ProtectableApp> = BTreeMap::new();
+    let global_wl: HashSet<String> = snap
+        .config
+        .whitelist_processes
+        .iter()
+        .map(|s| safety::normalize_process_name(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut upsert = |raw_name: &str,
+                      display: Option<&str>,
+                      role: Option<&str>,
+                      running: bool,
+                      ram_mb: u64,
+                      in_kill: bool,
+                      kill_on: bool| {
+        let trimmed = raw_name.trim();
+        let norm = safety::normalize_process_name(trimmed);
+        if norm.is_empty()
+            || safety::is_windows_internal_process(trimmed)
+            || detect::is_known_game_process(trimmed)
+        {
+            return;
+        }
+        let (friendly_name, friendly_role) = match safety::friendly_app_info(trimmed) {
+            Some((n, r)) => (Some(n), Some(r)),
+            None => (None, None),
+        };
+        let entry = map.entry(norm.clone()).or_insert_with(|| ProtectableApp {
+            name: trimmed.to_string(),
+            normalized_name: norm.clone(),
+            display_name: friendly_name
+                .or(display)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| prettify_exe(trimmed)),
+            role: friendly_role
+                .or(role)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "Application".to_string()),
+            running: false,
+            ram_mb: 0,
+            in_kill_list: false,
+            kill_enabled: false,
+            globally_whitelisted: global_wl.contains(&norm),
+        });
+        if running {
+            entry.running = true;
+            entry.ram_mb = entry.ram_mb.max(ram_mb);
+            if let Some(d) = display {
+                if !d.trim().is_empty() && friendly_name.is_none() {
+                    entry.display_name = d.to_string();
+                }
+            }
+            if let Some(r) = role {
+                if !r.trim().is_empty() && friendly_role.is_none() {
+                    entry.role = r.to_string();
+                }
+            }
+        }
+        if in_kill {
+            entry.in_kill_list = true;
+            if kill_on {
+                entry.kill_enabled = true;
+            }
+        }
+    };
+
+    for rule in &snap.config.kill_processes {
+        if safety::is_process_denied(&rule.name) {
+            continue;
+        }
+        upsert(&rule.name, None, None, false, 0, true, rule.enabled);
+    }
+
+    for gw in &snap.config.game_whitelists {
+        for p in &gw.processes {
+            upsert(p, None, None, false, 0, false, false);
+        }
+    }
+
+    for obs in &snap.config.observed_game_apps {
+        for p in &obs.processes {
+            upsert(p, None, None, false, 0, false, false);
+        }
+    }
+
+    for app in &snap.analyzed_apps {
+        if app.is_windows_internal || matches!(app.status, AppStopStatus::Protected(_)) {
+            continue;
+        }
+        upsert(
+            &app.name,
+            Some(&app.display_name),
+            Some(&app.app_role),
+            true,
+            app.ram_mb,
+            false,
+            false,
+        );
+    }
+
+    let mut list: Vec<ProtectableApp> = map.into_values().collect();
+    list.sort_by(|a, b| {
+        let rank = |x: &ProtectableApp| -> u8 {
+            if x.kill_enabled && x.running {
+                0
+            } else if x.kill_enabled {
+                1
+            } else if x.running && x.in_kill_list {
+                2
+            } else if x.running && !x.role.eq_ignore_ascii_case("Processus fond") {
+                3
+            } else if x.in_kill_list {
+                4
+            } else if x.running {
+                5
+            } else {
+                6
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| b.ram_mb.cmp(&a.ram_mb))
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+    });
+    list
+}
+
+pub fn build_kill_rules_meta(snap: &UiSnapshot) -> Vec<KillRuleMeta> {
+    snap.config
+        .kill_processes
+        .iter()
+        .enumerate()
+        .map(|(idx, rule)| {
+            let norm = safety::normalize_process_name(&rule.name);
+            let denied_reason = safety::denylist_reason_process(&rule.name);
+            let denied = denied_reason.is_some();
+            let whitelisted =
+                safety::is_whitelisted_process(&rule.name, &snap.config.whitelist_processes);
+            let non_relaunchable = safety::is_non_relaunchable_console_or_helper(&rule.name)
+                || safety::is_os_auto_respawn_helper(&rule.name);
+            let relaunch_excluded = optimizer::is_relaunch_excluded(&rule.name, &snap.config);
+            let will_relaunch =
+                !non_relaunchable && optimizer::should_relaunch_rule(rule, &snap.config);
+            let (display_name, app_role) = match safety::friendly_app_info(&rule.name) {
+                Some((n, r)) => (n.to_string(), r.to_string()),
+                None => (prettify_exe(&rule.name), "Application".to_string()),
+            };
+            let live = snap
+                .analyzed_apps
+                .iter()
+                .find(|a| a.normalized_name == norm);
+            KillRuleMeta {
+                idx,
+                name: rule.name.clone(),
+                normalized_name: norm,
+                display_name,
+                app_role,
+                category: rule.category,
+                enabled: rule.enabled,
+                force_kill: rule.force_kill,
+                will_relaunch,
+                relaunch_excluded,
+                non_relaunchable,
+                denied,
+                denied_reason,
+                whitelisted,
+                note: rule.note.clone(),
+                running: live.is_some(),
+                ram_mb: live.map(|a| a.ram_mb).unwrap_or(0),
+                vram_mb: live.map(|a| a.vram_mb).unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+pub fn build_service_rules_meta(snap: &UiSnapshot) -> Vec<ServiceRuleMeta> {
+    snap.config
+        .stop_services
+        .iter()
+        .enumerate()
+        .map(|(idx, rule)| {
+            let denied_reason = safety::denylist_reason_service(&rule.name);
+            ServiceRuleMeta {
+                idx,
+                name: rule.name.clone(),
+                enabled: rule.enabled,
+                denied: denied_reason.is_some(),
+                denied_reason,
+                note: rule.note.clone(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::AnalyzedApp;
+    use crate::config::{Config, GameWhitelist};
+    use crate::metrics::{ActionCounts, SystemMetrics};
+    use crate::state::LifetimeStats;
+
+    fn sample_snapshot(cfg: Config, analyzed_apps: Vec<AnalyzedApp>) -> UiSnapshot {
+        UiSnapshot {
+            elevated: true,
+            watching: true,
+            active: false,
+            optimize_in_progress: false,
+            debounce_state: "idle",
+            detected_game: "League of Legends.exe".to_string(),
+            detected_game_process: Some("League of Legends.exe".to_string()),
+            metrics: SystemMetrics::default(),
+            baseline_ram_used_mb: None,
+            last_counts: ActionCounts::default(),
+            last_power_plan: None,
+            config: cfg,
+            blocked_warnings: Vec::new(),
+            analyzed_apps,
+            last_memory_clean: None,
+            memory_clean_in_progress: false,
+            disk_entries: Vec::new(),
+            disk_version: 1,
+            disk_active_preset: None,
+            disk_loaded: false,
+            disk_busy: false,
+            disk_status: "OK".to_string(),
+            disk_source_summary: String::new(),
+            disk_reclaimable_bytes: 0,
+            disk_last_freed_bytes: None,
+            lifetime_stats: LifetimeStats::default(),
+            net_busy: false,
+            net_active: false,
+            net_status: "OK".to_string(),
+            net_analysis: None,
+            notification_seq: 0,
+            last_notification: None,
+            logs: Default::default(),
+        }
+    }
+
+    #[test]
+    fn protectable_apps_include_overwolf_and_more_than_twelve_entries() {
+        let mut cfg = Config::default();
+        cfg.game_whitelists.push(GameWhitelist {
+            game: "League of Legends.exe".to_string(),
+            processes: vec!["Overwolf.exe".to_string()],
+        });
+
+        let mut analyzed = Vec::new();
+        for i in 0..16 {
+            let name = format!("CustomApp{i}.exe");
+            analyzed.push(AnalyzedApp {
+                name: name.clone(),
+                normalized_name: safety::normalize_process_name(&name),
+                display_name: format!("Custom App {i}"),
+                app_role: "App arrière-plan".to_string(),
+                window_title: None,
+                instance_count: 1,
+                ram_mb: 100 + i as u64,
+                cpu_percent: 0.1,
+                gpu_percent: 0.0,
+                vram_mb: 0,
+                has_visible_window: false,
+                is_windows_internal: false,
+                suggested_category: ResourceCategory::Ram,
+                status: AppStopStatus::BackgroundOther,
+                stoppable: false,
+                impact_score: 100.0 + i as f64,
+            });
+        }
+        analyzed.push(AnalyzedApp {
+            name: "Overwolf.exe".to_string(),
+            normalized_name: "overwolf".to_string(),
+            display_name: "Overwolf".to_string(),
+            app_role: "Overlay jeu".to_string(),
+            window_title: None,
+            instance_count: 2,
+            ram_mb: 240,
+            cpu_percent: 0.5,
+            gpu_percent: 0.0,
+            vram_mb: 20,
+            has_visible_window: false,
+            is_windows_internal: false,
+            suggested_category: ResourceCategory::Ram,
+            status: AppStopStatus::StoppableCandidate,
+            stoppable: true,
+            impact_score: 260.0,
+        });
+
+        let snap = sample_snapshot(cfg, analyzed);
+        let list = build_protectable_apps(&snap);
+        assert!(list.len() > 16, "got {} apps", list.len());
+        assert!(list.iter().any(|p| p.normalized_name == "overwolf"));
+    }
+
+    #[test]
+    fn rejects_launchers_and_deduplicates_game_list() {
+        assert!(is_blocked_launcher_input("steam.exe"));
+        assert!(is_blocked_launcher_input("RiotClientServices.exe"));
+        assert!(is_blocked_launcher_input("EpicGamesLauncher.exe"));
+        assert!(is_blocked_launcher_input("Overwolf.exe"));
+        assert!(!is_blocked_launcher_input("cs2.exe"));
+        assert!(!is_blocked_launcher_input("VALORANT-Win64-Shipping.exe"));
+
+        let mut cfg = Config::default();
+        cfg.detected_games = vec!["league of legends.exe".to_string(), "cs2.exe".to_string()];
+        let snap = sample_snapshot(cfg, Vec::new());
+        let games = build_game_list(&snap, &["CS2.exe".to_string(), "eldenring.exe".to_string()]);
+        assert_eq!(games.len(), 3);
+        assert_eq!(games[0].label, "League of Legends");
+        assert_eq!(games[1].label, "cs2");
+        assert_eq!(games[2].label, "eldenring");
+    }
+}

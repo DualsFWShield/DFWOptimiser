@@ -1,0 +1,655 @@
+//! Hôte Win32 léger en arrière-plan pour la zone de notification (System Tray),
+//! le raccourci global `Ctrl+Shift+M`, l'instance unique, DWM Dark Mode et `WM_ENDSESSION`.
+//!
+//! Tourne sur un thread Win32 dédié avec une fenêtre cachée régulière (`WS_OVERLAPPED`,
+//! non-`HWND_MESSAGE`) afin de recevoir `TaskbarCreated` et les événements de fin de session.
+
+use crate::gui::icon;
+use crate::win_utils::to_wide_null;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+};
+use windows_sys::Win32::UI::Shell::{
+    SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO,
+    NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, GetWindowLongPtrW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WNDCLASSEXW, WS_OVERLAPPED,
+};
+
+const TRAY_WINDOW_CLASS: &str = "DFWOptimizerTrayClass";
+const APP_USER_MODEL_ID: &str = "DualsFWShield.DFWOptimizer.3";
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\dfw-optimizer-gui-instance";
+
+const WM_APP_TRAY: u32 = WM_APP + 10;
+const WM_APP_UPDATE: u32 = WM_APP + 11;
+const WM_APP_BALLOON: u32 = WM_APP + 12;
+const WM_APP_QUIT_THREAD: u32 = WM_APP + 13;
+const WM_APP_WAKE_EXISTING: u32 = WM_APP + 14;
+
+const TRAY_ICON_ID: u32 = 1;
+const MENU_OPEN: usize = 1001;
+const MENU_ACTIVATE: usize = 1002;
+const MENU_RESTORE: usize = 1003;
+const MENU_CLEAN_RAM: usize = 1007;
+const MENU_WATCH: usize = 1004;
+const MENU_CONFIG: usize = 1005;
+const MENU_QUIT: usize = 1006;
+
+const HOTKEY_CLEAN_RAM_ID: i32 = 1;
+const VK_M: u32 = 0x4D;
+
+#[derive(Debug, Clone)]
+pub enum TrayEvent {
+    ShowWindow,
+    ActivateNow,
+    RestoreNow,
+    CleanMemory(String),
+    ToggleWatching,
+    OpenConfig,
+    Quit,
+}
+
+#[derive(Debug, Clone)]
+struct TraySnapshot {
+    active: bool,
+    watching: bool,
+    detected_game: String,
+    hotkey_enabled: bool,
+}
+
+struct TrayShared {
+    snapshot: TraySnapshot,
+    pending_balloon: Option<(String, String)>,
+}
+
+struct TrayWndState {
+    hwnd: HWND,
+    msg_taskbar_created: u32,
+    icon_idle: HICON,
+    icon_active: HICON,
+    active_state: bool,
+    hotkey_registered: bool,
+    config_path: PathBuf,
+    shared: Arc<Mutex<TrayShared>>,
+    callback: Arc<dyn Fn(TrayEvent) + Send + Sync + 'static>,
+}
+
+impl TrayWndState {
+    fn add_icon(&self) {
+        let icon = if self.active_state {
+            self.icon_active
+        } else {
+            self.icon_idle
+        };
+        let tip = to_wide_null("DFWOptimizer — Surveillance passive");
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = TRAY_ICON_ID;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_APP_TRAY;
+        nid.hIcon = icon;
+        let len = (nid.szTip.len() - 1).min(tip.len());
+        nid.szTip[..len].copy_from_slice(&tip[..len]);
+        unsafe {
+            Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+    }
+
+    fn apply_update(&mut self) {
+        let snap = self.shared.lock().unwrap().snapshot.clone();
+        self.active_state = snap.active;
+        let icon = if snap.active {
+            self.icon_active
+        } else {
+            self.icon_idle
+        };
+        let status = if snap.active {
+            "Mode Jeu ACTIF"
+        } else if snap.watching {
+            "Surveillance active"
+        } else {
+            "En pause"
+        };
+        let tip = format!("DFWOptimizer — {status} ({})", snap.detected_game);
+        let tip_wide = to_wide_null(&tip);
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = TRAY_ICON_ID;
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        nid.hIcon = icon;
+        let len = (nid.szTip.len() - 1).min(tip_wide.len());
+        nid.szTip[..len].copy_from_slice(&tip_wide[..len]);
+        unsafe {
+            if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.uCallbackMessage = WM_APP_TRAY;
+                Shell_NotifyIconW(NIM_ADD, &nid);
+            }
+        }
+        self.sync_hotkey(snap.hotkey_enabled);
+    }
+
+    fn sync_hotkey(&mut self, enabled: bool) {
+        if enabled && !self.hotkey_registered {
+            let ok = unsafe {
+                RegisterHotKey(
+                    self.hwnd,
+                    HOTKEY_CLEAN_RAM_ID,
+                    MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                    VK_M,
+                )
+            };
+            self.hotkey_registered = ok != 0;
+        } else if !enabled && self.hotkey_registered {
+            unsafe {
+                UnregisterHotKey(self.hwnd, HOTKEY_CLEAN_RAM_ID);
+            }
+            self.hotkey_registered = false;
+        }
+    }
+
+    fn show_balloon(&self) {
+        let Some((title, body)) = self.shared.lock().unwrap().pending_balloon.take() else {
+            return;
+        };
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = TRAY_ICON_ID;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO;
+        let tw = to_wide_null(&title);
+        let t_len = (nid.szInfoTitle.len() - 1).min(tw.len());
+        nid.szInfoTitle[..t_len].copy_from_slice(&tw[..t_len]);
+        let bw = to_wide_null(&body);
+        let b_len = (nid.szInfo.len() - 1).min(bw.len());
+        nid.szInfo[..b_len].copy_from_slice(&bw[..b_len]);
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn show_menu(&self) {
+        let watching = self.shared.lock().unwrap().snapshot.watching;
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            let open_lbl = to_wide_null("Ouvrir DFWOptimizer");
+            let act_lbl = to_wide_null("Activer le mode jeu");
+            let res_lbl = to_wide_null("Restaurer");
+            let clean_lbl = to_wide_null("Nettoyer la RAM maintenant");
+            let watch_lbl = to_wide_null("Surveillance auto");
+            let cfg_lbl = to_wide_null("Ouvrir config.json");
+            let quit_lbl = to_wide_null("Quitter (et restaurer)");
+
+            AppendMenuW(menu, MF_STRING, MENU_OPEN, open_lbl.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, MENU_ACTIVATE, act_lbl.as_ptr());
+            AppendMenuW(menu, MF_STRING, MENU_RESTORE, res_lbl.as_ptr());
+            AppendMenuW(menu, MF_STRING, MENU_CLEAN_RAM, clean_lbl.as_ptr());
+            let wf = if watching {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            AppendMenuW(menu, wf, MENU_WATCH, watch_lbl.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, MENU_CONFIG, cfg_lbl.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, MENU_QUIT, quit_lbl.as_ptr());
+
+            let mut pt = POINT { x: 0, y: 0 };
+            windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+            SetForegroundWindow(self.hwnd);
+            TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                null(),
+            );
+            PostMessageW(self.hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+        }
+    }
+
+    fn remove_icon(&self) {
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = TRAY_ICON_ID;
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+}
+
+impl Drop for TrayWndState {
+    fn drop(&mut self) {
+        if self.hotkey_registered {
+            unsafe { UnregisterHotKey(self.hwnd, HOTKEY_CLEAN_RAM_ID) };
+            self.hotkey_registered = false;
+        }
+        self.remove_icon();
+        if !self.icon_idle.is_null() {
+            unsafe { DestroyIcon(self.icon_idle) };
+        }
+        if !self.icon_active.is_null() {
+            unsafe { DestroyIcon(self.icon_active) };
+        }
+    }
+}
+
+unsafe fn tray_state<'a>(hwnd: HWND) -> Option<&'a mut TrayWndState> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWndState;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(&mut *ptr)
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if let Some(state) = tray_state(hwnd) {
+        if state.msg_taskbar_created != 0 && msg == state.msg_taskbar_created {
+            state.add_icon();
+            return 0;
+        }
+    }
+
+    match msg {
+        WM_APP_UPDATE => {
+            if let Some(state) = tray_state(hwnd) {
+                state.apply_update();
+            }
+            0
+        }
+        WM_APP_BALLOON => {
+            if let Some(state) = tray_state(hwnd) {
+                state.show_balloon();
+            }
+            0
+        }
+        WM_APP_WAKE_EXISTING => {
+            if let Some(state) = tray_state(hwnd) {
+                (state.callback)(TrayEvent::ShowWindow);
+            }
+            0
+        }
+        WM_APP_QUIT_THREAD => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_HOTKEY => {
+            if wparam as i32 == HOTKEY_CLEAN_RAM_ID {
+                if let Some(state) = tray_state(hwnd) {
+                    (state.callback)(TrayEvent::CleanMemory("raccourci Ctrl+Shift+M".to_string()));
+                }
+            }
+            0
+        }
+        WM_APP_TRAY => {
+            let ev = (lparam & 0xFFFF) as u32;
+            if let Some(state) = tray_state(hwnd) {
+                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                    (state.callback)(TrayEvent::ShowWindow);
+                } else if ev == WM_MBUTTONUP {
+                    (state.callback)(TrayEvent::CleanMemory("clic molette tray".to_string()));
+                } else if ev == WM_RBUTTONUP {
+                    state.show_menu();
+                }
+            }
+            0
+        }
+        WM_COMMAND => {
+            if let Some(state) = tray_state(hwnd) {
+                match wparam & 0xFFFF {
+                    MENU_OPEN => (state.callback)(TrayEvent::ShowWindow),
+                    MENU_ACTIVATE => (state.callback)(TrayEvent::ActivateNow),
+                    MENU_RESTORE => (state.callback)(TrayEvent::RestoreNow),
+                    MENU_CLEAN_RAM => (state.callback)(TrayEvent::CleanMemory("menu tray".to_string())),
+                    MENU_WATCH => (state.callback)(TrayEvent::ToggleWatching),
+                    MENU_CONFIG => {
+                        open_config_file(&state.config_path);
+                        (state.callback)(TrayEvent::OpenConfig);
+                    }
+                    MENU_QUIT => (state.callback)(TrayEvent::Quit),
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                if let Some(state) = tray_state(hwnd) {
+                    (state.callback)(TrayEvent::Quit);
+                }
+            }
+            0
+        }
+        WM_DESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWndState;
+            if !ptr.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Handle thread-safe vers la fenêtre de notification Win32.
+pub struct TrayHandle {
+    hwnd_raw: usize,
+    shared: Arc<Mutex<TrayShared>>,
+    thread: Option<JoinHandle<()>>,
+    mutex_raw: usize,
+}
+
+impl TrayHandle {
+    /// Initialise le processus (DPI, AppUserModelID, instance unique) et démarre le thread tray.
+    /// Retourne `Ok(None)` si une autre instance est déjà active (elle a été réveillée).
+    pub fn spawn(
+        config_path: PathBuf,
+        initial_hotkey: bool,
+        callback: impl Fn(TrayEvent) + Send + Sync + 'static,
+    ) -> Result<Option<Self>, String> {
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let app_id = to_wide_null(APP_USER_MODEL_ID);
+            let _ = SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
+
+            let mutex_name = to_wide_null(SINGLE_INSTANCE_MUTEX);
+            let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let cls = to_wide_null(TRAY_WINDOW_CLASS);
+                let existing = FindWindowW(cls.as_ptr(), null());
+                if !existing.is_null() {
+                    PostMessageW(existing, WM_APP_WAKE_EXISTING, 0, 0);
+                }
+                if !mutex.is_null() {
+                    CloseHandle(mutex);
+                }
+                return Ok(None);
+            }
+
+            let shared = Arc::new(Mutex::new(TrayShared {
+                snapshot: TraySnapshot {
+                    active: false,
+                    watching: true,
+                    detected_game: "Aucun jeu détecté".to_string(),
+                    hotkey_enabled: initial_hotkey,
+                },
+                pending_balloon: None,
+            }));
+            let shared_thread = Arc::clone(&shared);
+            let cb_arc: Arc<dyn Fn(TrayEvent) + Send + Sync + 'static> = Arc::from(callback);
+            let (ready_tx, ready_rx) = mpsc::channel::<Result<usize, String>>();
+
+            let handle = thread::Builder::new()
+                .name("dfw-optimizer-tray".to_string())
+                .spawn(move || {
+                    let hinstance = GetModuleHandleW(null());
+                    let cls = to_wide_null(TRAY_WINDOW_CLASS);
+                    let wc = WNDCLASSEXW {
+                        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                        style: 0,
+                        lpfnWndProc: Some(tray_wnd_proc),
+                        cbClsExtra: 0,
+                        cbWndExtra: 0,
+                        hInstance: hinstance,
+                        hIcon: null_mut(),
+                        hCursor: null_mut(),
+                        hbrBackground: null_mut(),
+                        lpszMenuName: null(),
+                        lpszClassName: cls.as_ptr(),
+                        hIconSm: null_mut(),
+                    };
+                    RegisterClassExW(&wc);
+
+                    let title = to_wide_null("DFWOptimizerTray");
+                    let hwnd = CreateWindowExW(
+                        0,
+                        cls.as_ptr(),
+                        title.as_ptr(),
+                        WS_OVERLAPPED,
+                        0,
+                        0,
+                        0,
+                        0,
+                        null_mut(),
+                        null_mut(),
+                        hinstance,
+                        null(),
+                    );
+                    if hwnd.is_null() {
+                        let _ = ready_tx.send(Err("Impossible de créer la fenêtre tray Win32.".to_string()));
+                        return;
+                    }
+
+                    let dpi = GetDpiForSystem().max(96);
+                    let sm_size = GetSystemMetricsForDpi(SM_CXSMICON, dpi)
+                        .max(GetSystemMetricsForDpi(SM_CYSMICON, dpi))
+                        .max(20);
+                    let icon_idle = icon::create_hicon(sm_size, false);
+                    let icon_active = icon::create_hicon(sm_size, true);
+                    let msg_taskbar_created =
+                        RegisterWindowMessageW(to_wide_null("TaskbarCreated").as_ptr());
+
+                    let mut st = Box::new(TrayWndState {
+                        hwnd,
+                        msg_taskbar_created,
+                        icon_idle,
+                        icon_active,
+                        active_state: false,
+                        hotkey_registered: false,
+                        config_path,
+                        shared: shared_thread,
+                        callback: cb_arc,
+                    });
+                    st.add_icon();
+                    st.sync_hotkey(initial_hotkey);
+
+                    let raw_ptr = Box::into_raw(st);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
+                    let _ = ready_tx.send(Ok(hwnd as usize));
+
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                })
+                .map_err(|e| format!("Impossible de démarrer le thread tray : {e}"))?;
+
+            let hwnd_raw = match ready_rx.recv() {
+                Ok(Ok(h)) => h,
+                Ok(Err(e)) => {
+                    if !mutex.is_null() {
+                        CloseHandle(mutex);
+                    }
+                    let _ = handle.join();
+                    return Err(e);
+                }
+                Err(_) => {
+                    if !mutex.is_null() {
+                        CloseHandle(mutex);
+                    }
+                    let _ = handle.join();
+                    return Err("Le thread tray s'est arrêté prématurément.".to_string());
+                }
+            };
+
+            Ok(Some(Self {
+                hwnd_raw,
+                shared,
+                thread: Some(handle),
+                mutex_raw: mutex as usize,
+            }))
+        }
+    }
+
+    pub fn update(&self, active: bool, watching: bool, detected_game: &str, hotkey_enabled: bool) {
+        {
+            let mut guard = self.shared.lock().unwrap();
+            guard.snapshot.active = active;
+            guard.snapshot.watching = watching;
+            guard.snapshot.detected_game = detected_game.to_string();
+            guard.snapshot.hotkey_enabled = hotkey_enabled;
+        }
+        unsafe {
+            PostMessageW(self.hwnd_raw as HWND, WM_APP_UPDATE, 0, 0);
+        }
+    }
+
+    pub fn show_balloon(&self, title: &str, body: &str) {
+        {
+            let mut guard = self.shared.lock().unwrap();
+            guard.pending_balloon = Some((title.to_string(), body.to_string()));
+        }
+        unsafe {
+            PostMessageW(self.hwnd_raw as HWND, WM_APP_BALLOON, 0, 0);
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.hwnd_raw != 0 {
+            unsafe {
+                PostMessageW(self.hwnd_raw as HWND, WM_APP_QUIT_THREAD, 0, 0);
+            }
+            self.hwnd_raw = 0;
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        if self.mutex_raw != 0 {
+            unsafe {
+                CloseHandle(self.mutex_raw as HANDLE);
+            }
+            self.mutex_raw = 0;
+        }
+    }
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Synchronise la barre de titre Windows (DWM) avec le thème sombre/clair.
+pub fn apply_dwm_dark_mode(hwnd_raw: u64, dark: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+    let dark_val: i32 = if dark { 1 } else { 0 };
+    // COLORREF = 0x00BBGGRR assorti à bg_elevated (#0F141E / #FFFFFF) et text (#F1F5F9 / #0F172A)
+    let caption_color: u32 = if dark { 0x001E_140F } else { 0x00FF_FFFF };
+    let text_color: u32 = if dark { 0x00F9_F5F1 } else { 0x002A_170F };
+    unsafe {
+        let hwnd = hwnd_raw as HWND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark_val as *const i32).cast::<c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_color as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text_color as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub fn open_config_file(path: &Path) {
+    let op = to_wide_null("open");
+    let file = to_wide_null(&path.display().to_string());
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOW,
+        );
+    }
+}
+
+pub fn relaunch_elevated() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let op = to_wide_null("runas");
+    let file = to_wide_null(&exe.display().to_string());
+    let res = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOW,
+        )
+    };
+    (res as isize) > 32
+}

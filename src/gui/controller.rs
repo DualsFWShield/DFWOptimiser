@@ -61,6 +61,7 @@ pub enum WorkerCommand {
         game: String,
         process: String,
     },
+    RemoveDetectedGame(String),
     ToggleService(usize),
     TogglePowerPlan,
     CleanMemoryNow(String),
@@ -149,6 +150,8 @@ pub struct UiSnapshot {
     pub last_memory_clean: Option<MemoryCleanReport>,
     pub memory_clean_in_progress: bool,
     pub disk_entries: Vec<DiskEntryView>,
+    /// Incrémenté à chaque modification de `disk_entries` pour limiter la taille des payloads IPC.
+    pub disk_version: u64,
     /// Préréglage dont la sélection courante correspond exactement (None = personnalisée).
     pub disk_active_preset: Option<disk_cleaner::DiskCleanPreset>,
     pub disk_loaded: bool,
@@ -187,6 +190,7 @@ impl UiSnapshot {
             last_memory_clean: None,
             memory_clean_in_progress: false,
             disk_entries: Vec::new(),
+            disk_version: 0,
             disk_active_preset: None,
             disk_loaded: false,
             disk_busy: false,
@@ -573,6 +577,11 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             if proc_trimmed.is_empty() {
                 return Err("Nom d'application vide.".to_string());
             }
+            if detect::is_game_launcher_or_non_game(game_trimmed) {
+                return Err(format!(
+                    "'{game_trimmed}' est un launcher ou outil, pas un jeu. Ajoutez le processus du jeu réel (ex: League of Legends.exe, VALORANT-Win64-Shipping.exe)."
+                ));
+            }
             let game_norm = safety::normalize_process_name(game_trimmed);
             let proc_norm = safety::normalize_process_name(proc_trimmed);
             let entry = match cfg
@@ -622,6 +631,24 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                 Ok(Some(format!(
                     "'{}' retiré de la whitelist de '{}'.",
                     process.trim(),
+                    game.trim()
+                )))
+            } else {
+                Ok(None)
+            }
+        }
+        WorkerCommand::RemoveDetectedGame(game) => {
+            let game_norm = safety::normalize_process_name(game);
+            let before_games = cfg.detected_games.len();
+            cfg.detected_games
+                .retain(|g| safety::normalize_process_name(g) != game_norm);
+            let before_obs = cfg.observed_game_apps.len();
+            cfg.observed_game_apps
+                .retain(|e| safety::normalize_process_name(&e.game) != game_norm);
+            if cfg.detected_games.len() != before_games || cfg.observed_game_apps.len() != before_obs
+            {
+                Ok(Some(format!(
+                    "Jeu '{}' retiré de l'historique de détection.",
                     game.trim()
                 )))
             } else {
@@ -1108,12 +1135,28 @@ fn run_activation_with(
 
 /// « Activer le mode jeu » : ferme les apps armées et applique toutes les optimisations
 /// (services, alimentation, RAM, VRAM, réseau avec runtime) SANS nettoyer le disque.
+fn has_active_network_options(net: &network::NetworkConfig) -> bool {
+    net.routing_mode != NetworkRoutingMode::Off
+        || net.dns_preset != DnsPreset::System
+        || net.disable_nagle
+        || net.disable_network_throttling
+        || net.qos_dscp_games
+        || net.disable_nic_power_saving
+        || net.disable_lso_ipv4
+        || net.disable_wlan_autoconfig
+        || net.optimize_mtu
+        || net.relay.enabled
+}
+
+/// « Activer le mode jeu » : ferme les apps armées et applique toutes les optimisations
+/// (services, alimentation, RAM, VRAM, et réseau selon le déclencheur) SANS nettoyer le disque.
 fn run_game_mode(
     cfg: &Config,
     state_path: &Path,
     stats_path: &Path,
     net_runtime: &Arc<Mutex<NetworkRuntime>>,
     reason: &str,
+    auto_trigger: bool,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &Arc<dyn Fn() + Send + Sync + 'static>,
 ) {
@@ -1132,18 +1175,31 @@ fn run_game_mode(
         notify.as_ref(),
     );
 
-    spawn_network_apply(
-        cfg.clone(),
-        state_path.to_path_buf(),
-        Arc::clone(net_runtime),
-        Arc::clone(shared),
-        Arc::clone(notify),
-    );
+    let should_apply_net = if auto_trigger {
+        cfg.network.optimize_on_game_start
+    } else {
+        has_active_network_options(&cfg.network)
+    };
+    if should_apply_net {
+        spawn_network_apply(
+            cfg.clone(),
+            state_path.to_path_buf(),
+            Arc::clone(net_runtime),
+            Arc::clone(shared),
+            Arc::clone(notify),
+        );
+    }
 
     update_and_notify(shared, notify.as_ref(), |s| {
-        s.push_log(
-            "[MODE JEU] Fermeture des apps + services, alimentation, RAM, VRAM et réseau (disque non nettoyé).",
-        );
+        if should_apply_net {
+            s.push_log(
+                "[MODE JEU] Fermeture des apps + services, alimentation, RAM, VRAM et réseau (disque non nettoyé).",
+            );
+        } else {
+            s.push_log(
+                "[MODE JEU] Fermeture des apps + services, alimentation, RAM et VRAM (réseau inchangé, disque non nettoyé).",
+            );
+        }
     });
 }
 
@@ -1187,11 +1243,12 @@ fn run_optimize_system(
 
 fn run_restore(
     state_path: &Path,
+    cfg: &Config,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &(dyn Fn() + Send + 'static),
     label: &str,
 ) {
-    let restorer = WindowsSystemRestorer;
+    let restorer = WindowsSystemRestorer::new_from_config(cfg);
     match state::restore_from_state(state_path, &restorer, false) {
         Ok(Some(report)) => {
             let summary = report.format_summary();
@@ -1302,6 +1359,7 @@ fn spawn_disk_load(
             {
                 let mut s = shared.lock().unwrap();
                 s.disk_entries = views;
+                s.disk_version = s.disk_version.wrapping_add(1);
                 s.disk_active_preset = active_preset;
                 s.disk_loaded = true;
                 s.disk_busy = false;
@@ -1394,6 +1452,7 @@ fn spawn_disk_scan(
             {
                 let mut s = shared.lock().unwrap();
                 s.disk_entries = views;
+                s.disk_version = s.disk_version.wrapping_add(1);
                 s.disk_active_preset = active_preset;
                 s.disk_busy = false;
                 s.disk_reclaimable_bytes = total_bytes;
@@ -1542,6 +1601,7 @@ fn spawn_disk_clean(
             {
                 let mut s = shared.lock().unwrap();
                 s.disk_entries = views;
+                s.disk_version = s.disk_version.wrapping_add(1);
                 s.disk_active_preset = active_preset;
                 s.disk_busy = false;
                 s.disk_reclaimable_bytes = remaining_bytes;
@@ -1736,7 +1796,10 @@ fn worker_loop(
     let mut last_ping_at: Option<Instant> = None;
     let mut analyzer = ProcessAnalyzer::new();
     let mut active_config = match ensure_and_load_config(&opts.config_path) {
-        Ok((cfg, report)) => {
+        Ok((mut cfg, report)) => {
+            if cfg.sanitize_detected_games() {
+                let _ = cfg.save_to_path(&opts.config_path);
+            }
             let warnings = warnings_from_report(&report);
             update_and_notify(&shared, notify.as_ref(), |s| {
                 s.config = cfg.clone();
@@ -1773,7 +1836,7 @@ fn worker_loop(
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.push_log("state.json orphelin détecté : restauration automatique...");
         });
-        run_restore(&opts.state_path, &shared, notify.as_ref(), "Récupération");
+        run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Récupération");
     } else {
         let mut initial_metrics = metrics::capture_metrics();
         initial_metrics.net =
@@ -1788,6 +1851,7 @@ fn worker_loop(
 
     let mut watching = true;
     let mut manual_active = false;
+    let mut auto_session_active = false;
     let mut debounce = DebounceMachine::new(
         active_config.start_delay_secs,
         active_config.stop_grace_secs,
@@ -1807,8 +1871,8 @@ fn worker_loop(
                     if let Ok(mut rt) = net_runtime.lock() {
                         rt.stop_all();
                     }
-                    if manual_active || debounce.is_active() || opts.state_path.exists() {
-                        run_restore(&opts.state_path, &shared, notify.as_ref(), "Fermeture");
+                    if manual_active || auto_session_active || debounce.is_active() || opts.state_path.exists() {
+                        run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Fermeture");
                     }
                     break;
                 }
@@ -1897,6 +1961,7 @@ fn worker_loop(
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.config = active_config.clone();
                             s.disk_entries = views;
+                            s.disk_version = s.disk_version.wrapping_add(1);
                             s.disk_active_preset = active_preset;
                             s.disk_reclaimable_bytes = total;
                             s.push_log(format!(
@@ -1927,6 +1992,7 @@ fn worker_loop(
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.config = active_config.clone();
                             s.disk_entries = views;
+                            s.disk_version = s.disk_version.wrapping_add(1);
                             s.disk_active_preset = active_preset;
                             s.disk_reclaimable_bytes = total;
                             s.push_log(format!(
@@ -1953,6 +2019,7 @@ fn worker_loop(
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.config = active_config.clone();
                         s.disk_entries = views;
+                        s.disk_version = s.disk_version.wrapping_add(1);
                         s.disk_active_preset = active_preset;
                         s.disk_reclaimable_bytes = total;
                         s.push_log("[DISQUE] Toutes les règles disque décochées.");
@@ -1987,10 +2054,12 @@ fn worker_loop(
                         &stats_path,
                         &net_runtime,
                         "mode jeu manuel (GUI)",
+                        false,
                         &shared,
                         &notify,
                     );
                     manual_active = true;
+                    auto_session_active = false;
                     let refreshed = analyzer.sample(&active_config);
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.analyzed_apps = refreshed;
@@ -2024,8 +2093,9 @@ fn worker_loop(
                     if let Ok(mut rt) = net_runtime.lock() {
                         rt.stop_all();
                     }
-                    run_restore(&opts.state_path, &shared, notify.as_ref(), "Restauration");
+                    run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Restauration");
                     manual_active = false;
+                    auto_session_active = false;
                     debounce = DebounceMachine::new(
                         active_config.start_delay_secs,
                         active_config.stop_grace_secs,
@@ -2074,6 +2144,7 @@ fn worker_loop(
                 | WorkerCommand::RemoveFromWhitelist { .. }
                 | WorkerCommand::AddGameWhitelist { .. }
                 | WorkerCommand::RemoveGameWhitelist { .. }
+                | WorkerCommand::RemoveDetectedGame(_)
                 | WorkerCommand::ToggleService(_)
                 | WorkerCommand::TogglePowerPlan
                 | WorkerCommand::ToggleMemoryArea(_)
@@ -2214,10 +2285,13 @@ fn worker_loop(
                                     &stats_path,
                                     &net_runtime,
                                     &reason,
+                                    true,
                                     &shared,
                                     &notify,
                                 );
+                                auto_session_active = true;
                             } else {
+                                auto_session_active = false;
                                 update_and_notify(&shared, notify.as_ref(), |s| {
                                     s.push_log(format!(
                                         "Jeu détecté ({reason}) : mode jeu automatique désactivé dans Paramètres."
@@ -2227,22 +2301,26 @@ fn worker_loop(
                         }
                         DebounceAction::Deactivate(sig) => {
                             last_cleaned_game_key = None;
-                            if let Ok(mut rt) = net_runtime.lock() {
-                                rt.stop_all();
+                            if auto_session_active {
+                                auto_session_active = false;
+                                if let Ok(mut rt) = net_runtime.lock() {
+                                    rt.stop_all();
+                                }
+                                update_and_notify(&shared, notify.as_ref(), |s| {
+                                    s.net_active = false;
+                                    s.push_log(format!(
+                                        "Jeu fermé ({}) : restauration automatique...",
+                                        sig.describe()
+                                    ));
+                                });
+                                run_restore(
+                                    &opts.state_path,
+                                    &active_config,
+                                    &shared,
+                                    notify.as_ref(),
+                                    "Fin de session",
+                                );
                             }
-                            update_and_notify(&shared, notify.as_ref(), |s| {
-                                s.net_active = false;
-                                s.push_log(format!(
-                                    "Jeu fermé ({}) : restauration automatique...",
-                                    sig.describe()
-                                ));
-                            });
-                            run_restore(
-                                &opts.state_path,
-                                &shared,
-                                notify.as_ref(),
-                                "Fin de session",
-                            );
                         }
                     }
                 }
@@ -2333,12 +2411,13 @@ fn worker_loop(
                     }
                     let observed: Vec<String> = live_apps
                         .iter()
-                        .filter(|a| a.stoppable)
+                        .filter(|a| !a.is_windows_internal)
+                        .filter(|a| !matches!(a.status, crate::analyzer::AppStopStatus::Protected(_)))
                         .filter(|a| {
                             a.normalized_name != safety::normalize_process_name(game_name)
                                 && !detect::is_known_game_process(&a.name)
                         })
-                        .take(12)
+                        .take(64)
                         .map(|a| a.name.clone())
                         .collect();
                     if active_config.record_observed_apps(game_name, &observed) {
@@ -2743,5 +2822,39 @@ mod tests {
         assert_eq!(snap.logs.len(), MAX_LOG_LINES);
         assert!(snap.logs.front().unwrap().contains("ligne 15"));
         assert!(snap.formatted_logs_crlf().contains("\r\n"));
+    }
+
+    #[test]
+    fn rejects_launcher_as_game_whitelist_target() {
+        let mut cfg = Config::default();
+        assert!(apply_config_command(
+            &mut cfg,
+            &WorkerCommand::AddGameWhitelist {
+                game: "steam.exe".to_string(),
+                process: "Overwolf.exe".to_string(),
+            },
+        )
+        .is_err());
+        assert!(apply_config_command(
+            &mut cfg,
+            &WorkerCommand::AddGameWhitelist {
+                game: "RiotClientUx.exe".to_string(),
+                process: "Medal.exe".to_string(),
+            },
+        )
+        .is_err());
+        assert!(cfg.game_whitelists.is_empty());
+
+        // Par contre, protéger Overwolf ou Steam pour un vrai jeu fonctionne parfaitement
+        assert!(apply_config_command(
+            &mut cfg,
+            &WorkerCommand::AddGameWhitelist {
+                game: "League of Legends.exe".to_string(),
+                process: "Overwolf.exe".to_string(),
+            },
+        )
+        .is_ok());
+        assert_eq!(cfg.game_whitelists.len(), 1);
+        assert_eq!(cfg.game_whitelists[0].processes, vec!["Overwolf.exe".to_string()]);
     }
 }

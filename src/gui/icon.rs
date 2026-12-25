@@ -2,8 +2,7 @@
 //!
 //! Fournit :
 //! - un rendu vectoriel 4x4 MSAA en pixels BGRA **bottom-up** pour les icônes Win32 / tray ;
-//! - l'encodage DIB 32 bits (`biHeight = size * 2`) et `.ico` multi-résolutions ;
-//! - un helper vectoriel `paint_logo_peak` pour dessiner le même logo dans `peak-rust`.
+//! - l'encodage DIB 32 bits (`biHeight = size * 2`) et `.ico` multi-résolutions.
 
 /// Sommets normalisés [0..256] de l'armature hexagonale ouverte (portail à -30°).
 pub const FRAME_POLY: [(f32, f32); 14] = [
@@ -190,51 +189,24 @@ pub fn render_logo_bgra(size: u32, active: bool) -> Vec<u8> {
     out
 }
 
-/// Dessine le même logo vectoriel directement dans `peak-rust` à l'intérieur de `rect`.
-pub fn paint_logo_peak(ui: &mut peak_rust::Ui<'_>, rect: peak_rust::geom::Rect, active: bool) {
-    use peak_rust::prelude::*;
-    use peak_rust::render::Shape;
-
-    let side = rect.w.min(rect.h);
-    let ox = rect.x + (rect.w - side) * 0.5;
-    let oy = rect.y + (rect.h - side) * 0.5;
-    let k = side / 256.0;
-    let tile = Rect::new(ox + 12.0 * k, oy + 12.0 * k, 232.0 * k, 232.0 * k);
-    let radius = 56.0 * k;
-
-    let (c_lo, c_mid, c_hi, rim) = if active {
-        (
-            Color::hex(0x16A34A),
-            Color::hex(0x22C55E),
-            Color::hex(0x4ADE80),
-            Color::hex(0x4ADE80).alpha(0.42),
-        )
-    } else {
-        (
-            Color::hex(0x2563EB),
-            Color::hex(0x0EA5E9),
-            Color::hex(0x38BDF8),
-            Color::hex(0x38BDF8).alpha(0.36),
-        )
-    };
-
-    ui.fill(
-        tile,
-        radius,
-        Paint::vertical(Color::hex(0x121826), Color::hex(0x070A12)),
-    );
-    let stroke_w = (3.2_f32 * k).max(1.0);
-    ui.stroke(tile, radius, stroke_w, rim);
-
-    let map = |&(x, y): &(f32, f32)| vec2(ox + x * k, oy + y * k);
-    ui.push(Shape::Polygon {
-        points: FRAME_POLY.iter().map(map).collect(),
-        paint: Paint::diagonal(c_lo, c_mid, c_hi),
-    });
-    ui.push(Shape::Polygon {
-        points: CORE_POLY.iter().map(map).collect(),
-        paint: Paint::diagonal(Color::hex(0xE2E8F0), Color::hex(0xF8FAFC), Color::WHITE),
-    });
+/// Convertit le rendu BGRA bottom-up en RGBA **top-down** (`[R, G, B, A]`) pour `iced::window::icon::from_rgba`.
+pub fn render_logo_rgba_top_down(size: u32, active: bool) -> Vec<u8> {
+    let s = size.max(1) as usize;
+    let bgra = render_logo_bgra(s as u32, active);
+    let mut rgba = vec![0u8; s * s * 4];
+    for y in 0..s {
+        let src_row = (s - 1 - y) * s * 4;
+        let dst_row = y * s * 4;
+        for x in 0..s {
+            let si = src_row + x * 4;
+            let di = dst_row + x * 4;
+            rgba[di] = bgra[si + 2];
+            rgba[di + 1] = bgra[si + 1];
+            rgba[di + 2] = bgra[si];
+            rgba[di + 3] = bgra[si + 3];
+        }
+    }
+    rgba
 }
 
 /// Construit un bloc DIB 32 bits ICO/Win32 valide (`BITMAPINFOHEADER` + BGRA bottom-up + masque AND).

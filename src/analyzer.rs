@@ -91,6 +91,7 @@ pub struct AnalyzedApp {
     pub gpu_percent: f64,
     pub vram_mb: u64,
     pub has_visible_window: bool,
+    pub is_windows_internal: bool,
     pub suggested_category: ResourceCategory,
     pub status: AppStopStatus,
     pub stoppable: bool,
@@ -150,9 +151,14 @@ pub fn aggregate_and_classify(
     }
 
     let current_pid = std::process::id();
+    let self_descendants = crate::detect::collect_descendant_pids(processes, &[current_pid]);
     let mut map: HashMap<String, Acc> = HashMap::new();
 
     for proc_info in processes {
+        // Ne pas attribuer la mémoire de nos propres enfants (ex: WebView2) à un processus externe
+        if self_descendants.contains(&proc_info.pid) {
+            continue;
+        }
         let norm = safety::normalize_process_name(&proc_info.name);
         if norm.is_empty() {
             continue;
@@ -302,6 +308,7 @@ pub fn aggregate_and_classify(
                 gpu_percent,
                 vram_mb,
                 has_visible_window: acc.has_visible_window,
+                is_windows_internal: is_win_internal,
                 suggested_category,
                 status,
                 stoppable,
