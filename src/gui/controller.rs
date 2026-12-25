@@ -96,6 +96,10 @@ pub enum WorkerCommand {
     },
     RemoveDetectedGame(String),
     ToggleService(usize),
+    ToggleServiceByName {
+        name: String,
+        note: String,
+    },
     TogglePowerPlan,
     CleanMemoryNow(String),
     ToggleMemoryArea(MemoryArea),
@@ -219,6 +223,8 @@ pub struct UiSnapshot {
     pub net_active: bool,
     pub net_status: String,
     pub net_analysis: Option<NetworkAnalysisReport>,
+    pub live_services: Arc<Vec<optimizer::LiveWindowsService>>,
+    pub active_snapshot: Option<state::SessionSnapshot>,
     pub notification_seq: u64,
     /// File ordonnée des notifications émises depuis le dernier rafraîchissement UI.
     pub notices: VecDeque<UiNotice>,
@@ -260,6 +266,8 @@ impl UiSnapshot {
             net_active: false,
             net_status: "Cliquez sur « Analyser » pour tester les liens, DNS, serveurs de jeu et MTU.".to_string(),
             net_analysis: None,
+            live_services: Arc::new(Vec::new()),
+            active_snapshot: None,
             notification_seq: 0,
             notices: VecDeque::new(),
             update_status: UpdateStatus::Idle,
@@ -791,6 +799,44 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                 if rule.enabled { "activé" } else { "désactivé" }
             )))
         }
+        WorkerCommand::ToggleServiceByName { name, note } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err("Nom de service vide.".to_string());
+            }
+            if let Some(reason) = safety::denylist_reason_service(trimmed) {
+                return Err(format!("Service '{trimmed}' protégé ({reason})."));
+            }
+            let norm = safety::normalize_service_name(trimmed);
+            if let Some(rule) = cfg
+                .stop_services
+                .iter_mut()
+                .find(|r| safety::normalize_service_name(&r.name) == norm)
+            {
+                rule.enabled = !rule.enabled;
+                Ok(Some(format!(
+                    "Service '{}' : {}",
+                    rule.name,
+                    if rule.enabled { "activé" } else { "désactivé" }
+                )))
+            } else {
+                let rule_note = if !note.trim().is_empty() {
+                    note.trim().to_string()
+                } else {
+                    safety::safe_to_kill_service_info(trimmed)
+                        .map(|s| s.reason_fr.to_string())
+                        .unwrap_or_else(|| "Ajouté depuis l'onglet Services GUI.".to_string())
+                };
+                cfg.stop_services.push(crate::config::ServiceRule {
+                    name: trimmed.to_string(),
+                    enabled: true,
+                    note: rule_note,
+                });
+                Ok(Some(format!(
+                    "Service '{trimmed}' ajouté et activé pour l'arrêt en mode jeu."
+                )))
+            }
+        }
         WorkerCommand::TogglePowerPlan => {
             cfg.manage_power_plan = !cfg.manage_power_plan;
             Ok(Some(format!(
@@ -1227,6 +1273,10 @@ fn run_activation_with(
                 // « Optimiser » ne doit jamais afficher « Mode jeu actif ».
                 if close_apps {
                     s.active = true;
+                    s.active_snapshot = state::load(state_path)
+                        .ok()
+                        .flatten()
+                        .and_then(|st| st.snapshot);
                 }
                 s.optimize_in_progress = false;
                 s.metrics = after;
@@ -1405,17 +1455,34 @@ fn run_restore(
     match state::restore_from_state(state_path, &restorer, false) {
         Ok(Some(report)) => {
             let summary = report.format_summary();
+            let relaunched_names = report.relaunched_names.clone();
             let after = metrics::capture_metrics();
             let failures = report.failures.len();
+            let remaining_snap = if failures == 0 {
+                None
+            } else {
+                state::load(state_path)
+                    .ok()
+                    .flatten()
+                    .and_then(|st| st.snapshot)
+            };
             let send_notif = manual || (cfg.memory_cleaner.show_notifications && failures > 0);
             update_and_notify(shared, notify, |s| {
                 s.active = failures > 0;
+                s.active_snapshot = remaining_snap;
                 if failures == 0 {
                     s.baseline_ram_used_mb = None;
                 }
                 s.metrics = after;
                 for line in summary.lines() {
                     s.push_log(line);
+                }
+                if !relaunched_names.is_empty() {
+                    s.push_log(format!(
+                        "[RELANCE] Applications relancées ({}) : {}",
+                        relaunched_names.len(),
+                        relaunched_names.join(", ")
+                    ));
                 }
                 if send_notif {
                     if failures == 0 {
@@ -1439,6 +1506,7 @@ fn run_restore(
         Ok(None) => {
             update_and_notify(shared, notify, |s| {
                 s.active = false;
+                s.active_snapshot = None;
                 s.baseline_ram_used_mb = None;
                 s.push_log(format!("{label} : aucun state.json actif à restaurer."));
                 if manual {
@@ -2248,6 +2316,7 @@ fn worker_loop(
     let mut was_foreground = false;
     let mut last_live_tick = Instant::now();
     let mut last_analyzer_tick = Instant::now();
+    let mut last_services_tick = Instant::now();
     let mut last_bg_poll = Instant::now();
     let mut last_observed_game: Option<String> = None;
     let mut analyzer = ProcessAnalyzer::new();
@@ -2300,11 +2369,14 @@ fn worker_loop(
     } else {
         let initial_metrics = live_sampler.sample_live();
         let initial_apps = analyzer.sample(&active_config);
+        let initial_services = Arc::new(optimizer::enumerate_windows_services());
         last_live_tick = Instant::now();
         last_analyzer_tick = last_live_tick;
+        last_services_tick = last_live_tick;
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.metrics = initial_metrics;
             s.analyzed_apps = initial_apps;
+            s.live_services = initial_services;
             s.push_log("Surveillance passive et analyseur temps réel prêts.");
         });
     }
@@ -2573,8 +2645,11 @@ fn worker_loop(
                     manual_active = true;
                     auto_session_active = false;
                     let refreshed = analyzer.sample(&active_config);
+                    let refreshed_svcs = Arc::new(optimizer::enumerate_windows_services());
+                    last_services_tick = Instant::now();
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.analyzed_apps = refreshed;
+                        s.live_services = refreshed_svcs;
                     });
                 }
                 WorkerCommand::OptimizeAll => {
@@ -2597,8 +2672,11 @@ fn worker_loop(
                         Arc::clone(&disk_cancel),
                     );
                     let refreshed = analyzer.sample(&active_config);
+                    let refreshed_svcs = Arc::new(optimizer::enumerate_windows_services());
+                    last_services_tick = Instant::now();
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.analyzed_apps = refreshed;
+                        s.live_services = refreshed_svcs;
                     });
                 }
                 WorkerCommand::RestoreNow => {
@@ -2613,9 +2691,12 @@ fn worker_loop(
                         active_config.stop_grace_secs,
                     );
                     let refreshed = analyzer.sample(&active_config);
+                    let refreshed_svcs = Arc::new(optimizer::enumerate_windows_services());
+                    last_services_tick = Instant::now();
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.net_active = false;
                         s.analyzed_apps = refreshed;
+                        s.live_services = refreshed_svcs;
                         s.debounce_state = if watching {
                             debounce.state_label()
                         } else {
@@ -2697,6 +2778,7 @@ fn worker_loop(
                 | WorkerCommand::RemoveGameWhitelist { .. }
                 | WorkerCommand::RemoveDetectedGame(_)
                 | WorkerCommand::ToggleService(_)
+                | WorkerCommand::ToggleServiceByName { .. }
                 | WorkerCommand::TogglePowerPlan
                 | WorkerCommand::ToggleMemoryArea(_)
                 | WorkerCommand::ToggleCleanOnGameStart
@@ -3042,12 +3124,29 @@ fn worker_loop(
                     let live_metrics = live_sampler.sample_live();
                     let refresh_apps =
                         !was_foreground || last_analyzer_tick.elapsed() >= Duration::from_secs(2);
-                    if refresh_apps {
-                        let live_apps = analyzer.sample(&active_config);
-                        last_analyzer_tick = Instant::now();
+                    let refresh_svcs =
+                        !was_foreground || last_services_tick.elapsed() >= Duration::from_secs(5);
+                    if refresh_apps || refresh_svcs {
+                        let live_apps = if refresh_apps {
+                            last_analyzer_tick = Instant::now();
+                            Some(analyzer.sample(&active_config))
+                        } else {
+                            None
+                        };
+                        let live_svcs = if refresh_svcs {
+                            last_services_tick = Instant::now();
+                            Some(Arc::new(optimizer::enumerate_windows_services()))
+                        } else {
+                            None
+                        };
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.metrics = live_metrics;
-                            s.analyzed_apps = live_apps;
+                            if let Some(apps) = live_apps {
+                                s.analyzed_apps = apps;
+                            }
+                            if let Some(svcs) = live_svcs {
+                                s.live_services = svcs;
+                            }
                         });
                     } else {
                         update_and_notify(&shared, notify.as_ref(), |s| {
@@ -3661,5 +3760,58 @@ mod tests {
             snap.notices.back().unwrap().seq,
             snap.notification_seq
         );
+    }
+
+    #[test]
+    fn toggle_service_by_name_adds_toggles_and_blocks_denylist() {
+        let mut cfg = Config::default();
+        assert!(apply_config_command(
+            &mut cfg,
+            &WorkerCommand::ToggleServiceByName {
+                name: "WinDefend".to_string(),
+                note: String::new(),
+            },
+        )
+        .is_err());
+        assert!(apply_config_command(
+            &mut cfg,
+            &WorkerCommand::ToggleServiceByName {
+                name: "vgc".to_string(),
+                note: String::new(),
+            },
+        )
+        .is_err());
+
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::ToggleServiceByName {
+                name: "nordsec-threatprotection-service".to_string(),
+                note: String::new(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let entry = cfg
+            .stop_services
+            .iter()
+            .find(|s| s.name == "nordsec-threatprotection-service")
+            .unwrap();
+        assert!(entry.enabled);
+
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::ToggleServiceByName {
+                name: "NORDSEC-THREATPROTECTION-SERVICE".to_string(),
+                note: String::new(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!cfg
+            .stop_services
+            .iter()
+            .find(|s| s.name == "nordsec-threatprotection-service")
+            .unwrap()
+            .enabled);
     }
 }

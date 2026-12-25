@@ -228,25 +228,392 @@ pub fn build_windows_cmdline(program: &str, args: &[String]) -> String {
 }
 
 #[cfg(windows)]
+fn spawn_deelevated_via_explorer_com(
+    program: &str,
+    args: &[String],
+    working_dir: Option<&str>,
+) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use windows_sys::core::{GUID, HRESULT, PCWSTR};
+    use windows_sys::Win32::Foundation::{SysAllocString, SysFreeString};
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
+        COINIT_APARTMENTTHREADED, DISPATCH_METHOD, DISPPARAMS,
+    };
+    use windows_sys::Win32::System::Variant::{VARIANT, VT_BSTR, VT_EMPTY, VT_I4};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    const CLSID_SHELL_WINDOWS: GUID = GUID {
+        data1: 0x9BA0_5972,
+        data2: 0xF6A8,
+        data3: 0x11CF,
+        data4: [0xA4, 0x42, 0x00, 0xA0, 0xC9, 0x0A, 0x8F, 0x39],
+    };
+    const IID_ISHELL_WINDOWS: GUID = GUID {
+        data1: 0x85CB_6900,
+        data2: 0x4D95,
+        data3: 0x11CF,
+        data4: [0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85],
+    };
+    const IID_ISERVICE_PROVIDER: GUID = GUID {
+        data1: 0x6D51_40C1,
+        data2: 0x7436,
+        data3: 0x11CE,
+        data4: [0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA],
+    };
+    const SID_STOP_LEVEL_BROWSER: GUID = GUID {
+        data1: 0x4C96_BE40,
+        data2: 0x915C,
+        data3: 0x11CF,
+        data4: [0x99, 0xD3, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37],
+    };
+    const IID_ISHELL_BROWSER: GUID = GUID {
+        data1: 0x0002_14E2,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    const IID_IDISPATCH: GUID = GUID {
+        data1: 0x0002_0400,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    const IID_ISHELL_FOLDER_VIEW_DUAL: GUID = GUID {
+        data1: 0xE7A1_AF80,
+        data2: 0x4D96,
+        data3: 0x11CF,
+        data4: [0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85],
+    };
+    const SWC_DESKTOP: i32 = 8;
+    const SWFO_NEEDDISPATCH: i32 = 1;
+    const SVGIO_BACKGROUND: u32 = 0;
+
+    #[repr(C)]
+    struct IUnknownVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct IDispatchVtbl {
+        base: IUnknownVtbl,
+        get_type_info_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+        get_type_info:
+            unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> HRESULT,
+        get_ids_of_names: unsafe extern "system" fn(
+            *mut c_void,
+            *const GUID,
+            *const PCWSTR,
+            u32,
+            u32,
+            *mut i32,
+        ) -> HRESULT,
+        invoke: unsafe extern "system" fn(
+            *mut c_void,
+            i32,
+            *const GUID,
+            u32,
+            u16,
+            *const DISPPARAMS,
+            *mut VARIANT,
+            *mut c_void,
+            *mut u32,
+        ) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IShellWindowsVtbl {
+        dispatch: IDispatchVtbl,
+        get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+        item: unsafe extern "system" fn(*mut c_void, VARIANT, *mut *mut c_void) -> HRESULT,
+        new_enum: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+        register: unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32, *mut i32) -> HRESULT,
+        register_pending:
+            unsafe extern "system" fn(*mut c_void, i32, *const VARIANT, *const VARIANT, i32, *mut i32) -> HRESULT,
+        revoke: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+        on_navigate: unsafe extern "system" fn(*mut c_void, i32, *const VARIANT) -> HRESULT,
+        on_activated: unsafe extern "system" fn(*mut c_void, i32, i32) -> HRESULT,
+        find_window_sw: unsafe extern "system" fn(
+            *mut c_void,
+            *const VARIANT,
+            *const VARIANT,
+            i32,
+            *mut i32,
+            i32,
+            *mut *mut c_void,
+        ) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IServiceProviderVtbl {
+        base: IUnknownVtbl,
+        query_service: unsafe extern "system" fn(
+            *mut c_void,
+            *const GUID,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IShellBrowserVtbl {
+        base: IUnknownVtbl,
+        _ole_win: [usize; 2],
+        _browser: [usize; 10],
+        query_active_shell_view:
+            unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IShellViewVtbl {
+        base: IUnknownVtbl,
+        _ole_win: [usize; 2],
+        _view: [usize; 10],
+        get_item_object:
+            unsafe extern "system" fn(*mut c_void, u32, *const GUID, *mut *mut c_void) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IShellFolderViewDualVtbl {
+        dispatch: IDispatchVtbl,
+        get_application: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    }
+
+    unsafe fn com_release(ptr: *mut c_void) {
+        if !ptr.is_null() {
+            let vtbl = *(ptr as *const *const IUnknownVtbl);
+            ((*vtbl).release)(ptr);
+        }
+    }
+
+    unsafe fn make_bstr_variant(s: &str) -> VARIANT {
+        let wide = to_wide_null(s);
+        let bstr = SysAllocString(wide.as_ptr());
+        let mut v: VARIANT = std::mem::zeroed();
+        v.Anonymous.Anonymous.vt = VT_BSTR;
+        v.Anonymous.Anonymous.Anonymous.bstrVal = bstr;
+        v
+    }
+
+    unsafe fn make_i4_variant(val: i32) -> VARIANT {
+        let mut v: VARIANT = std::mem::zeroed();
+        v.Anonymous.Anonymous.vt = VT_I4;
+        v.Anonymous.Anonymous.Anonymous.lVal = val;
+        v
+    }
+
+    unsafe fn free_bstr_variant(v: &mut VARIANT) {
+        if v.Anonymous.Anonymous.vt == VT_BSTR {
+            let bstr = v.Anonymous.Anonymous.Anonymous.bstrVal;
+            if !bstr.is_null() {
+                SysFreeString(bstr);
+            }
+            v.Anonymous.Anonymous.vt = VT_EMPTY;
+        }
+    }
+
+    let program = program.to_string();
+    let args_str = args
+        .iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let work_dir = working_dir.unwrap_or("").to_string();
+
+    std::thread::Builder::new()
+        .name("dfw-explorer-com-launch".to_string())
+        .spawn(move || unsafe {
+            let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            let res = (|| -> Result<(), String> {
+                let mut sw: *mut c_void = null_mut();
+                let hr = CoCreateInstance(
+                    &CLSID_SHELL_WINDOWS,
+                    null_mut(),
+                    CLSCTX_LOCAL_SERVER,
+                    &IID_ISHELL_WINDOWS,
+                    &mut sw,
+                );
+                if hr < 0 || sw.is_null() {
+                    return Err(format!("IShellWindows indisponible (0x{:08X})", hr as u32));
+                }
+
+                let mut empty: VARIANT = std::mem::zeroed();
+                empty.Anonymous.Anonymous.vt = VT_EMPTY;
+                let mut hwnd: i32 = 0;
+                let mut desktop_disp: *mut c_void = null_mut();
+                let sw_vtbl = *(sw as *const *const IShellWindowsVtbl);
+                let hr = ((*sw_vtbl).find_window_sw)(
+                    sw,
+                    &empty,
+                    &empty,
+                    SWC_DESKTOP,
+                    &mut hwnd,
+                    SWFO_NEEDDISPATCH,
+                    &mut desktop_disp,
+                );
+                com_release(sw);
+                if hr < 0 || desktop_disp.is_null() {
+                    return Err(format!("FindWindowSW(desktop) échoué (0x{:08X})", hr as u32));
+                }
+
+                let mut sp: *mut c_void = null_mut();
+                let dd_vtbl = *(desktop_disp as *const *const IUnknownVtbl);
+                let hr = ((*dd_vtbl).query_interface)(
+                    desktop_disp,
+                    &IID_ISERVICE_PROVIDER,
+                    &mut sp,
+                );
+                com_release(desktop_disp);
+                if hr < 0 || sp.is_null() {
+                    return Err(format!("IServiceProvider échoué (0x{:08X})", hr as u32));
+                }
+
+                let mut browser: *mut c_void = null_mut();
+                let sp_vtbl = *(sp as *const *const IServiceProviderVtbl);
+                let hr = ((*sp_vtbl).query_service)(
+                    sp,
+                    &SID_STOP_LEVEL_BROWSER,
+                    &IID_ISHELL_BROWSER,
+                    &mut browser,
+                );
+                com_release(sp);
+                if hr < 0 || browser.is_null() {
+                    return Err(format!("IShellBrowser échoué (0x{:08X})", hr as u32));
+                }
+
+                let mut view: *mut c_void = null_mut();
+                let br_vtbl = *(browser as *const *const IShellBrowserVtbl);
+                let hr = ((*br_vtbl).query_active_shell_view)(browser, &mut view);
+                com_release(browser);
+                if hr < 0 || view.is_null() {
+                    return Err(format!("QueryActiveShellView échoué (0x{:08X})", hr as u32));
+                }
+
+                let mut bg_disp: *mut c_void = null_mut();
+                let vw_vtbl = *(view as *const *const IShellViewVtbl);
+                let hr = ((*vw_vtbl).get_item_object)(
+                    view,
+                    SVGIO_BACKGROUND,
+                    &IID_IDISPATCH,
+                    &mut bg_disp,
+                );
+                com_release(view);
+                if hr < 0 || bg_disp.is_null() {
+                    return Err(format!("GetItemObject(background) échoué (0x{:08X})", hr as u32));
+                }
+
+                let mut sfvd: *mut c_void = null_mut();
+                let bg_vtbl = *(bg_disp as *const *const IUnknownVtbl);
+                let hr = ((*bg_vtbl).query_interface)(
+                    bg_disp,
+                    &IID_ISHELL_FOLDER_VIEW_DUAL,
+                    &mut sfvd,
+                );
+                com_release(bg_disp);
+                if hr < 0 || sfvd.is_null() {
+                    return Err(format!("IShellFolderViewDual échoué (0x{:08X})", hr as u32));
+                }
+
+                let mut app_disp: *mut c_void = null_mut();
+                let sfvd_vtbl = *(sfvd as *const *const IShellFolderViewDualVtbl);
+                let hr = ((*sfvd_vtbl).get_application)(sfvd, &mut app_disp);
+                com_release(sfvd);
+                if hr < 0 || app_disp.is_null() {
+                    return Err(format!("get_Application échoué (0x{:08X})", hr as u32));
+                }
+
+                let method_name = to_wide_null("ShellExecute");
+                let names: [PCWSTR; 1] = [method_name.as_ptr()];
+                let mut dispid: i32 = 0;
+                let app_vtbl = *(app_disp as *const *const IDispatchVtbl);
+                let hr_id = ((*app_vtbl).get_ids_of_names)(
+                    app_disp,
+                    &GUID::from_u128(0),
+                    names.as_ptr(),
+                    1,
+                    0,
+                    &mut dispid,
+                );
+                if hr_id < 0 {
+                    com_release(app_disp);
+                    return Err(format!("GetIDsOfNames(ShellExecute) échoué (0x{:08X})", hr_id as u32));
+                }
+
+                // Ordre INVERSE requis par IDispatch::Invoke :
+                // [vShow, vOperation, vDirectory, vArgs, vFile]
+                let mut params_args = [
+                    make_i4_variant(SW_SHOWNORMAL),
+                    make_bstr_variant("open"),
+                    make_bstr_variant(&work_dir),
+                    make_bstr_variant(&args_str),
+                    make_bstr_variant(&program),
+                ];
+                let dp = DISPPARAMS {
+                    rgvarg: params_args.as_mut_ptr(),
+                    rgdispidNamedArgs: null_mut(),
+                    cArgs: params_args.len() as u32,
+                    cNamedArgs: 0,
+                };
+                let mut result: VARIANT = std::mem::zeroed();
+                let hr_inv = ((*app_vtbl).invoke)(
+                    app_disp,
+                    dispid,
+                    &GUID::from_u128(0),
+                    0,
+                    DISPATCH_METHOD,
+                    &dp,
+                    &mut result,
+                    null_mut(),
+                    null_mut(),
+                );
+                for v in &mut params_args {
+                    free_bstr_variant(v);
+                }
+                com_release(app_disp);
+                if hr_inv < 0 {
+                    return Err(format!("ShellExecute COM échoué (0x{:08X})", hr_inv as u32));
+                }
+                Ok(())
+            })();
+            if hr_init >= 0 {
+                CoUninitialize();
+            }
+            res
+        })
+        .map_err(|e| format!("Thread COM Explorer impossible : {e}"))?
+        .join()
+        .unwrap_or_else(|_| Err("Thread COM Explorer interrompu".to_string()))
+}
+
+#[cfg(windows)]
 fn spawn_deelevated_via_shell(
     program: &str,
     args: &[String],
     working_dir: Option<&str>,
 ) -> Result<(), String> {
+    use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
     use windows_sys::Win32::Security::{
         DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
         TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
     };
+    use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
     use windows_sys::Win32::System::Threading::{
-        CreateProcessWithTokenW, OpenProcess, OpenProcessToken, LOGON_WITH_PROFILE,
+        CreateProcessWithTokenW, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+        WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, LOGON_WITH_PROFILE,
         PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
         STARTF_USESHOWWINDOW, STARTUPINFOW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
     };
+
+    const STILL_ACTIVE: u32 = 259;
 
     // Best-effort privileges utiles pour certaines configurations Windows
     let _ = crate::memory_cleaner::enable_privilege("SeImpersonatePrivilege");
@@ -303,6 +670,15 @@ fn spawn_deelevated_via_shell(
             ));
         }
 
+        let mut env_block: *mut c_void = null_mut();
+        let has_env = CreateEnvironmentBlock(&mut env_block, primary_token, 0) != 0
+            && !env_block.is_null();
+        let creation_flags = if has_env {
+            CREATE_UNICODE_ENVIRONMENT
+        } else {
+            0
+        };
+
         let cmdline = build_windows_cmdline(program, args);
         let mut cmdline_wide = to_wide_null(&cmdline);
         let work_dir_wide = working_dir.map(to_wide_null);
@@ -322,13 +698,16 @@ fn spawn_deelevated_via_shell(
             LOGON_WITH_PROFILE,
             null(),
             cmdline_wide.as_mut_ptr(),
-            0,
-            null(),
+            creation_flags,
+            if has_env { env_block } else { null() },
             work_dir_ptr,
             &si,
             &mut pi,
         );
         let last_err = GetLastError();
+        if has_env {
+            DestroyEnvironmentBlock(env_block);
+        }
         CloseHandle(primary_token);
 
         if ok_proc == 0 {
@@ -337,11 +716,27 @@ fn spawn_deelevated_via_shell(
             ));
         }
 
+        let mut immediate_fail = None;
         if !pi.hProcess.is_null() {
+            let wait_rc = WaitForSingleObject(pi.hProcess, 120);
+            if wait_rc == 0 {
+                let mut exit_code: u32 = STILL_ACTIVE;
+                if GetExitCodeProcess(pi.hProcess, &mut exit_code) != 0
+                    && exit_code != 0
+                    && exit_code != STILL_ACTIVE
+                {
+                    immediate_fail = Some(exit_code);
+                }
+            }
             CloseHandle(pi.hProcess);
         }
         if !pi.hThread.is_null() {
             CloseHandle(pi.hThread);
+        }
+        if let Some(code) = immediate_fail {
+            return Err(format!(
+                "'{program}' s'est terminé immédiatement (code {code})"
+            ));
         }
         Ok(())
     }
@@ -455,6 +850,16 @@ pub fn spawn_user_app(
         }
         let shell_arg = format!(r"shell:AppsFolder\{id}");
         if is_elevated()
+            && spawn_deelevated_via_explorer_com(
+                r"C:\Windows\explorer.exe",
+                std::slice::from_ref(&shell_arg),
+                None,
+            )
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if is_elevated()
             && spawn_deelevated_via_shell(
                 r"C:\Windows\explorer.exe",
                 std::slice::from_ref(&shell_arg),
@@ -497,6 +902,11 @@ pub fn spawn_user_app(
         .filter(|p| !p.as_os_str().is_empty() && p.exists())
         .map(|p| p.to_string_lossy().into_owned());
 
+    if is_elevated()
+        && spawn_deelevated_via_explorer_com(executable, args, working_dir.as_deref()).is_ok()
+    {
+        return Ok(());
+    }
     if is_elevated()
         && spawn_deelevated_via_shell(executable, args, working_dir.as_deref()).is_ok()
     {

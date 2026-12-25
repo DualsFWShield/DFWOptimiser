@@ -56,6 +56,8 @@ pub enum FilterMode {
     NonEssential,
     /// Uniquement les applis actuellement armées (`Kill ON`).
     ArmedOnly,
+    /// Toutes les applis non protégées qui n'ont pas `Kill ON`.
+    NotArmed,
     /// Tous les processus de la machine.
     All,
 }
@@ -92,6 +94,8 @@ pub struct AnalyzedApp {
     pub vram_mb: u64,
     pub has_visible_window: bool,
     pub is_windows_internal: bool,
+    pub running: bool,
+    pub safe_to_kill: bool,
     pub suggested_category: ResourceCategory,
     pub status: AppStopStatus,
     pub stoppable: bool,
@@ -226,6 +230,7 @@ pub fn aggregate_and_classify(
 
             let friendly = safety::friendly_app_info(&acc.name);
             let is_win_internal = safety::is_windows_internal_process(&acc.name);
+            let is_stk = safety::is_safe_to_kill_process(&acc.name);
 
             let status = if acc.contains_self {
                 AppStopStatus::Protected("processus DFWOptimizer courant")
@@ -247,6 +252,8 @@ pub fn aggregate_and_classify(
                 } else {
                     AppStopStatus::KillDisabled
                 }
+            } else if is_stk {
+                AppStopStatus::StoppableCandidate
             } else if is_win_internal {
                 AppStopStatus::BackgroundOther
             } else if acc.has_visible_window
@@ -309,6 +316,8 @@ pub fn aggregate_and_classify(
                 vram_mb,
                 has_visible_window: acc.has_visible_window,
                 is_windows_internal: is_win_internal,
+                running: true,
+                safe_to_kill: is_stk,
                 suggested_category,
                 status,
                 stoppable,
@@ -358,6 +367,10 @@ pub fn filter_apps<'a>(apps: &'a [AnalyzedApp], filter: FilterMode) -> Vec<&'a A
         FilterMode::ArmedOnly => apps
             .iter()
             .filter(|a| matches!(a.status, AppStopStatus::KillEnabled))
+            .collect(),
+        FilterMode::NotArmed => apps
+            .iter()
+            .filter(|a| !matches!(a.status, AppStopStatus::KillEnabled | AppStopStatus::Protected(_)))
             .collect(),
         FilterMode::All => apps.iter().collect(),
     }
@@ -1104,19 +1117,73 @@ mod tests {
         assert_eq!(custom.status, AppStopStatus::StoppableCandidate);
         assert!(custom.stoppable);
 
-        // SearchHost est un processus interne Windows : non classé comme non-essentielle
+        // SearchHost est dans la préliste STK : désormais classé StoppableCandidate (badge STK)
         let search_host = apps
             .iter()
             .find(|a| a.normalized_name == "searchhost")
             .unwrap();
-        assert_eq!(search_host.status, AppStopStatus::BackgroundOther);
-        assert!(!search_host.stoppable);
+        assert_eq!(search_host.status, AppStopStatus::StoppableCandidate);
+        assert!(search_host.safe_to_kill);
+        assert!(search_host.stoppable);
 
         let filtered = filter_apps(&apps, FilterMode::NonEssential);
         assert!(filtered.iter().any(|a| a.normalized_name == "chrome"));
         assert!(filtered.iter().any(|a| a.normalized_name == "customtrayapp"));
-        assert!(!filtered.iter().any(|a| a.normalized_name == "searchhost"));
+        assert!(filtered.iter().any(|a| a.normalized_name == "searchhost"));
         assert!(!filtered.iter().any(|a| a.normalized_name == "msmpeng"));
+
+        let not_armed = filter_apps(&apps, FilterMode::NotArmed);
+        assert!(!not_armed.iter().any(|a| a.normalized_name == "chrome"));
+        assert!(not_armed.iter().any(|a| a.normalized_name == "customtrayapp"));
+        assert!(!not_armed.iter().any(|a| a.normalized_name == "msmpeng"));
+
+        // Processus STK léger (21 Mo / 0.7% CPU) comme nordsec-threatprotection-service
+        let light_stk = vec![
+            RunningProcess {
+                pid: 80,
+                parent_pid: 1,
+                name: "nordsec-threatprotection-service.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 81,
+                parent_pid: 1,
+                name: "SearchIndexer.exe".to_string(),
+            },
+        ];
+        let mut light_metrics = HashMap::new();
+        light_metrics.insert(
+            80,
+            RawProcessMetric {
+                pid: 80,
+                ram_bytes: 21 * 1024 * 1024,
+                cpu_percent: 0.7,
+                gpu_percent: 0.0,
+                vram_bytes: 0,
+            },
+        );
+        light_metrics.insert(
+            81,
+            RawProcessMetric {
+                pid: 81,
+                ram_bytes: 18 * 1024 * 1024,
+                cpu_percent: 0.2,
+                gpu_percent: 0.0,
+                vram_bytes: 0,
+            },
+        );
+        let light_apps = aggregate_and_classify(&light_stk, &light_metrics, &HashMap::new(), &cfg);
+        let nord = light_apps
+            .iter()
+            .find(|a| a.normalized_name == "nordsec-threatprotection-service")
+            .unwrap();
+        assert!(nord.safe_to_kill);
+        assert_eq!(nord.status, AppStopStatus::StoppableCandidate);
+        let idxer = light_apps
+            .iter()
+            .find(|a| a.normalized_name == "searchindexer")
+            .unwrap();
+        assert!(idxer.safe_to_kill);
+        assert_eq!(idxer.status, AppStopStatus::StoppableCandidate);
     }
 
     #[test]

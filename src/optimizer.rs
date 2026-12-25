@@ -7,7 +7,7 @@ use crate::memory_cleaner::{self, MemoryCleanReport};
 use crate::metrics::ActionCounts;
 use crate::network::{self, NetworkRollbackState, NetworkRuntime};
 use crate::safety;
-use crate::state::{self, RelaunchEntry, SessionState, SystemRestorer};
+use crate::state::{self, RelaunchEntry, SessionSnapshot, SessionState, SnapshotApp, SystemRestorer};
 use crate::win_utils;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -150,34 +150,136 @@ fn match_allowed_rule<'a>(
         .find(|rule| rule.enabled && safety::normalize_process_name(&rule.name) == normalized)
 }
 
-/// Applications fond d'écran / widgets bureau légitimement actives sans fenêtre barre des tâches.
-const ALWAYS_ACTIVE_DESKTOP_APPS: &[&str] = &[
-    "wallpaper64",
-    "wallpaper32",
-    "lively",
-    "rainmeter",
-    "translucenttb",
-];
+/// Service Windows énuméré en direct via le Service Control Manager (SCM).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveWindowsService {
+    pub name: String,
+    pub display_name: String,
+    pub running: bool,
+}
 
-/// Détermine si une application fermée doit être enregistrée pour relance automatique.
+#[cfg(windows)]
+pub fn enumerate_windows_services() -> Vec<LiveWindowsService> {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, ENUM_SERVICE_STATUS_PROCESSW,
+        SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_RUNNING, SERVICE_STATE_ALL,
+        SERVICE_WIN32,
+    };
+
+    let mut out = Vec::new();
+    unsafe {
+        let scm = OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_ENUMERATE_SERVICE,
+        );
+        if scm.is_null() {
+            return out;
+        }
+        let mut bytes_needed: u32 = 0;
+        let mut count: u32 = 0;
+        let mut resume: u32 = 0;
+        let _ = EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_STATE_ALL,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_needed,
+            &mut count,
+            &mut resume,
+            std::ptr::null(),
+        );
+        if bytes_needed == 0 {
+            CloseServiceHandle(scm);
+            return out;
+        }
+        let mut buffer = vec![0u8; bytes_needed as usize + 8192];
+        resume = 0;
+        let ok = EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_STATE_ALL,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            &mut bytes_needed,
+            &mut count,
+            &mut resume,
+            std::ptr::null(),
+        );
+        if ok != 0 && count > 0 {
+            let entries = std::slice::from_raw_parts(
+                buffer.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
+                count as usize,
+            );
+            for svc in entries {
+                if svc.lpServiceName.is_null() {
+                    continue;
+                }
+                let mut len = 0usize;
+                while *svc.lpServiceName.add(len) != 0 {
+                    len += 1;
+                }
+                let name = String::from_utf16_lossy(std::slice::from_raw_parts(
+                    svc.lpServiceName,
+                    len,
+                ));
+                if name.is_empty() {
+                    continue;
+                }
+                let display_name = if !svc.lpDisplayName.is_null() {
+                    let mut dlen = 0usize;
+                    while *svc.lpDisplayName.add(dlen) != 0 {
+                        dlen += 1;
+                    }
+                    let d = String::from_utf16_lossy(std::slice::from_raw_parts(
+                        svc.lpDisplayName,
+                        dlen,
+                    ));
+                    if d.trim().is_empty() {
+                        name.clone()
+                    } else {
+                        d
+                    }
+                } else {
+                    name.clone()
+                };
+                let running = svc.ServiceStatusProcess.dwCurrentState == SERVICE_RUNNING;
+                out.push(LiveWindowsService {
+                    name,
+                    display_name,
+                    running,
+                });
+            }
+        }
+        CloseServiceHandle(scm);
+    }
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_windows_services() -> Vec<LiveWindowsService> {
+    Vec::new()
+}
+
+/// Détermine si une application réellement en cours d'exécution avant optimisation
+/// doit être enregistrée dans le snapshot pour relance automatique.
 ///
-/// N'enregistre une app QUE si :
-/// 1. la relance globale est activée et l'app n'est pas exclue / helper / console ;
-/// 2. au moins un processus bureau du groupe existait ;
-/// 3. au moins un PID bureau possédait une vraie fenêtre ouverte (visible ou minimisée,
-///    non-cloaked DWM) avant fermeture — ou fait partie de `ALWAYS_ACTIVE_DESKTOP_APPS`.
+/// Toute application bureau présente (premier plan OU arrière-plan) est éligible
+/// dès lors que :
+/// 1. la relance globale est activée ;
+/// 2. elle n'est ni dans `relaunch_exclusions` ni console/helper/auto-respawn OS ;
+/// 3. au moins un processus bureau du groupe tournait réellement (`!desktop_pids.is_empty()`).
 pub fn is_app_eligible_for_relaunch(
-    norm_name: &str,
+    _norm_name: &str,
     desktop_pids: &[u32],
-    open_window_pids: &HashSet<u32>,
     rule: &ProcessRule,
     config: &Config,
 ) -> bool {
-    if !should_relaunch_rule(rule, config) || desktop_pids.is_empty() {
-        return false;
-    }
-    ALWAYS_ACTIVE_DESKTOP_APPS.contains(&norm_name)
-        || desktop_pids.iter().any(|pid| open_window_pids.contains(pid))
+    should_relaunch_rule(rule, config) && !desktop_pids.is_empty()
 }
 
 /// Détermine la whitelist d'applications propre à TOUS les jeux actuellement détectés.
@@ -389,7 +491,8 @@ unsafe extern "system" fn enum_top_level_visible_cb(
     if !GetParent(hwnd).is_null() || !GetWindow(hwnd, GW_OWNER).is_null() {
         return 1;
     }
-    // Exclut les fenêtres cloaked DWM (apps UWP suspendues, Edge préchargé invisible, etc.)
+    // Exclut uniquement les apps UWP suspendues (DWM_CLOAKED_APP = 1), tout en gardant
+    // les fenêtres sur un autre bureau virtuel (DWM_CLOAKED_SHELL = 2) afin de leur envoyer WM_CLOSE.
     let mut cloaked: u32 = 0;
     let hr = DwmGetWindowAttribute(
         hwnd,
@@ -397,7 +500,7 @@ unsafe extern "system" fn enum_top_level_visible_cb(
         (&mut cloaked as *mut u32).cast::<c_void>(),
         std::mem::size_of::<u32>() as u32,
     );
-    if hr == 0 && cloaked != 0 {
+    if hr == 0 && (cloaked & 1) != 0 {
         return 1;
     }
     // Exclut les tool windows flottantes sans bouton barre des tâches
@@ -1262,6 +1365,7 @@ fn run_close_phase(
     let open_window_pids = collect_visible_main_window_pids(&running, Some(&all_group_pids));
 
     let mut groups: Vec<TargetGroup<'_>> = Vec::with_capacity(grouped_procs.len());
+    let mut snapshot_apps: Vec<SnapshotApp> = Vec::new();
     let mut non_relaunch_rules: HashSet<String> = HashSet::new();
     let pre_existing_relaunch: HashSet<String> = session
         .relaunch_processes
@@ -1305,56 +1409,76 @@ fn run_close_phase(
         let root_pids = find_group_root_pids(&desktop_procs, &open_window_pids);
         let is_non_relaunchable = safety::is_non_relaunchable_console_or_helper(&display_name)
             || safety::is_os_auto_respawn_helper(&display_name);
+        let had_visible_window = desktop_pids.iter().any(|pid| open_window_pids.contains(pid));
+        let friendly_label = safety::friendly_app_info(&display_name)
+            .map(|(n, _)| n.to_string())
+            .unwrap_or_else(|| display_name.clone());
+        let excluded_from_relaunch = is_relaunch_excluded(&display_name, config)
+            || is_non_relaunchable
+            || !config.relaunch_all_closed_apps;
 
-        let had_open_window = ALWAYS_ACTIVE_DESKTOP_APPS.contains(&norm_name.as_str())
-            || desktop_pids.iter().any(|pid| open_window_pids.contains(pid));
+        let mut resolved_aumid: Option<String> = None;
+        for &rpid in &root_pids {
+            if let Some(id) = win_utils::query_process_aumid(rpid) {
+                resolved_aumid = Some(id);
+                break;
+            }
+        }
+        if resolved_aumid.is_none() {
+            for p in &desktop_procs {
+                if let Some(id) = win_utils::query_process_aumid(p.pid) {
+                    resolved_aumid = Some(id);
+                    break;
+                }
+            }
+        }
 
-        if is_app_eligible_for_relaunch(&norm_name, &desktop_pids, &open_window_pids, rule, config) {
-            if already_queued_relaunch.contains(&norm_name) {
-                // Déjà enregistré dans state.json (session précédente fusionnée)
-            } else {
-                let mut aumid: Option<String> = None;
-                for &rpid in &root_pids {
-                    if let Some(id) = win_utils::query_process_aumid(rpid) {
-                        aumid = Some(id);
-                        break;
-                    }
+        let mut resolved_exe: Option<String> = None;
+        for &rpid in &root_pids {
+            if let Some(path) = query_process_image_path(rpid) {
+                resolved_exe = Some(path);
+                break;
+            }
+        }
+        if resolved_exe.is_none() {
+            for p in &desktop_procs {
+                if let Some(path) = query_process_image_path(p.pid) {
+                    resolved_exe = Some(path);
+                    break;
                 }
-                if aumid.is_none() {
-                    for p in &desktop_procs {
-                        if let Some(id) = win_utils::query_process_aumid(p.pid) {
-                            aumid = Some(id);
-                            break;
-                        }
-                    }
-                }
+            }
+        }
 
-                let mut exe_opt: Option<String> = None;
-                for &rpid in &root_pids {
-                    if let Some(path) = query_process_image_path(rpid) {
-                        exe_opt = Some(path);
-                        break;
-                    }
+        let (snap_exe, snap_args) = match resolved_exe.clone() {
+            Some(exe_path) => {
+                if resolved_aumid.is_none() {
+                    win_utils::resolve_squirrel_launcher(&exe_path)
+                        .unwrap_or_else(|| (exe_path, Vec::new()))
+                } else {
+                    (exe_path, Vec::new())
                 }
-                if exe_opt.is_none() {
-                    for p in &desktop_procs {
-                        if let Some(path) = query_process_image_path(p.pid) {
-                            exe_opt = Some(path);
-                            break;
-                        }
-                    }
-                }
+            }
+            None => (String::new(), Vec::new()),
+        };
 
-                if let Some(exe_path) = exe_opt {
-                    let (final_exe, final_args) = if aumid.is_none() {
-                        win_utils::resolve_squirrel_launcher(&exe_path)
-                            .unwrap_or_else(|| (exe_path, Vec::new()))
-                    } else {
-                        (exe_path, Vec::new())
-                    };
-                    if aumid.is_none()
-                        && final_args.is_empty()
-                        && win_utils::is_console_subsystem_exe(&final_exe)
+        snapshot_apps.push(SnapshotApp {
+            name: display_name.clone(),
+            display_name: friendly_label,
+            executable_path: snap_exe.clone(),
+            aumid: resolved_aumid.clone(),
+            args: snap_args.clone(),
+            had_visible_window,
+            pid_count: desktop_pids.len(),
+            excluded_from_relaunch,
+            closed: false,
+        });
+
+        if is_app_eligible_for_relaunch(&norm_name, &desktop_pids, rule, config) {
+            if !already_queued_relaunch.contains(&norm_name) {
+                if !snap_exe.is_empty() {
+                    if resolved_aumid.is_none()
+                        && snap_args.is_empty()
+                        && win_utils::is_console_subsystem_exe(&snap_exe)
                     {
                         summary.notes.push(format!(
                             "{display_name} (application console) : non relancé automatiquement"
@@ -1363,12 +1487,12 @@ fn run_close_phase(
                         already_queued_relaunch.insert(norm_name.clone());
                         session.relaunch_processes.push(RelaunchEntry {
                             name: display_name.clone(),
-                            executable_path: final_exe,
-                            aumid,
-                            args: final_args,
+                            executable_path: snap_exe,
+                            aumid: resolved_aumid,
+                            args: snap_args,
                         });
                     }
-                } else if let Some(id) = aumid {
+                } else if let Some(id) = resolved_aumid {
                     already_queued_relaunch.insert(norm_name.clone());
                     session.relaunch_processes.push(RelaunchEntry {
                         name: display_name.clone(),
@@ -1378,16 +1502,12 @@ fn run_close_phase(
                     });
                 }
             }
-        } else if !had_open_window && verbose {
-            println!(
-                "[VERBOSE] {display_name} tournait en arrière-plan sans fenêtre ouverte : fermé mais non relancé."
-            );
-        } else if config.relaunch_all_closed_apps && !is_non_relaunchable && had_open_window {
+        } else if config.relaunch_all_closed_apps && !is_non_relaunchable {
             non_relaunch_rules.insert(norm_name.clone());
-        } else if should_relaunch_rule(rule, config) && is_non_relaunchable {
-            summary.notes.push(format!(
-                "{display_name} (console/helper) : non relancé automatiquement"
-            ));
+        } else if is_non_relaunchable && verbose {
+            println!(
+                "[VERBOSE] {display_name} (console/helper) : capturé mais non relancé automatiquement."
+            );
         }
 
         groups.push(TargetGroup {
@@ -1401,6 +1521,23 @@ fn run_close_phase(
 
     // Sauvegarde atomique initiale AVANT toute action destructive/système
     let newly_targeted_norms: HashSet<String> = groups.iter().map(|g| g.norm_name.clone()).collect();
+    let mut snapshot = session.snapshot.take().unwrap_or_else(|| SessionSnapshot {
+        captured_at_unix: win_utils::unix_timestamp_secs(),
+        reason: session.reason.clone(),
+        apps: Vec::new(),
+        services: Vec::new(),
+    });
+    for app in snapshot_apps {
+        let anorm = safety::normalize_process_name(&app.name);
+        if !snapshot
+            .apps
+            .iter()
+            .any(|x| safety::normalize_process_name(&x.name) == anorm)
+        {
+            snapshot.apps.push(app);
+        }
+    }
+    session.snapshot = Some(snapshot);
     state::save_atomic(state_path, session)?;
 
     // 2. Fermeture propre par groupe (fenêtres visibles d'abord, puis tray/orphelins/force)
@@ -1413,8 +1550,32 @@ fn run_close_phase(
         .count();
     if skipped_relaunch_off > 0 {
         summary.notes.push(format!(
-            "{skipped_relaunch_off} app(s) fermée(s) exclue(s) de la relance automatique (voir Paramètres → Ne pas relancer)."
+            "{skipped_relaunch_off} app(s) fermée(s) exclue(s) de la relance automatique (« Ne pas relancer »)."
         ));
+    }
+    if let Some(ref mut snap) = session.snapshot {
+        let mut snap_labels = Vec::new();
+        for app in &mut snap.apps {
+            let n = safety::normalize_process_name(&app.name);
+            if closed_groups.contains(&n) {
+                app.closed = true;
+            }
+            let kind = if app.excluded_from_relaunch {
+                "exclu relance"
+            } else if app.had_visible_window {
+                "fenêtre"
+            } else {
+                "arrière-plan"
+            };
+            snap_labels.push(format!("{} ({kind})", app.display_name));
+        }
+        if !snap_labels.is_empty() {
+            summary.notes.push(format!(
+                "[SNAPSHOT] {} app(s) capturée(s) : {}",
+                snap_labels.len(),
+                snap_labels.join(", ")
+            ));
+        }
     }
     for group in &groups {
         let closed_count = group.pids.iter().filter(|pid| closed_pids.contains(pid)).count();
@@ -1427,7 +1588,6 @@ fn run_close_phase(
 
     // Ne conserve dans state.json QUE les applications réellement fermées (ou déjà présentes
     // depuis une session précédente fusionnée)
-    let before_relaunch_len = session.relaunch_processes.len();
     session.relaunch_processes.retain(|entry| {
         let n = safety::normalize_process_name(&entry.name);
         if newly_targeted_norms.contains(&n) {
@@ -1436,10 +1596,8 @@ fn run_close_phase(
             pre_existing_relaunch.contains(&n)
         }
     });
-    if session.relaunch_processes.len() != before_relaunch_len {
-        session.touch();
-        state::save_atomic(state_path, session)?;
-    }
+    session.touch();
+    state::save_atomic(state_path, session)?;
 
     Ok(())
 }
@@ -1533,6 +1691,17 @@ pub fn apply_optimization_with_options(
             match stop_service_win32(&svc_name) {
                 Ok(true) => {
                     summary.counts.services_stopped += 1;
+                    if let Some(ref mut snap) = session.snapshot {
+                        if !snap
+                            .services
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(&svc_name))
+                        {
+                            snap.services.push(svc_name.clone());
+                            session.touch();
+                            let _ = state::save_atomic(state_path, &session);
+                        }
+                    }
                     if verbose {
                         println!("[VERBOSE] Service '{svc_name}' arrêté.");
                     }
@@ -1777,7 +1946,7 @@ impl SystemRestorer for WindowsSystemRestorer {
             entry.aumid.as_deref(),
         );
         if res.is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(150));
         }
         res
     }
@@ -1959,7 +2128,7 @@ mod tests {
     }
 
     #[test]
-    fn never_relaunches_apps_without_open_window() {
+    fn snapshot_relaunch_includes_foreground_and_background_but_never_inactive_or_excluded() {
         let mut cfg = Config::default();
         let edge_rule = ProcessRule {
             name: "msedge.exe".to_string(),
@@ -1969,56 +2138,33 @@ mod tests {
             relaunch_on_exit: true,
             note: String::new(),
         };
-        let wallpaper_rule = ProcessRule {
-            name: "wallpaper64.exe".to_string(),
+        let freecode_rule = ProcessRule {
+            name: "freecode.exe".to_string(),
             category: ResourceCategory::Gpu,
             enabled: true,
             force_kill: true,
             relaunch_on_exit: true,
             note: String::new(),
         };
+        let helper_rule = ProcessRule {
+            name: "opencode.exe".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: true,
+            force_kill: true,
+            relaunch_on_exit: true,
+            note: String::new(),
+        };
 
-        // Processus en arrière-plan sans fenêtre visible ni minimisée : JAMAIS relancé
-        assert!(!is_app_eligible_for_relaunch(
-            "msedge",
-            &[101, 102],
-            &HashSet::new(),
-            &edge_rule,
-            &cfg
-        ));
-        // Avec une fenêtre ouverte (visible ou minimisée) : relancé
-        assert!(is_app_eligible_for_relaunch(
-            "msedge",
-            &[101, 102],
-            &HashSet::from([101]),
-            &edge_rule,
-            &cfg
-        ));
-        // Fond d'écran bureau : toujours éligible même sans fenêtre barre des tâches
-        assert!(is_app_eligible_for_relaunch(
-            "wallpaper64",
-            &[205],
-            &HashSet::new(),
-            &wallpaper_rule,
-            &cfg
-        ));
-        // Si exclu dans relaunch_exclusions : jamais relancé
+        // Tout processus bureau réellement lancé (premier plan OU arrière-plan) est relancé
+        assert!(is_app_eligible_for_relaunch("msedge", &[101, 102], &edge_rule, &cfg));
+        assert!(is_app_eligible_for_relaunch("freecode", &[205], &freecode_rule, &cfg));
+        // Inactif (desktop_pids vide) : JAMAIS relancé
+        assert!(!is_app_eligible_for_relaunch("msedge", &[], &edge_rule, &cfg));
+        // Helper CLI / moteur interne : jamais relancé automatiquement
+        assert!(!is_app_eligible_for_relaunch("opencode", &[300], &helper_rule, &cfg));
+        // Exclu dans « Ne pas relancer » : jamais relancé
         cfg.relaunch_exclusions.push("msedge.exe".to_string());
-        assert!(!is_app_eligible_for_relaunch(
-            "msedge",
-            &[101, 102],
-            &HashSet::from([101]),
-            &edge_rule,
-            &cfg
-        ));
-        // Si aucun PID bureau : jamais relancé
-        assert!(!is_app_eligible_for_relaunch(
-            "wallpaper64",
-            &[],
-            &HashSet::new(),
-            &wallpaper_rule,
-            &cfg
-        ));
+        assert!(!is_app_eligible_for_relaunch("msedge", &[101, 102], &edge_rule, &cfg));
     }
 
     #[test]

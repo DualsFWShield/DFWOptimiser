@@ -34,6 +34,18 @@ pub struct Palette {
     pub danger: Color,
     pub danger_soft: Color,
     pub danger_border: Color,
+    pub protect: Color,
+    pub protect_soft: Color,
+    pub protect_border: Color,
+    pub clean: Color,
+    pub clean_soft: Color,
+    pub clean_border: Color,
+    pub analyze: Color,
+    pub analyze_soft: Color,
+    pub analyze_border: Color,
+    pub restore: Color,
+    pub restore_soft: Color,
+    pub restore_border: Color,
     pub switch_track: Color,
     pub switch_knob: Color,
 }
@@ -98,6 +110,18 @@ impl Palette {
                 danger: hex(0xEF4444),
                 danger_soft: rgba(0xEF4444, 0.14),
                 danger_border: rgba(0xEF4444, 0.38),
+                protect: hex(0x3B82F6),
+                protect_soft: rgba(0x3B82F6, 0.14),
+                protect_border: rgba(0x3B82F6, 0.42),
+                clean: hex(0xF59E0B),
+                clean_soft: rgba(0xF59E0B, 0.14),
+                clean_border: rgba(0xF59E0B, 0.42),
+                analyze: hex(0xA855F7),
+                analyze_soft: rgba(0xA855F7, 0.14),
+                analyze_border: rgba(0xA855F7, 0.42),
+                restore: hex(0x06B6D4),
+                restore_soft: rgba(0x06B6D4, 0.14),
+                restore_border: rgba(0x06B6D4, 0.42),
                 switch_track: hex(0x263246),
                 switch_knob: hex(0xF8FAFC),
             }
@@ -132,6 +156,18 @@ impl Palette {
                 danger: hex(0xDC2626),
                 danger_soft: rgba(0xDC2626, 0.10),
                 danger_border: rgba(0xDC2626, 0.34),
+                protect: hex(0x2563EB),
+                protect_soft: rgba(0x2563EB, 0.10),
+                protect_border: rgba(0x2563EB, 0.36),
+                clean: hex(0xD97706),
+                clean_soft: rgba(0xD97706, 0.10),
+                clean_border: rgba(0xD97706, 0.36),
+                analyze: hex(0x9333EA),
+                analyze_soft: rgba(0x9333EA, 0.10),
+                analyze_border: rgba(0x9333EA, 0.36),
+                restore: hex(0x0891B2),
+                restore_soft: rgba(0x0891B2, 0.10),
+                restore_border: rgba(0x0891B2, 0.36),
                 switch_track: hex(0xCBD5E1),
                 switch_knob: Color::WHITE,
             }
@@ -173,6 +209,9 @@ pub enum Tone {
     Success,
     Warning,
     Danger,
+    Protect,
+    Analyze,
+    Restore,
 }
 
 impl Tone {
@@ -183,6 +222,9 @@ impl Tone {
             Tone::Success => (p.success_soft, p.success_border, p.success),
             Tone::Warning => (p.warning_soft, p.warning_border, p.warning),
             Tone::Danger => (p.danger_soft, p.danger_border, p.danger),
+            Tone::Protect => (p.protect_soft, p.protect_border, p.protect),
+            Tone::Analyze => (p.analyze_soft, p.analyze_border, p.analyze),
+            Tone::Restore => (p.restore_soft, p.restore_border, p.restore),
         }
     }
 }
@@ -538,6 +580,50 @@ pub fn btn_danger(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Styl
             8.0,
         ),
         button::Status::Active => base_btn(Some(p.danger_soft), p.danger, p.danger_border, 8.0),
+    }
+}
+
+pub fn btn_semantic_solid(
+    bg: Color,
+    fg: Color,
+    radius: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_t, status| match status {
+        button::Status::Hovered => base_btn(Some(Palette::shade(bg, 1.08)), fg, bg, radius),
+        button::Status::Pressed => base_btn(Some(Palette::shade(bg, 0.90)), fg, bg, radius),
+        button::Status::Disabled => base_btn(
+            Some(Color { a: 0.45, ..bg }),
+            Color { a: 0.65, ..fg },
+            Color::TRANSPARENT,
+            radius,
+        ),
+        button::Status::Active => base_btn(Some(bg), fg, bg, radius),
+    }
+}
+
+pub fn btn_semantic_soft(
+    bg_soft: Color,
+    fg: Color,
+    border: Color,
+    solid_hover: Color,
+    on_solid_hover: Color,
+    radius: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_t, status| match status {
+        button::Status::Hovered => base_btn(Some(solid_hover), on_solid_hover, solid_hover, radius),
+        button::Status::Pressed => base_btn(
+            Some(Palette::shade(solid_hover, 0.88)),
+            on_solid_hover,
+            solid_hover,
+            radius,
+        ),
+        button::Status::Disabled => base_btn(
+            Some(Color { a: 0.5, ..bg_soft }),
+            Color { a: 0.45, ..fg },
+            Color { a: 0.5, ..border },
+            radius,
+        ),
+        button::Status::Active => base_btn(Some(bg_soft), fg, border, radius),
     }
 }
 

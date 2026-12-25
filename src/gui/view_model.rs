@@ -3,13 +3,13 @@
 //! Centralise les listes dérivées (`protectable_apps`, règles kill/service, jeux détectés),
 //! les filtres/tris, les formatages français et la détection anti-launcher.
 
-use crate::analyzer::AppStopStatus;
+use crate::analyzer::{AnalyzedApp, AppStopStatus};
 use crate::config::ResourceCategory;
 use crate::detect;
 use crate::gui::controller::UiSnapshot;
 use crate::optimizer;
 use crate::safety;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
@@ -44,6 +44,21 @@ pub enum SystemSubTab {
 pub enum AnalyzerFilter {
     NonEssential,
     Armed,
+    NotArmed,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillListFilter {
+    All,
+    Armed,
+    ExcludedRelaunch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceFilter {
+    Recommended,
+    Enabled,
     All,
 }
 
@@ -109,13 +124,19 @@ pub struct KillRuleMeta {
     pub running: bool,
     pub ram_mb: u64,
     pub vram_mb: u64,
+    pub safe_to_kill: bool,
+    pub stk_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ServiceRuleMeta {
-    pub idx: usize,
+    pub configured_idx: Option<usize>,
     pub name: String,
+    pub display_name: String,
     pub enabled: bool,
+    pub running: bool,
+    pub safe_to_kill: bool,
+    pub stk_reason: Option<&'static str>,
     pub denied: bool,
     pub denied_reason: Option<&'static str>,
     pub note: String,
@@ -140,6 +161,18 @@ const AVATAR_PALETTE: [[u8; 3]; 10] = [
     [2, 132, 199],
     [71, 85, 105],
 ];
+
+/// Tronque proprement une chaîne avec `…` en respectant les frontières Unicode.
+pub fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
 
 pub fn prettify_exe(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -478,6 +511,7 @@ pub fn build_kill_rules_meta(snap: &UiSnapshot) -> Vec<KillRuleMeta> {
                 .analyzed_apps
                 .iter()
                 .find(|a| a.normalized_name == norm);
+            let stk = safety::safe_to_kill_process_info(&rule.name);
             KillRuleMeta {
                 idx,
                 name: rule.name.clone(),
@@ -497,28 +531,310 @@ pub fn build_kill_rules_meta(snap: &UiSnapshot) -> Vec<KillRuleMeta> {
                 running: live.is_some(),
                 ram_mb: live.map(|a| a.ram_mb).unwrap_or(0),
                 vram_mb: live.map(|a| a.vram_mb).unwrap_or(0),
+                safe_to_kill: stk.is_some(),
+                stk_reason: stk.map(|e| e.reason_fr),
             }
         })
         .collect()
 }
 
-pub fn build_service_rules_meta(snap: &UiSnapshot) -> Vec<ServiceRuleMeta> {
-    snap.config
-        .stop_services
-        .iter()
-        .enumerate()
-        .map(|(idx, rule)| {
-            let denied_reason = safety::denylist_reason_service(&rule.name);
-            ServiceRuleMeta {
-                idx,
+/// Construit le catalogue complet et persistant de l'onglet « Analyse » :
+/// - Tous les processus actuellement en cours (`snap.analyzed_apps`)
+/// - Les processus déjà vus durant la session (`seen_apps`) même s'ils se sont arrêtés
+/// - Toutes les règles `kill_processes` et `whitelist_processes` inactives
+/// - Toute la préliste `SAFE_TO_KILL_PROCESSES` (`STK`) même non lancée actuellement
+pub fn build_analyzer_catalog(
+    snap: &UiSnapshot,
+    seen_apps: &HashMap<String, AnalyzedApp>,
+) -> Vec<AnalyzedApp> {
+    let mut map: HashMap<String, AnalyzedApp> = HashMap::new();
+
+    // 1. Live
+    for app in &snap.analyzed_apps {
+        let mut cloned = app.clone();
+        cloned.running = true;
+        cloned.safe_to_kill = safety::is_safe_to_kill_process(&cloned.name);
+        map.insert(cloned.normalized_name.clone(), cloned);
+    }
+
+    // 2. Déjà observés dans la session mais plus en cours
+    for (norm, prev) in seen_apps {
+        if map.contains_key(norm) {
+            continue;
+        }
+        let mut inactive = prev.clone();
+        inactive.running = false;
+        inactive.instance_count = 0;
+        inactive.ram_mb = 0;
+        inactive.cpu_percent = 0.0;
+        inactive.gpu_percent = 0.0;
+        inactive.vram_mb = 0;
+        inactive.impact_score = 0.0;
+        inactive.has_visible_window = false;
+        inactive.safe_to_kill = safety::is_safe_to_kill_process(&inactive.name);
+        map.insert(norm.clone(), inactive);
+    }
+
+    // 3. Règles kill_processes absentes du live
+    for rule in &snap.config.kill_processes {
+        let norm = safety::normalize_process_name(&rule.name);
+        if norm.is_empty() || map.contains_key(&norm) {
+            continue;
+        }
+        let (display_name, app_role) = match safety::friendly_app_info(&rule.name) {
+            Some((n, r)) => (n.to_string(), r.to_string()),
+            None => (prettify_exe(&rule.name), "Application".to_string()),
+        };
+        let is_stk = safety::is_safe_to_kill_process(&rule.name);
+        map.insert(
+            norm.clone(),
+            AnalyzedApp {
                 name: rule.name.clone(),
+                normalized_name: norm,
+                display_name,
+                app_role,
+                window_title: None,
+                instance_count: 0,
+                ram_mb: 0,
+                cpu_percent: 0.0,
+                gpu_percent: 0.0,
+                vram_mb: 0,
+                has_visible_window: false,
+                is_windows_internal: safety::is_windows_internal_process(&rule.name),
+                running: false,
+                safe_to_kill: is_stk,
+                suggested_category: rule.category,
+                status: AppStopStatus::KillDisabled,
+                stoppable: true,
+                impact_score: 0.0,
+            },
+        );
+    }
+
+    // 4. Entrées whitelist globale absentes du live
+    for name in &snap.config.whitelist_processes {
+        let norm = safety::normalize_process_name(name);
+        if norm.is_empty() || map.contains_key(&norm) {
+            continue;
+        }
+        let (display_name, app_role) = match safety::friendly_app_info(name) {
+            Some((n, r)) => (n.to_string(), r.to_string()),
+            None => (prettify_exe(name), "Application".to_string()),
+        };
+        map.insert(
+            norm.clone(),
+            AnalyzedApp {
+                name: name.clone(),
+                normalized_name: norm,
+                display_name,
+                app_role,
+                window_title: None,
+                instance_count: 0,
+                ram_mb: 0,
+                cpu_percent: 0.0,
+                gpu_percent: 0.0,
+                vram_mb: 0,
+                has_visible_window: false,
+                is_windows_internal: safety::is_windows_internal_process(name),
+                running: false,
+                safe_to_kill: safety::is_safe_to_kill_process(name),
+                suggested_category: ResourceCategory::Ram,
+                status: AppStopStatus::Whitelisted,
+                stoppable: false,
+                impact_score: 0.0,
+            },
+        );
+    }
+
+    // 5. Préliste STK complète même si non lancée actuellement
+    for entry in safety::SAFE_TO_KILL_PROCESSES {
+        if map.contains_key(entry.name) {
+            continue;
+        }
+        map.insert(
+            entry.name.to_string(),
+            AnalyzedApp {
+                name: entry.exe_name.to_string(),
+                normalized_name: entry.name.to_string(),
+                display_name: entry.display_name.to_string(),
+                app_role: entry.role.to_string(),
+                window_title: None,
+                instance_count: 0,
+                ram_mb: 0,
+                cpu_percent: 0.0,
+                gpu_percent: 0.0,
+                vram_mb: 0,
+                has_visible_window: false,
+                is_windows_internal: safety::is_windows_internal_process(entry.exe_name),
+                running: false,
+                safe_to_kill: true,
+                suggested_category: entry.category,
+                status: AppStopStatus::StoppableCandidate,
+                stoppable: true,
+                impact_score: 0.0,
+            },
+        );
+    }
+
+    // Reclassification en direct selon config courante (Kill / Whitelist / Denylist)
+    let mut out: Vec<AnalyzedApp> = map
+        .into_values()
+        .map(|mut a| {
+            let norm = a.normalized_name.clone();
+            if norm == "idle" {
+                a.status = AppStopStatus::Protected("processus système inactif");
+            } else if let Some(reason) = safety::denylist_reason_process(&a.name) {
+                a.status = AppStopStatus::Protected(reason);
+            } else if safety::is_watched_process(&a.name, &snap.config.watch_processes) {
+                a.status = AppStopStatus::Protected("jeu surveillé (watch_processes)");
+            } else if safety::is_whitelisted_process(&a.name, &snap.config.whitelist_processes) {
+                a.status = AppStopStatus::Whitelisted;
+            } else if let Some(rule) = snap
+                .config
+                .kill_processes
+                .iter()
+                .find(|r| safety::normalize_process_name(&r.name) == norm)
+            {
+                a.status = if rule.enabled {
+                    AppStopStatus::KillEnabled
+                } else {
+                    AppStopStatus::KillDisabled
+                };
+            } else if a.safe_to_kill {
+                a.status = AppStopStatus::StoppableCandidate;
+            }
+            a.stoppable = matches!(
+                a.status,
+                AppStopStatus::KillEnabled
+                    | AppStopStatus::KillDisabled
+                    | AppStopStatus::StoppableCandidate
+            );
+            a
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        b.running
+            .cmp(&a.running)
+            .then_with(|| {
+                b.impact_score
+                    .partial_cmp(&a.impact_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.safe_to_kill.cmp(&a.safe_to_kill))
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+    });
+    out
+}
+
+pub fn build_service_rules_meta(snap: &UiSnapshot) -> Vec<ServiceRuleMeta> {
+    let mut map: BTreeMap<String, ServiceRuleMeta> = BTreeMap::new();
+
+    // 1. Services configurés dans config.stop_services
+    for (idx, rule) in snap.config.stop_services.iter().enumerate() {
+        let norm = safety::normalize_service_name(&rule.name);
+        if norm.is_empty() {
+            continue;
+        }
+        let stk = safety::safe_to_kill_service_info(&rule.name);
+        let denied_reason = safety::denylist_reason_service(&rule.name);
+        map.insert(
+            norm,
+            ServiceRuleMeta {
+                configured_idx: Some(idx),
+                name: rule.name.clone(),
+                display_name: stk
+                    .map(|s| s.display_name.to_string())
+                    .unwrap_or_else(|| rule.name.clone()),
                 enabled: rule.enabled,
+                running: false,
+                safe_to_kill: stk.is_some(),
+                stk_reason: stk.map(|s| s.reason_fr),
                 denied: denied_reason.is_some(),
                 denied_reason,
-                note: rule.note.clone(),
-            }
-        })
-        .collect()
+                note: if !rule.note.is_empty() {
+                    rule.note.clone()
+                } else {
+                    stk.map(|s| s.reason_fr.to_string()).unwrap_or_default()
+                },
+            },
+        );
+    }
+
+    // 2. Services live détectés via SCM
+    for svc in snap.live_services.iter() {
+        let norm = safety::normalize_service_name(&svc.name);
+        if norm.is_empty() {
+            continue;
+        }
+        let stk = safety::safe_to_kill_service_info(&svc.name);
+        let denied_reason = safety::denylist_reason_service(&svc.name);
+        map.entry(norm)
+            .and_modify(|m| {
+                m.running = svc.running;
+                if !svc.display_name.trim().is_empty() && m.display_name == m.name {
+                    m.display_name = svc.display_name.clone();
+                }
+            })
+            .or_insert_with(|| ServiceRuleMeta {
+                configured_idx: None,
+                name: svc.name.clone(),
+                display_name: if !svc.display_name.trim().is_empty() {
+                    svc.display_name.clone()
+                } else {
+                    stk.map(|s| s.display_name.to_string())
+                        .unwrap_or_else(|| svc.name.clone())
+                },
+                enabled: false,
+                running: svc.running,
+                safe_to_kill: stk.is_some(),
+                stk_reason: stk.map(|s| s.reason_fr),
+                denied: denied_reason.is_some(),
+                denied_reason,
+                note: stk.map(|s| s.reason_fr.to_string()).unwrap_or_default(),
+            });
+    }
+
+    // 3. Préliste STK services même non présents/arrêtés
+    for stk in safety::SAFE_TO_KILL_SERVICES {
+        let norm = safety::normalize_service_name(stk.name);
+        if map.contains_key(&norm) {
+            continue;
+        }
+        map.insert(
+            norm,
+            ServiceRuleMeta {
+                configured_idx: None,
+                name: stk.name.to_string(),
+                display_name: stk.display_name.to_string(),
+                enabled: false,
+                running: false,
+                safe_to_kill: true,
+                stk_reason: Some(stk.reason_fr),
+                denied: false,
+                denied_reason: None,
+                note: stk.reason_fr.to_string(),
+            },
+        );
+    }
+
+    let mut list: Vec<ServiceRuleMeta> = map.into_values().collect();
+    list.sort_by(|a, b| {
+        b.enabled
+            .cmp(&a.enabled)
+            .then_with(|| b.safe_to_kill.cmp(&a.safe_to_kill))
+            .then_with(|| b.running.cmp(&a.running))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+    });
+    list
 }
 
 #[cfg(test)]
@@ -561,6 +877,8 @@ mod tests {
             net_active: false,
             net_status: "OK".to_string(),
             net_analysis: None,
+            live_services: std::sync::Arc::new(Vec::new()),
+            active_snapshot: None,
             notification_seq: 0,
             notices: Default::default(),
             update_status: crate::gui::controller::UpdateStatus::Idle,
@@ -593,6 +911,8 @@ mod tests {
                 vram_mb: 0,
                 has_visible_window: true,
                 is_windows_internal: false,
+                running: true,
+                safe_to_kill: false,
                 suggested_category: ResourceCategory::Ram,
                 status: AppStopStatus::BackgroundOther,
                 stoppable: false,
@@ -612,6 +932,8 @@ mod tests {
             vram_mb: 20,
             has_visible_window: false,
             is_windows_internal: false,
+            running: true,
+            safe_to_kill: true,
             suggested_category: ResourceCategory::Ram,
             status: AppStopStatus::StoppableCandidate,
             stoppable: true,
@@ -646,5 +968,84 @@ mod tests {
         assert_eq!(games[0].label, "League of Legends");
         assert_eq!(games[1].label, "cs2");
         assert_eq!(games[2].label, "eldenring");
+    }
+
+    #[test]
+    fn truncates_long_game_names_with_ellipsis() {
+        assert_eq!(truncate_ellipsis("Aucun jeu détecté", 18), "Aucun jeu détecté");
+        assert_eq!(
+            truncate_ellipsis("VALORANT-Win64-Shipping.exe", 18),
+            "VALORANT-Win64-Sh…"
+        );
+    }
+
+    #[test]
+    fn analyzer_catalog_keeps_inactive_seen_and_stk_entries() {
+        let mut cfg = Config::default();
+        cfg.kill_processes.push(crate::config::ProcessRule {
+            name: "CustomOld.exe".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: true,
+            force_kill: false,
+            relaunch_on_exit: true,
+            note: String::new(),
+        });
+        let snap = sample_snapshot(cfg, Vec::new());
+        let mut seen = HashMap::new();
+        seen.insert(
+            "myseenapp".to_string(),
+            AnalyzedApp {
+                name: "MySeenApp.exe".to_string(),
+                normalized_name: "myseenapp".to_string(),
+                display_name: "My Seen App".to_string(),
+                app_role: "App ouverte".to_string(),
+                window_title: None,
+                instance_count: 1,
+                ram_mb: 80,
+                cpu_percent: 1.0,
+                gpu_percent: 0.0,
+                vram_mb: 0,
+                has_visible_window: true,
+                is_windows_internal: false,
+                running: true,
+                safe_to_kill: false,
+                suggested_category: ResourceCategory::Ram,
+                status: AppStopStatus::StoppableCandidate,
+                stoppable: true,
+                impact_score: 120.0,
+            },
+        );
+        let catalog = build_analyzer_catalog(&snap, &seen);
+        let old = catalog.iter().find(|a| a.normalized_name == "customold").unwrap();
+        assert!(!old.running);
+        assert_eq!(old.status, AppStopStatus::KillEnabled);
+        let seen_entry = catalog.iter().find(|a| a.normalized_name == "myseenapp").unwrap();
+        assert!(!seen_entry.running);
+        assert_eq!(seen_entry.ram_mb, 0);
+        let nord = catalog
+            .iter()
+            .find(|a| a.normalized_name == "nordsec-threatprotection-service")
+            .unwrap();
+        assert!(nord.safe_to_kill);
+        assert!(!nord.running);
+        assert_eq!(nord.status, AppStopStatus::StoppableCandidate);
+    }
+
+    #[test]
+    fn service_catalog_merges_live_and_stk_services() {
+        let mut snap = sample_snapshot(Config::default(), Vec::new());
+        snap.live_services = std::sync::Arc::new(vec![optimizer::LiveWindowsService {
+            name: "nordsec-threatprotection-service".to_string(),
+            display_name: "NordSec Threat Protection".to_string(),
+            running: true,
+        }]);
+        let list = build_service_rules_meta(&snap);
+        let nord = list
+            .iter()
+            .find(|s| s.name == "nordsec-threatprotection-service")
+            .unwrap();
+        assert!(nord.running);
+        assert!(nord.safe_to_kill);
+        assert!(!nord.denied);
     }
 }

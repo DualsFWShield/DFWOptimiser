@@ -18,6 +18,37 @@ pub struct RelaunchEntry {
     pub args: Vec<String>,
 }
 
+/// Application capturée dans le snapshot exact au lancement du mode jeu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotApp {
+    pub name: String,
+    pub display_name: String,
+    pub executable_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aumid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub had_visible_window: bool,
+    #[serde(default)]
+    pub pid_count: usize,
+    #[serde(default)]
+    pub excluded_from_relaunch: bool,
+    #[serde(default)]
+    pub closed: bool,
+}
+
+/// Snapshot figé de tout ce qui tournait juste avant l'activation du mode jeu.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub captured_at_unix: u64,
+    pub reason: String,
+    #[serde(default)]
+    pub apps: Vec<SnapshotApp>,
+    #[serde(default)]
+    pub services: Vec<String>,
+}
+
 /// État persistant d'une session d'optimisation active.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionState {
@@ -32,6 +63,8 @@ pub struct SessionState {
     pub relaunch_processes: Vec<RelaunchEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_rollback: Option<NetworkRollbackState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SessionSnapshot>,
 }
 
 impl SessionState {
@@ -45,6 +78,7 @@ impl SessionState {
             original_power_plan_guid: None,
             relaunch_processes: Vec::new(),
             network_rollback: None,
+            snapshot: None,
         }
     }
 
@@ -78,6 +112,7 @@ pub struct RestoreReport {
     pub services_restored: usize,
     pub power_plan_restored: bool,
     pub processes_relaunched: usize,
+    pub relaunched_names: Vec<String>,
     pub network_restored: bool,
     pub failures: Vec<RestoreFailure>,
     pub state_file_removed: bool,
@@ -296,6 +331,7 @@ pub fn restore_from_state(
         original_power_plan_guid: None,
         relaunch_processes: Vec::new(),
         network_rollback: None,
+        snapshot: None,
     };
 
     // 1. Plan d'alimentation
@@ -343,7 +379,10 @@ pub fn restore_from_state(
             );
         }
         match restorer.relaunch_process(&entry) {
-            Ok(()) => report.processes_relaunched += 1,
+            Ok(()) => {
+                report.processes_relaunched += 1;
+                report.relaunched_names.push(entry.name);
+            }
             Err(error) => {
                 report.failures.push(RestoreFailure {
                     kind: "process",
