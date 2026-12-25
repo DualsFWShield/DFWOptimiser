@@ -10,4 +10,5 @@ pub mod network;
 pub mod optimizer;
 pub mod safety;
 pub mod state;
+pub mod updater;
 pub mod win_utils;

@@ -15,6 +15,7 @@ use crate::network::{self, DnsPreset, NetworkAnalysisReport, NetworkRoutingMode,
 use crate::optimizer::{self, WindowsSystemRestorer};
 use crate::safety;
 use crate::state;
+use crate::updater::{self, ReleaseInfo, UpdateCheckResult};
 use crate::win_utils;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -35,6 +36,12 @@ pub enum WorkerCommand {
     OptimizeAll,
     RunDryRun,
     ToggleAutoOptimizeOnGameStart,
+    ToggleAutoCheckUpdates,
+    CheckForUpdates {
+        manual: bool,
+    },
+    InstallUpdateAndRestart,
+    CancelUpdateDownload,
     ToggleProcess(usize),
     ToggleForceKill(usize),
     ToggleRelaunch(usize),
@@ -129,7 +136,28 @@ struct DiskRuntimeCache {
     scans: HashMap<String, ScanResult>,
 }
 
-/// État instantané consommé en lecture par le rendu GDI.
+/// État courant de la recherche / du téléchargement de mise à jour.
+#[derive(Debug, Clone, Default)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        checked_version: String,
+    },
+    Available(ReleaseInfo),
+    Downloading {
+        version: String,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    Applying {
+        version: String,
+    },
+    Error(String),
+}
+
+/// État instantané consommé en lecture par le rendu natif.
 #[derive(Debug, Clone)]
 pub struct UiSnapshot {
     pub elevated: bool,
@@ -167,6 +195,8 @@ pub struct UiSnapshot {
     pub net_analysis: Option<NetworkAnalysisReport>,
     pub notification_seq: u64,
     pub last_notification: Option<(String, String)>,
+    pub update_status: UpdateStatus,
+    pub update_restart_pending: bool,
     pub logs: VecDeque<String>,
 }
 
@@ -205,6 +235,8 @@ impl UiSnapshot {
             net_analysis: None,
             notification_seq: 0,
             last_notification: None,
+            update_status: UpdateStatus::Idle,
+            update_restart_pending: false,
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
         }
     }
@@ -740,6 +772,17 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                     "activé"
                 } else {
                     "désactivé"
+                }
+            )))
+        }
+        WorkerCommand::ToggleAutoCheckUpdates => {
+            cfg.auto_check_updates = !cfg.auto_check_updates;
+            Ok(Some(format!(
+                "Vérification auto des mises à jour : {}",
+                if cfg.auto_check_updates {
+                    "activée"
+                } else {
+                    "désactivée"
                 }
             )))
         }
@@ -1790,6 +1833,10 @@ fn worker_loop(
     }
     let disk_cache = Arc::new(Mutex::new(DiskRuntimeCache::default()));
     let disk_cancel = Arc::new(AtomicBool::new(false));
+    let update_busy = Arc::new(AtomicBool::new(false));
+    let update_cancel = Arc::new(AtomicBool::new(false));
+    let startup_at = Instant::now();
+    let mut auto_update_checked = false;
     let net_runtime = Arc::new(Mutex::new(NetworkRuntime::default()));
     let mut net_monitor = metrics::NetworkThroughputMonitor::new();
     let mut last_live_ping: Option<f64> = None;
@@ -1868,6 +1915,7 @@ fn worker_loop(
             Ok(cmd) => match cmd {
                 WorkerCommand::Shutdown => {
                     disk_cancel.store(true, Ordering::SeqCst);
+                    update_cancel.store(true, Ordering::SeqCst);
                     if let Ok(mut rt) = net_runtime.lock() {
                         rt.stop_all();
                     }
@@ -2130,7 +2178,39 @@ fn worker_loop(
                         notify.as_ref(),
                     );
                 }
+                WorkerCommand::CheckForUpdates { manual } => {
+                    spawn_update_check(
+                        manual,
+                        Arc::clone(&update_busy),
+                        Arc::clone(&shared),
+                        Arc::clone(&notify),
+                    );
+                }
+                WorkerCommand::InstallUpdateAndRestart => {
+                    let release = {
+                        let s = shared.lock().unwrap();
+                        match &s.update_status {
+                            UpdateStatus::Available(r) => Some(r.clone()),
+                            _ => None,
+                        }
+                    };
+                    if let Some(rel) = release {
+                        spawn_update_install(
+                            rel,
+                            opts.config_path.clone(),
+                            opts.start_minimized,
+                            Arc::clone(&update_busy),
+                            Arc::clone(&update_cancel),
+                            Arc::clone(&shared),
+                            Arc::clone(&notify),
+                        );
+                    }
+                }
+                WorkerCommand::CancelUpdateDownload => {
+                    update_cancel.store(true, Ordering::SeqCst);
+                }
                 WorkerCommand::ToggleAutoOptimizeOnGameStart
+                | WorkerCommand::ToggleAutoCheckUpdates
                 | WorkerCommand::ToggleProcess(_)
                 | WorkerCommand::ToggleForceKill(_)
                 | WorkerCommand::ToggleRelaunch(_)
@@ -2226,6 +2306,18 @@ fn worker_loop(
                 },
             },
             Err(RecvTimeoutError::Timeout) => {
+                if !auto_update_checked
+                    && active_config.auto_check_updates
+                    && startup_at.elapsed() >= Duration::from_secs(4)
+                {
+                    auto_update_checked = true;
+                    spawn_update_check(
+                        false,
+                        Arc::clone(&update_busy),
+                        Arc::clone(&shared),
+                        Arc::clone(&notify),
+                    );
+                }
                 let detection = detect::detect_game_with_options(
                     &active_config.watch_processes,
                     active_config.detect_known_games,
@@ -2453,6 +2545,151 @@ fn worker_loop(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+}
+
+fn spawn_update_check(
+    manual: bool,
+    busy: Arc<AtomicBool>,
+    shared: Arc<Mutex<UiSnapshot>>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
+) {
+    if busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    update_and_notify(&shared, notify.as_ref(), |s| {
+        s.update_status = UpdateStatus::Checking;
+        if manual {
+            s.push_log("[MAJ] Recherche de mise à jour sur GitHub Releases...");
+        }
+    });
+
+    thread::spawn(move || {
+        let res = updater::check_for_updates();
+        busy.store(false, Ordering::SeqCst);
+        update_and_notify(&shared, notify.as_ref(), |s| match res {
+            Ok(UpdateCheckResult::UpToDate { latest }) => {
+                s.update_status = UpdateStatus::UpToDate {
+                    checked_version: latest.display_version.clone(),
+                };
+                if manual {
+                    s.push_log(format!(
+                        "[MAJ] DFWOptimizer est à jour ({}).",
+                        latest.display_version
+                    ));
+                }
+            }
+            Ok(UpdateCheckResult::UpdateAvailable(rel)) => {
+                let ver = rel.display_version.clone();
+                s.push_log(format!(
+                    "[MAJ] Mise à jour disponible : {ver} ({:.2} Mo).",
+                    rel.gui_size as f64 / (1024.0 * 1024.0)
+                ));
+                s.notification_seq += 1;
+                s.last_notification = Some((
+                    "Mise à jour disponible".to_string(),
+                    format!("Version {ver} prête à installer."),
+                ));
+                s.update_status = UpdateStatus::Available(rel);
+            }
+            Err(err) => {
+                if manual {
+                    s.update_status = UpdateStatus::Error(err.clone());
+                    s.push_log(format!("[MAJ ERR] {err}"));
+                } else {
+                    // Silencieux si la vérification automatique échoue (hors-ligne, DNS, etc.)
+                    s.update_status = UpdateStatus::Idle;
+                }
+            }
+        });
+    });
+}
+
+fn spawn_update_install(
+    release: ReleaseInfo,
+    config_path: std::path::PathBuf,
+    start_minimized: bool,
+    busy: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    shared: Arc<Mutex<UiSnapshot>>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
+) {
+    if busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    cancel.store(false, Ordering::SeqCst);
+    let version = release.display_version.clone();
+    let total_est = release.gui_size;
+    update_and_notify(&shared, notify.as_ref(), |s| {
+        s.update_status = UpdateStatus::Downloading {
+            version: version.clone(),
+            downloaded_bytes: 0,
+            total_bytes: total_est,
+        };
+        s.push_log(format!(
+            "[MAJ] Téléchargement et vérification SHA-256 de {version}..."
+        ));
+    });
+
+    thread::spawn(move || {
+        let mut last_tick = Instant::now();
+        let stage_res = updater::download_and_stage_update(&release, &cancel, &mut |done, total| {
+            if last_tick.elapsed() >= Duration::from_millis(100) || (total > 0 && done >= total) {
+                last_tick = Instant::now();
+                update_and_notify(&shared, notify.as_ref(), |s| {
+                    s.update_status = UpdateStatus::Downloading {
+                        version: version.clone(),
+                        downloaded_bytes: done,
+                        total_bytes: total,
+                    };
+                });
+            }
+        });
+
+        let staged = match stage_res {
+            Ok(st) => st,
+            Err(err) => {
+                busy.store(false, Ordering::SeqCst);
+                let cancelled = err.to_ascii_lowercase().contains("annul");
+                update_and_notify(&shared, notify.as_ref(), |s| {
+                    if cancelled {
+                        s.update_status = UpdateStatus::Available(release);
+                        s.push_log("[MAJ] Téléchargement annulé.");
+                    } else {
+                        s.update_status = UpdateStatus::Error(err.clone());
+                        s.push_log(format!("[MAJ ERR] {err}"));
+                    }
+                });
+                return;
+            }
+        };
+
+        update_and_notify(&shared, notify.as_ref(), |s| {
+            s.update_status = UpdateStatus::Applying {
+                version: version.clone(),
+            };
+            s.push_log("[MAJ] Vérification SHA-256 OK — lancement du remplacement et redémarrage...");
+        });
+
+        let default_cfg = crate::cli::default_config_path();
+        let custom_cfg = (config_path != default_cfg).then_some(config_path.as_path());
+        let spawn_res = updater::spawn_apply_update_and_restart(&staged, custom_cfg, start_minimized);
+        busy.store(false, Ordering::SeqCst);
+
+        match spawn_res {
+            Ok(()) => {
+                update_and_notify(&shared, notify.as_ref(), |s| {
+                    s.update_restart_pending = true;
+                });
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&staged.staging_dir);
+                update_and_notify(&shared, notify.as_ref(), |s| {
+                    s.update_status = UpdateStatus::Error(err.clone());
+                    s.push_log(format!("[MAJ ERR] {err}"));
+                });
+            }
+        }
+    });
 }
 
 #[cfg(test)]

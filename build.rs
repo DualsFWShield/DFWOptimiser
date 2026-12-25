@@ -40,7 +40,61 @@ fn find_windres() -> Option<&'static str> {
     None
 }
 
+fn resolve_git_sha() -> String {
+    if let Ok(sha) = env::var("GITHUB_SHA") {
+        let trimmed = sha.trim();
+        if trimmed.len() >= 7 {
+            return trimmed[..7].to_ascii_lowercase();
+        }
+    }
+    if let Ok(output) = Command::new("git")
+        .args(["rev-parse", "--short=7", "HEAD"])
+        .output()
+    {
+        if output.status.success() {
+            let s = String::from_utf8_lossy(&output.stdout).trim().to_ascii_lowercase();
+            if s.len() >= 7 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+                return s[..7].to_string();
+            }
+        }
+    }
+    "dev".to_string()
+}
+
+fn emit_version_metadata() {
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-env-changed=GITHUB_RUN_NUMBER");
+    println!("cargo:rerun-if-env-changed=DFW_RELEASE_VERSION");
+    println!("cargo:rerun-if-changed=.git/HEAD");
+
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let git_sha = resolve_git_sha();
+    let build_number = env::var("GITHUB_RUN_NUMBER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or_else(|| "0".to_string());
+
+    let display_version = env::var("DFW_RELEASE_VERSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if build_number != "0" {
+                format!("{pkg_version}-build.{build_number}")
+            } else {
+                format!("{pkg_version} ({git_sha})")
+            }
+        });
+
+    println!("cargo:rustc-env=DFW_GIT_SHA={git_sha}");
+    println!("cargo:rustc-env=DFW_BUILD_NUMBER={build_number}");
+    println!("cargo:rustc-env=DFW_DISPLAY_VERSION={display_version}");
+}
+
 fn main() {
+    emit_version_metadata();
+
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/DFWOptimizer.ico");
 

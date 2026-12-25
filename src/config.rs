@@ -84,6 +84,9 @@ pub struct Config {
     /// Active automatiquement le mode jeu (fermeture des apps + optimisations) à la détection d'un jeu.
     #[serde(default = "default_true")]
     pub auto_optimize_on_game_start: bool,
+    /// Vérifie automatiquement la disponibilité d'une mise à jour au démarrage de la GUI.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default = "default_true")]
     pub manage_power_plan: bool,
     #[serde(default = "default_power_plan_guid")]
@@ -150,6 +153,7 @@ impl Default for Config {
             detect_known_games: true,
             detect_fullscreen_d3d: true,
             auto_optimize_on_game_start: true,
+            auto_check_updates: true,
             manage_power_plan: true,
             game_power_plan_guid: default_power_plan_guid(),
             relaunch_all_closed_apps: true,

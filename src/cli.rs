@@ -25,6 +25,7 @@ use std::path::PathBuf;
                 "net_optimize",
                 "net_restore",
                 "set_relay",
+                "check_update",
                 "init_config",
             ])
             .multiple(false)
@@ -115,6 +116,10 @@ pub struct Cli {
     #[arg(long, value_name = "CLE")]
     pub tunnel_key: Option<String>,
 
+    /// Vérifie si une nouvelle version est disponible sur GitHub Releases.
+    #[arg(long)]
+    pub check_update: bool,
+
     /// Génère le fichier config.json par défaut s'il n'existe pas déjà.
     #[arg(long)]
     pub init_config: bool,
@@ -151,6 +156,7 @@ pub enum Mode {
     NetOptimize,
     NetRestore,
     SetRelay,
+    CheckUpdate,
     InitConfig,
 }
 
@@ -179,6 +185,8 @@ impl Cli {
             Mode::NetRestore
         } else if self.set_relay {
             Mode::SetRelay
+        } else if self.check_update {
+            Mode::CheckUpdate
         } else if self.off || self.restore {
             Mode::Restore
         } else if self.on {

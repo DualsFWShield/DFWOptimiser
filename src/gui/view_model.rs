@@ -522,6 +522,8 @@ mod tests {
             net_analysis: None,
             notification_seq: 0,
             last_notification: None,
+            update_status: crate::gui::controller::UpdateStatus::Idle,
+            update_restart_pending: false,
             logs: Default::default(),
         }
     }

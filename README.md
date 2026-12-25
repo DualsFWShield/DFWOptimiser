@@ -34,6 +34,7 @@ DFWOptimizer est composé de **deux binaires natifs** partageant le même cœur 
 | **Réseau & Ping (`Système → Réseau & Ping`)** | Portage **100 % Rust** d'*AetherRoute V7* et *NGXSMK GameNet Optimizer*. Diagnostic natif Win32 (`GetAdaptersAddresses`, `IcmpSendEcho`/`IcmpSendEcho2Ex`, découverte Path MTU DF) indépendant de la langue. Optimisations réversibles : **Nagle** (`TcpAckFrequency`, `TCPNoDelay`), **MMCSS** (`NetworkThrottlingIndex`, `SystemResponsiveness`), **QoS DSCP 46** pour les jeux UDP, **bascule DNS** (Cloudflare, Google, Quad9, OpenDNS), économie d'énergie NIC, LSO IPv4, WLAN autoconfig, **MTU**. Modes de routage **Split Route** (pré-routage des 12 CIDRs Riot Direct + sniffer UDP passif `GetExtendedUdpTable`, zéro `OpenProcess`), **Wi-Fi Only** (avec **relais transparent DNS/TLS** WinHTTP WSS dual Render/Cloudflare, clé chiffrée **DPAPI**, proxy HTTP Windows intact) et **Ethernet/USB Only**. |
 | **Rollback atomique (`state.json`)** | Enregistre de façon atomique (fichier temporaire + `sync_all` + `rename`) chaque modification *avant* exécution (services, plan d'alim, relances, routes IPv4, DNS, pare-feu, QoS, Nagle, MMCSS, MTU, WLAN). En cas de crash ou redémarrage forcé, l'état précédent est restauré automatiquement au lancement suivant ou via `--restore`. |
 | **Interface GUI (dashboard)** | La première page est un **dashboard d'accueil épuré** avec deux gros boutons : **`Activer le mode jeu`** (ferme les apps armées + services, plan Performances élevées, RAM, VRAM et réseau, **sans** nettoyer le disque) et **`Optimiser`** (RAM, VRAM, CPU, réseau et nettoyage disque **sans fermer aucune app**, et sans afficher « Mode jeu actif »). La barre de titre n'affiche qu'un statut : **`Mode jeu désactivé`**, **`Mode jeu activé`** ou **`Optimisation en cours`**. Le dashboard affiche l'état de la surveillance et 4 cartes : **stockage libéré**, **RAM libérée** et **apps fermées depuis le début** (cumul persisté dans `lifetime_stats.json`), plus la RAM libre actuelle. La navigation est regroupée en **5 onglets** : **Accueil**, **Applications** (Analyse / À fermer / Whitelist), **Nettoyage** (RAM / Disque), **Système** (Services / Réseau & Ping) et **Paramètres**. Le thème sombre/clair, le statut administrateur (avec bouton *Relancer en administrateur*), le réglage **mode jeu automatique au lancement d'un jeu** (`auto_optimize_on_game_start`), la **whitelist par jeu** et les exclusions de relance sont dans **Paramètres**. |
+| **Mises à jour intégrées (`Installer et redémarrer`)** | Vérification automatique ou manuelle sur GitHub Releases (WinHTTP HTTPS natif, redirections strictement limitées à `*.github.com` / `*.githubusercontent.com`), contrôle d'empreinte **SHA-256 pure-Rust** contre `SHA256SUMS.txt` + validation d'en-tête PE, et remplacement atomique de `DFWOptimizer.exe` / `DFWOptimizer-cli.exe` avec redémarrage immédiat — sans retélécharger `DFWOptimizer-setup.exe`. |
 | **System Tray & mode silencieux** | Fermer la fenêtre réduit l'app dans la zone de notification (`--minimized`). Logo vectoriel bleu/cyan (veille) / vert (mode jeu actif). Clic molette : nettoyage RAM rapide. Clic droit : pilotage complet ou quitter en restaurant. |
 
 ---
@@ -154,6 +155,9 @@ Binaires générés :
 
 # État courant (élévation, jeu détecté, state.json, RAM/CPU/VRAM)
 .\DFWOptimizer-cli.exe --status
+
+# Rechercher une mise à jour sur GitHub Releases
+.\DFWOptimizer-cli.exe --check-update
 
 # Analyser en temps réel les apps consommant RAM/CPU/GPU/VRAM
 .\DFWOptimizer-cli.exe --analyze

@@ -32,7 +32,34 @@ jobs:
       - name: Run unit tests
         run: cargo test
 
+      - name: Compute release version metadata
+        id: version
+        run: |
+          $cargoContent = Get-Content -Raw Cargo.toml
+          if ($cargoContent -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVersion = $matches[1]
+          } else {
+            $cargoVersion = '0.1.0'
+          }
+
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tagName = $env:GITHUB_REF_NAME
+            $displayVersion = $tagName
+            $numericPart = ($tagName -replace '^v', '') -replace '[^0-9.].*$', ''
+            $appVersion = if ($numericPart -match '^\d+\.\d+\.\d+(\.\d+)?$') { $numericPart } else { $cargoVersion }
+          } else {
+            $tagName = 'latest'
+            $displayVersion = "$cargoVersion-build.$env:GITHUB_RUN_NUMBER"
+            $appVersion = "$cargoVersion.$env:GITHUB_RUN_NUMBER"
+          }
+
+          "tag_name=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "display_version=$displayVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "app_version=$appVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Build release binaries (CLI + GUI)
+        env:
+          DFW_RELEASE_VERSION: ${{ steps.version.outputs.display_version }}
         run: cargo build --release
 
       - name: Build Inno Setup installer
@@ -57,23 +84,9 @@ jobs:
             }
           }
 
-          $cargoContent = Get-Content -Raw Cargo.toml
-          if ($cargoContent -match '(?m)^version\s*=\s*"([^"]+)"') {
-            $cargoVersion = $matches[1]
-          } else {
-            $cargoVersion = '0.1.0'
-          }
-
-          if ($env:GITHUB_REF -like 'refs/tags/v*') {
-            $tagName = $env:GITHUB_REF_NAME
-            $displayVersion = $tagName
-            $numericPart = ($tagName -replace '^v', '') -replace '[^0-9.].*$', ''
-            $appVersion = if ($numericPart -match '^\d+\.\d+\.\d+(\.\d+)?$') { $numericPart } else { $cargoVersion }
-          } else {
-            $tagName = 'latest'
-            $displayVersion = "$cargoVersion-build.$env:GITHUB_RUN_NUMBER"
-            $appVersion = "$cargoVersion.$env:GITHUB_RUN_NUMBER"
-          }
+          $tagName = '${{ steps.version.outputs.tag_name }}'
+          $displayVersion = '${{ steps.version.outputs.display_version }}'
+          $appVersion = '${{ steps.version.outputs.app_version }}'
 
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           & $iscc "/DAppVersion=$appVersion" installer\DFWOptimizer.iss
@@ -108,7 +121,7 @@ jobs:
 
           ### Fichiers inclus
           - ``DFWOptimizer-setup.exe`` : installateur Windows 11 avec les deux exécutables (CLI + GUI) et démarrage automatique de la GUI dans la zone de notification (tâche planifiée administrateur).
-          - ``DFWOptimizer.exe`` : application de bureau 100 % Rust native (`iced 0.14` + `tiny-skia` CPU, zéro WebView2, 0 Mo VRAM, console absente, zone de notification).
+          - ``DFWOptimizer.exe`` : application de bureau 100 % Rust native (``iced 0.14`` + ``tiny-skia`` CPU, zéro WebView2, 0 Mo VRAM, console absente, zone de notification).
           - ``DFWOptimizer-cli.exe`` : binaire CLI portable autonome.
           - ``SHA256SUMS.txt`` : empreintes SHA-256.
           "@

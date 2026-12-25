@@ -190,7 +190,7 @@ pub fn resolve_squirrel_launcher(exe_path: &str) -> Option<(String, Vec<String>)
     }
 }
 
-fn quote_windows_arg(arg: &str) -> String {
+pub fn quote_windows_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         return arg.to_string();
     }

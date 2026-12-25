@@ -22,6 +22,7 @@ pub struct GuiOptions {
     pub config_path: PathBuf,
     pub state_path: PathBuf,
     pub start_minimized: bool,
+    pub updated_to: Option<String>,
 }
 
 /// Démarre l'interface graphique native sous Windows.

@@ -9,6 +9,7 @@ use dfw_optimizer::metrics;
 use dfw_optimizer::network::{self, DnsPreset, NetworkRoutingMode};
 use dfw_optimizer::optimizer::{self, WindowsSystemRestorer};
 use dfw_optimizer::state;
+use dfw_optimizer::updater::{self, UpdateCheckResult};
 use dfw_optimizer::win_utils;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,10 +78,41 @@ fn run() -> Result<(), String> {
             cli.worker_url.as_deref(),
             cli.tunnel_key.as_deref(),
         ),
+        Mode::CheckUpdate => run_check_update(),
         Mode::Restore => run_restore(&state_path, cli.verbose),
         Mode::On => run_on(&config_path, &state_path, cli.dry_run, cli.verbose),
         Mode::Watch => run_watch(&config_path, &state_path, cli.dry_run, cli.verbose, &shutdown),
     }
+}
+
+fn run_check_update() -> Result<(), String> {
+    println!("Version installée : {}", updater::current_display_version());
+    println!("Recherche de mise à jour sur GitHub Releases...");
+    match updater::check_for_updates()? {
+        UpdateCheckResult::UpToDate { latest } => {
+            println!(
+                "À jour — dernière version : {} (SHA-256 : {}…)",
+                latest.display_version,
+                &latest.gui_sha256[..12.min(latest.gui_sha256.len())]
+            );
+        }
+        UpdateCheckResult::UpdateAvailable(rel) => {
+            println!(
+                "Mise à jour disponible : {} ({:.2} Mo)",
+                rel.display_version,
+                rel.gui_size as f64 / (1024.0 * 1024.0)
+            );
+            if !rel.notes_summary.is_empty() {
+                println!("Notes : {}", rel.notes_summary);
+            }
+            println!(
+                "SHA-256 attendu : {}",
+                rel.gui_sha256
+            );
+            println!("Ouvrez DFWOptimizer → Paramètres → « Installer et redémarrer » pour mettre à jour.");
+        }
+    }
+    Ok(())
 }
 
 fn run_net_analyze() -> Result<(), String> {

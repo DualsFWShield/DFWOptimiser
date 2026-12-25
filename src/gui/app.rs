@@ -9,7 +9,7 @@
 use crate::analyzer::{AnalyzedApp, AppStopStatus};
 use crate::config::ResourceCategory;
 use crate::disk_cleaner::DiskCleanPreset;
-use crate::gui::controller::{GuiController, UiSnapshot, WorkerCommand};
+use crate::gui::controller::{GuiController, UiSnapshot, UpdateStatus, WorkerCommand};
 use crate::gui::icon;
 use crate::gui::theme::{self, Palette, Tone};
 use crate::gui::tray::{self, TrayEvent, TrayHandle};
@@ -22,6 +22,7 @@ use crate::gui::GuiOptions;
 use crate::memory_cleaner::MemoryArea;
 use crate::network::{DnsPreset, NetworkRoutingMode};
 use crate::safety;
+use crate::updater;
 use iced::alignment::{Horizontal, Vertical};
 use iced::clipboard;
 use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -434,6 +435,9 @@ fn boot() -> (DfwApp, Task<Message>) {
     };
     app.sync_tray();
     app.sync_pinned_order(true);
+    if let Some(ver) = app.opts.updated_to.clone() {
+        app.push_toast(format!("DFWOptimizer mis à jour vers {ver} !"), Tone::Success);
+    }
 
     let init_task = if app.opts.start_minimized {
         Task::none()
@@ -469,6 +473,9 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             let now = Instant::now();
             app.toasts.retain(|t| t.expires_at > now);
             app.snap = app.controller.snapshot();
+            if app.snap.update_restart_pending {
+                return app.shutdown_and_exit();
+            }
             app.sync_tray();
             app.sync_pinned_order(false);
             if app.snap.notification_seq > app.last_notif_seq {
@@ -929,6 +936,15 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
                     p,
                     armed.to_string(),
                     if active { Tone::Accent } else { Tone::Neutral },
+                    false,
+                ));
+            } else if tab == NavTab::Settings
+                && matches!(app.snap.update_status, UpdateStatus::Available(_))
+            {
+                r = r.push(widgets::pill_badge(
+                    p,
+                    "MAJ".to_string(),
+                    Tone::Accent,
                     false,
                 ));
             }
@@ -1705,7 +1721,133 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         column![prot_card, quick_card].spacing(14).into()
     };
 
-    column![hero, kpis, bottom].spacing(14).width(Length::Fill).into()
+    if let Some(banner) = view_update_banner(app, p) {
+        column![banner, hero, kpis, bottom]
+            .spacing(14)
+            .width(Length::Fill)
+            .into()
+    } else {
+        column![hero, kpis, bottom]
+            .spacing(14)
+            .width(Length::Fill)
+            .into()
+    }
+}
+
+fn view_update_banner<'a>(app: &'a DfwApp, p: Palette) -> Option<Element<'a, Message>> {
+    match &app.snap.update_status {
+        UpdateStatus::Available(rel) => {
+            let size_mb = rel.gui_size as f64 / (1024.0 * 1024.0);
+            Some(
+                container(
+                    row![
+                        column![
+                            row![
+                                widgets::pill_badge(p, "MAJ disponible".to_string(), Tone::Accent, true),
+                                text(format!("Version {} ({size_mb:.2} Mo)", rel.display_version))
+                                    .size(13)
+                                    .color(p.text),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .wrap(),
+                            text(if rel.notes_summary.is_empty() {
+                                "Téléchargement HTTPS sécurisé + vérification SHA-256 + remplacement atomique."
+                                    .to_string()
+                            } else {
+                                rel.notes_summary.clone()
+                            })
+                            .size(11.5)
+                            .color(p.text_dim),
+                        ]
+                        .spacing(4)
+                        .width(Length::Fill),
+                        button(
+                            container(text("Installer et redémarrer").size(12))
+                                .height(Length::Fill)
+                                .align_x(Horizontal::Center)
+                                .align_y(Vertical::Center),
+                        )
+                        .height(34)
+                        .padding([0, 14])
+                        .on_press(Message::SendWorker(WorkerCommand::InstallUpdateAndRestart))
+                        .style(theme::btn_primary(p)),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding([12, 16])
+                .width(Length::Fill)
+                .style(move |_| theme::alert(p, Tone::Accent))
+                .into(),
+            )
+        }
+        UpdateStatus::Downloading {
+            version,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let pct = if *total_bytes > 0 {
+                ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+            } else {
+                0.0
+            };
+            Some(
+                container(
+                    column![
+                        row![
+                            text(format!(
+                                "Téléchargement de la mise à jour {version} ({:.0}%)",
+                                pct
+                            ))
+                            .size(12.5)
+                            .color(p.text)
+                            .width(Length::Fill),
+                            text(format!(
+                                "{} / {}",
+                                view_model::format_bytes_fr(*downloaded_bytes),
+                                view_model::format_bytes_fr(*total_bytes)
+                            ))
+                            .size(11.5)
+                            .color(p.text_dim),
+                            button(
+                                container(text("Annuler").size(11.5))
+                                    .height(Length::Fill)
+                                    .align_x(Horizontal::Center)
+                                    .align_y(Vertical::Center),
+                            )
+                            .height(26)
+                            .padding([0, 10])
+                            .on_press(Message::SendWorker(WorkerCommand::CancelUpdateDownload))
+                            .style(theme::btn_outline(p)),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                        widgets::meter_bar(p, pct, p.accent),
+                    ]
+                    .spacing(8),
+                )
+                .padding([12, 16])
+                .width(Length::Fill)
+                .style(move |_| theme::alert(p, Tone::Accent))
+                .into(),
+            )
+        }
+        UpdateStatus::Applying { version } => Some(
+            container(
+                text(format!(
+                    "Application de la mise à jour {version} et redémarrage automatique…"
+                ))
+                .size(12.5)
+                .color(p.accent),
+            )
+            .padding([12, 16])
+            .width(Length::Fill)
+            .style(move |_| theme::alert(p, Tone::Accent))
+            .into(),
+        ),
+        _ => None,
+    }
 }
 
 fn small_btn<'a>(p: Palette, label: &'static str, msg: Option<Message>) -> Element<'a, Message> {
@@ -3514,12 +3656,17 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
         widgets::pill_badge(p, "Admin".to_string(), Tone::Success, true)
     } else {
         button(
-            row![
-                widgets::icon(widgets::ICON_SHIELD, 13.0, p.on_accent),
-                text("Relancer").size(12),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
+            container(
+                row![
+                    widgets::icon(widgets::ICON_SHIELD, 13.0, p.on_accent),
+                    text("Relancer").size(12),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
         )
         .height(30)
         .padding([0, 11])
@@ -3590,16 +3737,22 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
             ),
             widgets::hairline_h(p),
             button(
-                row![
-                    widgets::icon(widgets::ICON_SHIELD, 14.0, p.text),
-                    text(format!(
-                        "Configurer la whitelist par jeu ({})",
-                        app.snap.config.game_whitelists.len()
-                    ))
-                    .size(12.5),
-                ]
-                .spacing(7)
-                .align_y(Alignment::Center),
+                container(
+                    row![
+                        widgets::icon(widgets::ICON_SHIELD, 14.0, p.text),
+                        text(format!(
+                            "Configurer la whitelist par jeu ({})",
+                            app.snap.config.game_whitelists.len()
+                        ))
+                        .size(12.5),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
             )
             .height(34)
             .width(Length::Fill)
@@ -3688,9 +3841,219 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
     .width(Length::Fill)
     .style(move |_| theme::card(p));
 
-    column![header, top_grid, relaunch_card]
+    let updates_card = view_updates_card(app, p);
+
+    column![header, top_grid, updates_card, relaunch_card]
         .spacing(14)
         .width(Length::Fill)
+        .into()
+}
+
+fn view_updates_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let (badge_label, badge_tone, detail, progress, primary_action): (
+        String,
+        Tone,
+        String,
+        Option<f32>,
+        Element<'a, Message>,
+    ) = match &app.snap.update_status {
+        UpdateStatus::Idle => (
+            "Prêt".to_string(),
+            Tone::Neutral,
+            "Aucune vérification effectuée depuis le démarrage.".to_string(),
+            None,
+            button(
+                container(text("Rechercher une mise à jour").size(12))
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .height(32)
+            .padding([0, 12])
+            .on_press(Message::SendWorker(WorkerCommand::CheckForUpdates {
+                manual: true,
+            }))
+            .style(theme::btn_secondary(p))
+            .into(),
+        ),
+        UpdateStatus::Checking => (
+            "Vérification…".to_string(),
+            Tone::Accent,
+            "Interrogation sécurisée de GitHub Releases…".to_string(),
+            None,
+            button(
+                container(text("Vérification…").size(12))
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .height(32)
+            .padding([0, 12])
+            .style(theme::btn_secondary(p))
+            .into(),
+        ),
+        UpdateStatus::UpToDate { checked_version } => (
+            "À jour".to_string(),
+            Tone::Success,
+            format!("Vous utilisez la dernière version publiée ({checked_version})."),
+            None,
+            button(
+                container(text("Revérifier").size(12))
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .height(32)
+            .padding([0, 12])
+            .on_press(Message::SendWorker(WorkerCommand::CheckForUpdates {
+                manual: true,
+            }))
+            .style(theme::btn_secondary(p))
+            .into(),
+        ),
+        UpdateStatus::Available(rel) => {
+            let mb = rel.gui_size as f64 / (1024.0 * 1024.0);
+            let desc = if rel.notes_summary.is_empty() {
+                format!(
+                    "Nouvelle version {} ({mb:.2} Mo) prête à être installée sans retélécharger l'installeur.",
+                    rel.display_version
+                )
+            } else {
+                format!(
+                    "Version {} ({mb:.2} Mo) — {}",
+                    rel.display_version, rel.notes_summary
+                )
+            };
+            (
+                "Mise à jour disponible".to_string(),
+                Tone::Accent,
+                desc,
+                None,
+                button(
+                    container(text("Installer et redémarrer").size(12))
+                        .height(Length::Fill)
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center),
+                )
+                .height(32)
+                .padding([0, 14])
+                .on_press(Message::SendWorker(WorkerCommand::InstallUpdateAndRestart))
+                .style(theme::btn_primary(p))
+                .into(),
+            )
+        }
+        UpdateStatus::Downloading {
+            version,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let pct = if *total_bytes > 0 {
+                ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+            } else {
+                0.0
+            };
+            (
+                format!("Téléchargement ({pct:.0}%)"),
+                Tone::Accent,
+                format!(
+                    "{version} — {} / {} (vérification SHA-256 à la fin)",
+                    view_model::format_bytes_fr(*downloaded_bytes),
+                    view_model::format_bytes_fr(*total_bytes)
+                ),
+                Some(pct),
+                button(
+                    container(text("Annuler").size(12))
+                        .height(Length::Fill)
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center),
+                )
+                .height(32)
+                .padding([0, 12])
+                .on_press(Message::SendWorker(WorkerCommand::CancelUpdateDownload))
+                .style(theme::btn_outline(p))
+                .into(),
+            )
+        }
+        UpdateStatus::Applying { version } => (
+            "Installation…".to_string(),
+            Tone::Warning,
+            format!("Remplacement atomique de {version} et redémarrage automatique…"),
+            Some(100.0),
+            button(
+                container(text("Redémarrage…").size(12))
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .height(32)
+            .padding([0, 12])
+            .style(theme::btn_secondary(p))
+            .into(),
+        ),
+        UpdateStatus::Error(err) => (
+            "Erreur".to_string(),
+            Tone::Danger,
+            err.clone(),
+            None,
+            button(
+                container(text("Réessayer").size(12))
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .height(32)
+            .padding([0, 12])
+            .on_press(Message::SendWorker(WorkerCommand::CheckForUpdates {
+                manual: true,
+            }))
+            .style(theme::btn_secondary(p))
+            .into(),
+        ),
+    };
+
+    let mut content = column![
+        row![
+            column![
+                row![
+                    text("Mises à jour").size(14).color(p.text),
+                    widgets::pill_badge(p, badge_label, badge_tone, true),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .wrap(),
+                text(format!(
+                    "Version installée : {}",
+                    updater::current_display_version()
+                ))
+                .size(11.5)
+                .color(p.text_dim),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            primary_action,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+        text(detail).size(12).color(p.text_dim),
+    ]
+    .spacing(10);
+
+    if let Some(pct) = progress {
+        content = content.push(widgets::meter_bar(p, pct, p.accent));
+    }
+
+    content = content.push(widgets::hairline_h(p)).push(widgets::setting_row(
+        p,
+        "Vérifier automatiquement au démarrage".to_string(),
+        Some("Compare l'empreinte SHA-256 et la version via GitHub Releases sans rien installer sans votre accord.".to_string()),
+        app.snap.config.auto_check_updates,
+        Some(|_| Message::SendWorker(WorkerCommand::ToggleAutoCheckUpdates)),
+    ));
+
+    container(content)
+        .padding(16)
+        .width(Length::Fill)
+        .style(move |_| theme::card(p))
         .into()
 }
 
