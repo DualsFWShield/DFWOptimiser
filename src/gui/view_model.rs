@@ -38,6 +38,7 @@ pub enum CleanSubTab {
 pub enum SystemSubTab {
     Services,
     Network,
+    GamerCheck,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +264,18 @@ pub fn format_rate_fr(bps: u64) -> String {
     }
 }
 
+pub fn format_duration_fr(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} s")
+    } else if secs < 3600 {
+        format!("{} min", (secs + 30) / 60)
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        format!("{h} h {m:02}")
+    }
+}
+
 pub fn is_blocked_launcher_input(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -307,6 +320,11 @@ pub fn build_game_list(snap: &UiSnapshot, draft_games: &[String]) -> Vec<GameEnt
     for gw in &snap.config.game_whitelists {
         if !detect::is_game_launcher_or_non_game(&gw.game) {
             push_game(&gw.game);
+        }
+    }
+    for gp in &snap.config.game_profiles {
+        if !detect::is_game_launcher_or_non_game(&gp.game) {
+            push_game(&gp.game);
         }
     }
     for dg in draft_games {
@@ -879,6 +897,9 @@ mod tests {
             net_analysis: None,
             live_services: std::sync::Arc::new(Vec::new()),
             active_snapshot: None,
+            session_history: Vec::new(),
+            gamer_report: None,
+            gamer_busy: false,
             notification_seq: 0,
             notices: Default::default(),
             update_status: crate::gui::controller::UpdateStatus::Idle,

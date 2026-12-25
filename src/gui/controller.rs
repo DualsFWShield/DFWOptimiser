@@ -8,6 +8,7 @@ use crate::analyzer::{AnalyzedApp, ProcessAnalyzer};
 use crate::config::{self, Config, ProcessRule, ResourceCategory, ValidationReport};
 use crate::detect::{self, DebounceAction, DebounceMachine};
 use crate::disk_cleaner::{self, CleanerEntry, ScanResult};
+use crate::gamer_check::{self, GamerCheckReport};
 use crate::gui::GuiOptions;
 use crate::memory_cleaner::{self, MemoryArea, MemoryCleanReport};
 use crate::metrics::{self, ActionCounts, SystemMetrics};
@@ -80,6 +81,10 @@ pub enum WorkerCommand {
         name: String,
         category: ResourceCategory,
     },
+    ArmAllStk {
+        skip_voice_and_overlays: bool,
+    },
+    TestRelaunch(String),
     AddToWhitelist {
         name: String,
     },
@@ -94,7 +99,13 @@ pub enum WorkerCommand {
         game: String,
         process: String,
     },
+    UpsertGameProfile(config::GameProfile),
+    RemoveGameProfile(String),
     RemoveDetectedGame(String),
+    RunGamerDiagnostics,
+    ClearSessionHistory,
+    ExportConfigToPath(std::path::PathBuf),
+    ImportConfigFromPath(std::path::PathBuf),
     ToggleService(usize),
     ToggleServiceByName {
         name: String,
@@ -225,6 +236,9 @@ pub struct UiSnapshot {
     pub net_analysis: Option<NetworkAnalysisReport>,
     pub live_services: Arc<Vec<optimizer::LiveWindowsService>>,
     pub active_snapshot: Option<state::SessionSnapshot>,
+    pub session_history: Vec<state::SessionHistoryEntry>,
+    pub gamer_report: Option<GamerCheckReport>,
+    pub gamer_busy: bool,
     pub notification_seq: u64,
     /// File ordonnée des notifications émises depuis le dernier rafraîchissement UI.
     pub notices: VecDeque<UiNotice>,
@@ -268,6 +282,9 @@ impl UiSnapshot {
             net_analysis: None,
             live_services: Arc::new(Vec::new()),
             active_snapshot: None,
+            session_history: Vec::new(),
+            gamer_report: None,
+            gamer_busy: false,
             notification_seq: 0,
             notices: VecDeque::new(),
             update_status: UpdateStatus::Idle,
@@ -653,6 +670,115 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                     if default_force { "Force" } else { "Doux" },
                     if relaunch { "oui" } else { "non" }
                 )))
+            }
+        }
+        WorkerCommand::ArmAllStk {
+            skip_voice_and_overlays,
+        } => {
+            let mut added = 0usize;
+            let mut reenabled = 0usize;
+            let mut skipped_voice = 0usize;
+            for stk in safety::SAFE_TO_KILL_PROCESSES {
+                if safety::is_process_denied(stk.exe_name)
+                    || safety::is_watched_process(stk.exe_name, &cfg.watch_processes)
+                    || safety::is_whitelisted_process(stk.exe_name, &cfg.whitelist_processes)
+                {
+                    continue;
+                }
+                if *skip_voice_and_overlays && safety::is_voice_overlay_or_music_app(stk.exe_name) {
+                    skipped_voice += 1;
+                    continue;
+                }
+                let target_norm = safety::normalize_process_name(stk.exe_name);
+                if let Some(existing) = cfg
+                    .kill_processes
+                    .iter_mut()
+                    .find(|r| safety::normalize_process_name(&r.name) == target_norm)
+                {
+                    if !existing.enabled {
+                        existing.enabled = true;
+                        reenabled += 1;
+                    }
+                } else {
+                    let relaunch = !safety::is_os_auto_respawn_helper(stk.exe_name)
+                        && !safety::is_non_relaunchable_console_or_helper(stk.exe_name);
+                    cfg.kill_processes.push(ProcessRule {
+                        name: stk.exe_name.to_string(),
+                        category: stk.category,
+                        enabled: true,
+                        force_kill: stk.force_kill,
+                        relaunch_on_exit: relaunch,
+                        note: format!("STK : {}", stk.reason_fr),
+                    });
+                    added += 1;
+                }
+            }
+            let total = added + reenabled;
+            if total == 0 {
+                Ok(Some(if skipped_voice > 0 {
+                    format!("Toutes les apps STK éligibles sont déjà armées ({skipped_voice} vocal/overlay préservé(s)).")
+                } else {
+                    "Toutes les apps STK éligibles sont déjà armées.".to_string()
+                }))
+            } else {
+                Ok(Some(format!(
+                    "Armement STK : {added} ajoutée(s), {reenabled} réactivée(s) ({skipped_voice} vocal/overlay préservé(s))."
+                )))
+            }
+        }
+        WorkerCommand::UpsertGameProfile(profile) => {
+            let game_trimmed = profile.game.trim();
+            if game_trimmed.is_empty() {
+                return Err("Nom du jeu vide pour le profil.".to_string());
+            }
+            if detect::is_game_launcher_or_non_game(game_trimmed) {
+                return Err(format!(
+                    "'{game_trimmed}' est un launcher ou outil, pas un jeu."
+                ));
+            }
+            let game_norm = safety::normalize_process_name(game_trimmed);
+            if profile.is_empty() {
+                let before = cfg.game_profiles.len();
+                cfg.game_profiles
+                    .retain(|p| safety::normalize_process_name(&p.game) != game_norm);
+                return if cfg.game_profiles.len() < before {
+                    Ok(Some(format!(
+                        "Profil personnalisé de '{game_trimmed}' réinitialisé."
+                    )))
+                } else {
+                    Ok(None)
+                };
+            }
+            let mut normalized = profile.clone();
+            normalized.game = game_trimmed.to_string();
+            normalized
+                .extra_kill_processes
+                .retain(|p| !p.trim().is_empty());
+            if let Some(existing) = cfg
+                .game_profiles
+                .iter_mut()
+                .find(|p| safety::normalize_process_name(&p.game) == game_norm)
+            {
+                *existing = normalized;
+            } else {
+                cfg.game_profiles.push(normalized);
+            }
+            Ok(Some(format!(
+                "Profil d'optimisation enregistré pour '{game_trimmed}'."
+            )))
+        }
+        WorkerCommand::RemoveGameProfile(game) => {
+            let game_norm = safety::normalize_process_name(game);
+            let before = cfg.game_profiles.len();
+            cfg.game_profiles
+                .retain(|p| safety::normalize_process_name(&p.game) != game_norm);
+            if cfg.game_profiles.len() < before {
+                Ok(Some(format!(
+                    "Profil personnalisé de '{}' supprimé.",
+                    game.trim()
+                )))
+            } else {
+                Ok(None)
             }
         }
         WorkerCommand::AddGameWhitelist { game, process } => {
@@ -1201,8 +1327,21 @@ fn run_in_game_standby_clean(
     }
 }
 
+/// Métadonnées temporaires de la session active pour alimenter `session_history.json`.
+#[derive(Debug, Clone)]
+struct ActiveSessionMeta {
+    started_at_unix: u64,
+    reason: String,
+    game_name: Option<String>,
+    profile_applied: Option<String>,
+    ram_freed_mb: u64,
+    apps_closed: usize,
+    services_stopped: usize,
+}
+
 /// Applique les optimisations (services, alimentation, RAM, VRAM, et fermeture des apps
 /// si `close_apps`). Le réseau principal est appliqué séparément via `spawn_network_apply`.
+/// Retourne `(ram_freed_mb, apps_closed, services_stopped)`.
 fn run_activation_with(
     cfg: &Config,
     state_path: &Path,
@@ -1212,7 +1351,7 @@ fn run_activation_with(
     stats_path: &Path,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &(dyn Fn() + Send + 'static),
-) {
+) -> (u64, usize, usize) {
     let start_title = if close_apps {
         "DFWOptimizer — Mode Jeu"
     } else {
@@ -1257,7 +1396,8 @@ fn run_activation_with(
                 .as_ref()
                 .map(|r| r.physical_freed_mb().max(0) as u64)
                 .unwrap_or(0);
-            let apps_closed = summary.counts.total_processes() as u64;
+            let apps_closed = summary.counts.total_processes();
+            let services_stopped = summary.counts.services_stopped;
             let notes = summary.notes;
             // Manuel : toujours notifier. Automatique : uniquement si l'utilisateur a
             // activé les notifications du nettoyeur mémoire.
@@ -1304,7 +1444,7 @@ fn run_activation_with(
             });
             if apps_closed > 0 {
                 record_lifetime(shared, notify, stats_path, |st| {
-                    st.apps_closed = st.apps_closed.saturating_add(apps_closed);
+                    st.apps_closed = st.apps_closed.saturating_add(apps_closed as u64);
                 });
             }
             if ram_freed > 0 {
@@ -1312,6 +1452,7 @@ fn run_activation_with(
                     st.ram_mb_freed = st.ram_mb_freed.saturating_add(ram_freed);
                 });
             }
+            (ram_freed, apps_closed, services_stopped)
         }
         Err(err) => {
             let send_notif = manual || cfg.memory_cleaner.show_notifications;
@@ -1327,6 +1468,7 @@ fn run_activation_with(
                     );
                 }
             });
+            (0, 0, 0)
         }
     }
 }
@@ -1357,13 +1499,28 @@ fn run_game_mode(
     auto_trigger: bool,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &Arc<dyn Fn() + Send + Sync + 'static>,
-) {
-    // Force le nettoyage RAM au lancement ; le réseau est appliqué à l'étape 2
-    // (pour installer le runtime sniffer/relais et éviter une double application).
-    let mut session_cfg = cfg.clone();
-    session_cfg.memory_cleaner.clean_on_game_start = true;
+) -> ActiveSessionMeta {
+    let started_at_unix = win_utils::unix_timestamp_secs();
+    let running = detect::enumerate_processes().unwrap_or_default();
+    let (profile_game, eff_cfg) = cfg.effective_config_for_running_games(&running);
+    let profile_obj = profile_game
+        .as_deref()
+        .and_then(|g| cfg.find_game_profile(g));
+
+    if let Some(ref pg) = profile_game {
+        update_and_notify(shared, notify.as_ref(), |s| {
+            s.push_log(format!("[PROFIL JEU] Profil appliqué pour « {pg} »."));
+        });
+    }
+
+    // Force le nettoyage RAM au lancement sauf si le profil de jeu le désactive explicitement.
+    let mut session_cfg = eff_cfg.clone();
+    session_cfg.memory_cleaner.clean_on_game_start = match profile_obj.and_then(|p| p.clean_ram_on_start) {
+        Some(v) => v,
+        None => true,
+    };
     session_cfg.network.optimize_on_game_start = false;
-    run_activation_with(
+    let (ram_freed_mb, apps_closed, services_stopped) = run_activation_with(
         &session_cfg,
         state_path,
         reason,
@@ -1374,14 +1531,19 @@ fn run_game_mode(
         notify.as_ref(),
     );
 
-    let should_apply_net = if auto_trigger {
-        cfg.network.optimize_on_game_start
-    } else {
-        has_active_network_options(&cfg.network)
+    let should_apply_net = match profile_obj.and_then(|p| p.optimize_network) {
+        Some(v) => v,
+        None => {
+            if auto_trigger {
+                eff_cfg.network.optimize_on_game_start
+            } else {
+                has_active_network_options(&eff_cfg.network)
+            }
+        }
     };
     if should_apply_net {
         spawn_network_apply(
-            cfg.clone(),
+            eff_cfg.clone(),
             state_path.to_path_buf(),
             Arc::clone(net_runtime),
             Arc::clone(shared),
@@ -1389,6 +1551,11 @@ fn run_game_mode(
             !auto_trigger,
         );
     }
+
+    let game_name = {
+        let s = shared.lock().unwrap();
+        s.detected_game_process.clone()
+    };
 
     update_and_notify(shared, notify.as_ref(), |s| {
         if should_apply_net {
@@ -1401,6 +1568,16 @@ fn run_game_mode(
             );
         }
     });
+
+    ActiveSessionMeta {
+        started_at_unix,
+        reason: reason.to_string(),
+        game_name,
+        profile_applied: profile_game,
+        ram_freed_mb,
+        apps_closed,
+        services_stopped,
+    }
 }
 
 /// « Optimiser » sans fermer d'application : optimise RAM, VRAM, CPU (services + plan
@@ -1416,7 +1593,7 @@ fn run_optimize_system(
     let mut session_cfg = cfg.clone();
     session_cfg.memory_cleaner.clean_on_game_start = true;
     session_cfg.network.optimize_on_game_start = false;
-    run_activation_with(
+    let _ = run_activation_with(
         &session_cfg,
         state_path,
         "optimisation sans fermeture (GUI)",
@@ -1445,12 +1622,15 @@ fn run_optimize_system(
 
 fn run_restore(
     state_path: &Path,
+    history_path: &Path,
+    session_meta: Option<ActiveSessionMeta>,
     cfg: &Config,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &(dyn Fn() + Send + 'static),
     label: &str,
     manual: bool,
 ) {
+    let pre_state = state::load(state_path).ok().flatten();
     let restorer = WindowsSystemRestorer::new_from_config(cfg);
     match state::restore_from_state(state_path, &restorer, false) {
         Ok(Some(report)) => {
@@ -1466,10 +1646,50 @@ fn run_restore(
                     .flatten()
                     .and_then(|st| st.snapshot)
             };
+            let ended_at_unix = win_utils::unix_timestamp_secs();
+            let (started_at_unix, reason, game_name, profile_applied, ram_freed_mb, apps_closed, services_stopped) =
+                match session_meta {
+                    Some(m) => (
+                        m.started_at_unix,
+                        m.reason,
+                        m.game_name,
+                        m.profile_applied,
+                        m.ram_freed_mb,
+                        m.apps_closed,
+                        m.services_stopped,
+                    ),
+                    None => {
+                        let st = pre_state.as_ref();
+                        let started = st.map(|s| s.created_at_unix).unwrap_or(ended_at_unix);
+                        let reason = st
+                            .map(|s| s.reason.clone())
+                            .unwrap_or_else(|| label.to_string());
+                        let apps_closed = st.map(|s| s.relaunch_processes.len()).unwrap_or(0);
+                        let services_stopped = st.map(|s| s.stopped_services.len()).unwrap_or(0);
+                        (started, reason, None, None, 0, apps_closed, services_stopped)
+                    }
+                };
+            let entry = state::SessionHistoryEntry {
+                started_at_unix,
+                ended_at_unix,
+                duration_secs: ended_at_unix.saturating_sub(started_at_unix),
+                reason,
+                game_name,
+                profile_applied,
+                ram_freed_mb,
+                apps_closed,
+                apps_relaunched: report.processes_relaunched,
+                services_stopped,
+                restore_failures: failures,
+            };
+            let updated_history = state::append_session_history_atomic(history_path, entry).ok();
             let send_notif = manual || (cfg.memory_cleaner.show_notifications && failures > 0);
             update_and_notify(shared, notify, |s| {
                 s.active = failures > 0;
                 s.active_snapshot = remaining_snap;
+                if let Some(hist) = updated_history {
+                    s.session_history = hist;
+                }
                 if failures == 0 {
                     s.baseline_ram_used_mb = None;
                 }
@@ -2297,10 +2517,13 @@ fn worker_loop(
     notify: Arc<dyn Fn() + Send + Sync + 'static>,
 ) {
     let stats_path = opts.state_path.with_file_name("lifetime_stats.json");
+    let history_path = opts.state_path.with_file_name("session_history.json");
     {
         let loaded = state::load_lifetime(&stats_path);
+        let history = state::load_session_history(&history_path);
         if let Ok(mut s) = shared.lock() {
             s.lifetime_stats = loaded;
+            s.session_history = history;
         }
     }
     let disk_cache = Arc::new(Mutex::new(DiskRuntimeCache::default()));
@@ -2361,7 +2584,16 @@ fn worker_loop(
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.push_log("state.json orphelin détecté : restauration automatique...");
         });
-        run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Récupération", false);
+        run_restore(
+            &opts.state_path,
+            &history_path,
+            None,
+            &active_config,
+            &shared,
+            notify.as_ref(),
+            "Récupération",
+            false,
+        );
     } else if opts.start_minimized {
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.push_log("Démarrage en zone de notification (télémétrie en pause).");
@@ -2384,6 +2616,7 @@ fn worker_loop(
     let mut watching = true;
     let mut manual_active = false;
     let mut auto_session_active = false;
+    let mut active_session_meta: Option<ActiveSessionMeta> = None;
     let mut debounce = DebounceMachine::new(
         active_config.start_delay_secs,
         active_config.stop_grace_secs,
@@ -2438,7 +2671,16 @@ fn worker_loop(
                         rt.stop_all();
                     }
                     if manual_active || auto_session_active || debounce.is_active() || opts.state_path.exists() {
-                        run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Fermeture", false);
+                        run_restore(
+                            &opts.state_path,
+                            &history_path,
+                            active_session_meta.take(),
+                            &active_config,
+                            &shared,
+                            notify.as_ref(),
+                            "Fermeture",
+                            false,
+                        );
                     }
                     break;
                 }
@@ -2632,7 +2874,7 @@ fn worker_loop(
                     });
                 }
                 WorkerCommand::ActivateNow => {
-                    run_game_mode(
+                    active_session_meta = Some(run_game_mode(
                         &active_config,
                         &opts.state_path,
                         &stats_path,
@@ -2641,7 +2883,7 @@ fn worker_loop(
                         false,
                         &shared,
                         &notify,
-                    );
+                    ));
                     manual_active = true;
                     auto_session_active = false;
                     let refreshed = analyzer.sample(&active_config);
@@ -2683,7 +2925,16 @@ fn worker_loop(
                     if let Ok(mut rt) = net_runtime.lock() {
                         rt.stop_all();
                     }
-                    run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Restauration", true);
+                    run_restore(
+                        &opts.state_path,
+                        &history_path,
+                        active_session_meta.take(),
+                        &active_config,
+                        &shared,
+                        notify.as_ref(),
+                        "Restauration",
+                        true,
+                    );
                     manual_active = false;
                     auto_session_active = false;
                     debounce = DebounceMachine::new(
@@ -2761,6 +3012,130 @@ fn worker_loop(
                 WorkerCommand::CancelUpdateDownload => {
                     update_cancel.store(true, Ordering::SeqCst);
                 }
+                WorkerCommand::TestRelaunch(name) => {
+                    let diag = optimizer::diagnose_relaunch(&name, &active_config);
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.push_log(format!("[TEST RELANCE] {} — {}", diag.app_name, diag.summary_fr));
+                        notify_user(
+                            s,
+                            if diag.ok {
+                                NoticeTone::Success
+                            } else {
+                                NoticeTone::Warning
+                            },
+                            format!("Test relance — {}", diag.app_name),
+                            diag.summary_fr,
+                        );
+                    });
+                }
+                WorkerCommand::RunGamerDiagnostics => {
+                    spawn_gamer_diagnostics(Arc::clone(&shared), Arc::clone(&notify));
+                }
+                WorkerCommand::ClearSessionHistory => {
+                    let res = state::clear_session_history(&history_path);
+                    update_and_notify(&shared, notify.as_ref(), |s| match res {
+                        Ok(()) => {
+                            s.session_history.clear();
+                            s.push_log("[HISTORIQUE] Historique des sessions effacé.");
+                            notify_user(
+                                s,
+                                NoticeTone::Success,
+                                "DFWOptimizer — Historique",
+                                "Historique des sessions effacé.",
+                            );
+                        }
+                        Err(err) => {
+                            s.push_log(format!("[ERREUR] Historique : {err}"));
+                            notify_user(
+                                s,
+                                NoticeTone::Error,
+                                "DFWOptimizer — Historique",
+                                format!("Échec : {err}"),
+                            );
+                        }
+                    });
+                }
+                WorkerCommand::ExportConfigToPath(dest) => {
+                    match active_config.save_to_path(&dest) {
+                        Ok(()) => {
+                            let label = dest.display().to_string();
+                            update_and_notify(&shared, notify.as_ref(), |s| {
+                                s.push_log(format!("[CONFIG] Exportée vers {label}"));
+                                notify_user(
+                                    s,
+                                    NoticeTone::Success,
+                                    "DFWOptimizer — Export config",
+                                    format!("Configuration exportée vers {label}"),
+                                );
+                            });
+                        }
+                        Err(err) => {
+                            update_and_notify(&shared, notify.as_ref(), |s| {
+                                s.push_log(format!("[ERREUR] Export config : {err}"));
+                                notify_user(
+                                    s,
+                                    NoticeTone::Error,
+                                    "DFWOptimizer — Export config",
+                                    format!("Échec : {err}"),
+                                );
+                            });
+                        }
+                    }
+                }
+                WorkerCommand::ImportConfigFromPath(src) => match Config::load_from_path(&src) {
+                    Ok((mut imported, report)) => {
+                        imported.sanitize_detected_games();
+                        match imported.save_to_path(&opts.config_path) {
+                            Ok(()) => {
+                                active_config = imported;
+                                debounce = DebounceMachine::new(
+                                    active_config.start_delay_secs,
+                                    active_config.stop_grace_secs,
+                                );
+                                let warnings = warnings_from_report(&report);
+                                let refreshed = analyzer.sample(&active_config);
+                                let label = src.display().to_string();
+                                update_and_notify(&shared, notify.as_ref(), |s| {
+                                    s.config = active_config.clone();
+                                    s.blocked_warnings = warnings.clone();
+                                    s.analyzed_apps = refreshed;
+                                    s.push_log(format!("[CONFIG] Importée depuis {label}"));
+                                    for w in warnings {
+                                        s.push_log(format!("[SECURITE] {w}"));
+                                    }
+                                    notify_user(
+                                        s,
+                                        NoticeTone::Success,
+                                        "DFWOptimizer — Import config",
+                                        "Configuration importée, validée et appliquée.",
+                                    );
+                                });
+                            }
+                            Err(err) => {
+                                update_and_notify(&shared, notify.as_ref(), |s| {
+                                    s.push_log(format!("[ERREUR] Sauvegarde import : {err}"));
+                                    notify_user(
+                                        s,
+                                        NoticeTone::Error,
+                                        "DFWOptimizer — Import config",
+                                        format!("Échec de sauvegarde : {err}"),
+                                    );
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            s.push_log(format!("[ERREUR] Import config refusé : {err}"));
+                            notify_user(
+                                s,
+                                NoticeTone::Error,
+                                "DFWOptimizer — Import invalide",
+                                format!("Fichier refusé (config active conservée) : {err}"),
+                            );
+                        });
+                    }
+                },
                 WorkerCommand::ToggleAutoOptimizeOnGameStart
                 | WorkerCommand::ToggleAutoCheckUpdates
                 | WorkerCommand::ToggleProcess(_)
@@ -2772,10 +3147,13 @@ fn worker_loop(
                 | WorkerCommand::RemoveRelaunchExclusion(_)
                 | WorkerCommand::RemoveKillProcess(_)
                 | WorkerCommand::ToggleKillByName { .. }
+                | WorkerCommand::ArmAllStk { .. }
                 | WorkerCommand::AddToWhitelist { .. }
                 | WorkerCommand::RemoveFromWhitelist { .. }
                 | WorkerCommand::AddGameWhitelist { .. }
                 | WorkerCommand::RemoveGameWhitelist { .. }
+                | WorkerCommand::UpsertGameProfile(_)
+                | WorkerCommand::RemoveGameProfile(_)
                 | WorkerCommand::RemoveDetectedGame(_)
                 | WorkerCommand::ToggleService(_)
                 | WorkerCommand::ToggleServiceByName { .. }
@@ -2811,11 +3189,20 @@ fn worker_loop(
                                     .map(|r| warnings_from_report(&r))
                                     .unwrap_or_default();
                                 let refreshed = analyzer.sample(&active_config);
+                                let is_arm_stk = matches!(cmd, WorkerCommand::ArmAllStk { .. });
                                 update_and_notify(&shared, notify.as_ref(), |s| {
                                     s.config = active_config.clone();
                                     s.blocked_warnings = warnings;
                                     s.analyzed_apps = refreshed;
                                     s.push_log(format!("Config enregistrée — {note}"));
+                                    if is_arm_stk {
+                                        notify_user(
+                                            s,
+                                            NoticeTone::Success,
+                                            "DFWOptimizer — STK armés",
+                                            note,
+                                        );
+                                    }
                                 });
                             }
                             Err(err) => {
@@ -2927,7 +3314,7 @@ fn worker_loop(
                                 let reason = sig.describe();
                                 last_cleaned_game_key = Some(sig.session_key());
                                 if active_config.auto_optimize_on_game_start {
-                                    run_game_mode(
+                                    active_session_meta = Some(run_game_mode(
                                         &active_config,
                                         &opts.state_path,
                                         &stats_path,
@@ -2936,7 +3323,7 @@ fn worker_loop(
                                         true,
                                         &shared,
                                         &notify,
-                                    );
+                                    ));
                                     auto_session_active = true;
                                 } else {
                                     auto_session_active = false;
@@ -2963,6 +3350,8 @@ fn worker_loop(
                                     });
                                     run_restore(
                                         &opts.state_path,
+                                        &history_path,
+                                        active_session_meta.take(),
                                         &active_config,
                                         &shared,
                                         notify.as_ref(),
@@ -3159,6 +3548,56 @@ fn worker_loop(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+}
+
+fn spawn_gamer_diagnostics(
+    shared: Arc<Mutex<UiSnapshot>>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
+) {
+    {
+        let mut s = shared.lock().unwrap();
+        if s.gamer_busy {
+            return;
+        }
+        s.gamer_busy = true;
+    }
+    notify();
+
+    let shared_err = Arc::clone(&shared);
+    let notify_err = Arc::clone(&notify);
+    let spawn_res = thread::Builder::new()
+        .name("dfw-optimizer-gamer-check".to_string())
+        .spawn(move || {
+            let report = gamer_check::run_gamer_diagnostics();
+            let score = report.score;
+            let attention = report.attention_count;
+            let summary = if attention == 0 {
+                format!("Score gamer {score}/100 — aucun point à vérifier.")
+            } else {
+                format!("Score gamer {score}/100 — {attention} point(s) à vérifier.")
+            };
+            update_and_notify(&shared, notify.as_ref(), |s| {
+                s.gamer_busy = false;
+                s.gamer_report = Some(report);
+                s.push_log(format!("[DIAGNOSTIC] {summary}"));
+                notify_user(
+                    s,
+                    if attention == 0 {
+                        NoticeTone::Success
+                    } else {
+                        NoticeTone::Warning
+                    },
+                    "DFWOptimizer — Diagnostic Gamer",
+                    summary,
+                );
+            });
+        });
+    if let Err(err) = spawn_res {
+        update_and_notify(&shared_err, notify_err.as_ref(), |s| {
+            s.gamer_busy = false;
+            s.push_log(format!("[ERREUR] Diagnostic Gamer : {err}"));
+        });
     }
 }
 
@@ -3813,5 +4252,91 @@ mod tests {
             .find(|s| s.name == "nordsec-threatprotection-service")
             .unwrap()
             .enabled);
+    }
+
+    #[test]
+    fn arm_all_stk_respects_whitelist_denylist_and_voice_skip() {
+        let mut cfg = Config::default();
+        cfg.whitelist_processes.push("brave.exe".to_string());
+        cfg.kill_processes.retain(|r| r.name != "Discord.exe");
+
+        let msg = apply_config_command(
+            &mut cfg,
+            &WorkerCommand::ArmAllStk {
+                skip_voice_and_overlays: true,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(msg.contains("Armement STK"));
+        assert!(!cfg
+            .kill_processes
+            .iter()
+            .any(|r| safety::normalize_process_name(&r.name) == "discord"));
+        assert!(cfg
+            .kill_processes
+            .iter()
+            .find(|r| safety::normalize_process_name(&r.name) == "spotify")
+            .map(|r| !r.enabled)
+            .unwrap_or(true));
+        assert!(cfg
+            .kill_processes
+            .iter()
+            .find(|r| safety::normalize_process_name(&r.name) == "brave")
+            .map(|r| !r.enabled)
+            .unwrap_or(true));
+        assert!(cfg
+            .kill_processes
+            .iter()
+            .any(|r| r.name == "SearchIndexer.exe" && r.enabled));
+    }
+
+    #[test]
+    fn upsert_and_remove_game_profile_validates_launchers() {
+        let mut cfg = Config::default();
+        let bad = config::GameProfile {
+            game: "steam.exe".to_string(),
+            manage_power_plan: Some(true),
+            clean_ram_on_start: None,
+            optimize_network: None,
+            dns_preset: None,
+            routing_mode: None,
+            extra_kill_processes: Vec::new(),
+        };
+        assert!(apply_config_command(&mut cfg, &WorkerCommand::UpsertGameProfile(bad)).is_err());
+
+        let good = config::GameProfile {
+            game: "VALORANT-Win64-Shipping.exe".to_string(),
+            manage_power_plan: Some(true),
+            clean_ram_on_start: Some(false),
+            optimize_network: Some(true),
+            dns_preset: Some(DnsPreset::Cloudflare),
+            routing_mode: Some(NetworkRoutingMode::SplitRoute),
+            extra_kill_processes: Vec::new(),
+        };
+        apply_config_command(&mut cfg, &WorkerCommand::UpsertGameProfile(good.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.game_profiles.len(), 1);
+        assert_eq!(cfg.game_profiles[0], good);
+
+        // Profil vide -> supprime l'entrée
+        let empty = config::GameProfile::empty_for("VALORANT-Win64-Shipping.exe");
+        apply_config_command(&mut cfg, &WorkerCommand::UpsertGameProfile(empty))
+            .unwrap()
+            .unwrap();
+        assert!(cfg.game_profiles.is_empty());
+
+        // Suppression explicite
+        apply_config_command(&mut cfg, &WorkerCommand::UpsertGameProfile(good))
+            .unwrap()
+            .unwrap();
+        apply_config_command(
+            &mut cfg,
+            &WorkerCommand::RemoveGameProfile("valorant-win64-shipping".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cfg.game_profiles.is_empty());
     }
 }

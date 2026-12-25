@@ -503,30 +503,6 @@ fn base_btn(bg: Option<Color>, text_color: Color, border_color: Color, radius: f
     }
 }
 
-pub fn btn_primary(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_t, status| match status {
-        button::Status::Hovered => base_btn(
-            Some(Palette::shade(p.accent, 1.08)),
-            p.on_accent,
-            p.accent,
-            8.0,
-        ),
-        button::Status::Pressed => base_btn(
-            Some(Palette::shade(p.accent, 0.92)),
-            p.on_accent,
-            p.accent,
-            8.0,
-        ),
-        button::Status::Disabled => base_btn(
-            Some(Color { a: 0.45, ..p.accent }),
-            Color { a: 0.65, ..p.on_accent },
-            Color::TRANSPARENT,
-            8.0,
-        ),
-        button::Status::Active => base_btn(Some(p.accent), p.on_accent, p.accent, 8.0),
-    }
-}
-
 pub fn btn_secondary(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_t, status| match status {
         button::Status::Hovered => base_btn(Some(p.surface_hover), p.text, p.border_strong, 8.0),
@@ -564,22 +540,6 @@ pub fn btn_icon_danger(p: Palette) -> impl Fn(&Theme, button::Status) -> button:
         button::Status::Hovered => base_btn(Some(p.danger_soft), p.danger, Color::TRANSPARENT, 7.0),
         button::Status::Pressed => base_btn(Some(p.danger), Color::WHITE, Color::TRANSPARENT, 7.0),
         _ => base_btn(None, p.text_dim, Color::TRANSPARENT, 7.0),
-    }
-}
-
-pub fn btn_danger(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_t, status| match status {
-        button::Status::Hovered => base_btn(Some(p.danger), Color::WHITE, p.danger, 8.0),
-        button::Status::Pressed => {
-            base_btn(Some(Palette::shade(p.danger, 0.88)), Color::WHITE, p.danger, 8.0)
-        }
-        button::Status::Disabled => base_btn(
-            Some(p.danger_soft),
-            Color { a: 0.55, ..p.danger },
-            p.danger_border,
-            8.0,
-        ),
-        button::Status::Active => base_btn(Some(p.danger_soft), p.danger, p.danger_border, 8.0),
     }
 }
 

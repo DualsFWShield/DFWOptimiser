@@ -64,6 +64,47 @@ pub struct GameWhitelist {
     pub processes: Vec<String>,
 }
 
+/// Profil d'optimisation complet appliqué automatiquement lorsqu'un jeu précis est détecté.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameProfile {
+    pub game: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manage_power_plan: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_ram_on_start: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimize_network: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_preset: Option<crate::network::DnsPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_mode: Option<crate::network::NetworkRoutingMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_kill_processes: Vec<String>,
+}
+
+impl GameProfile {
+    pub fn empty_for(game: impl Into<String>) -> Self {
+        Self {
+            game: game.into(),
+            manage_power_plan: None,
+            clean_ram_on_start: None,
+            optimize_network: None,
+            dns_preset: None,
+            routing_mode: None,
+            extra_kill_processes: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.manage_power_plan.is_none()
+            && self.clean_ram_on_start.is_none()
+            && self.optimize_network.is_none()
+            && self.dns_preset.is_none()
+            && self.routing_mode.is_none()
+            && self.extra_kill_processes.is_empty()
+    }
+}
+
 /// Configuration complète de `DFWOptimizer`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -103,6 +144,9 @@ pub struct Config {
     /// Whitelists d'applications conditionnées à la détection d'un jeu précis.
     #[serde(default)]
     pub game_whitelists: Vec<GameWhitelist>,
+    /// Profils complets d'optimisation (alimentation, RAM, réseau, kills bonus) par jeu.
+    #[serde(default)]
+    pub game_profiles: Vec<GameProfile>,
     /// Jeux identifiés dynamiquement par la surveillance (rempli automatiquement).
     #[serde(default)]
     pub detected_games: Vec<String>,
@@ -270,6 +314,7 @@ impl Default for Config {
             ],
             whitelist_processes: Vec::new(),
             game_whitelists: Vec::new(),
+            game_profiles: Vec::new(),
             stop_services: vec![
                 ServiceRule {
                     name: "DiagTrack".to_string(),
@@ -364,6 +409,83 @@ impl Config {
         self.observed_game_apps
             .retain(|e| !crate::detect::is_game_launcher_or_non_game(&e.game));
         self.detected_games.len() != before_games || self.observed_game_apps.len() != before_obs
+    }
+
+    /// Retourne le profil configuré pour un jeu donné, s'il existe.
+    pub fn find_game_profile(&self, game: &str) -> Option<&GameProfile> {
+        let norm = safety::normalize_process_name(game);
+        if norm.is_empty() {
+            return None;
+        }
+        self.game_profiles
+            .iter()
+            .find(|p| safety::normalize_process_name(&p.game) == norm)
+    }
+
+    /// Retourne `(jeu_du_profil, config_effective)` en appliquant les overrides du premier
+    /// `GameProfile` correspondant à un jeu actuellement en cours d'exécution.
+    pub fn effective_config_for_running_games(
+        &self,
+        running: &[crate::detect::RunningProcess],
+    ) -> (Option<String>, Config) {
+        let matched = running.iter().find_map(|p| {
+            let norm = safety::normalize_process_name(&p.name);
+            if norm.is_empty() {
+                return None;
+            }
+            self.game_profiles
+                .iter()
+                .find(|prof| !prof.is_empty() && safety::normalize_process_name(&prof.game) == norm)
+        });
+        let Some(profile) = matched else {
+            return (None, self.clone());
+        };
+
+        let mut eff = self.clone();
+        if let Some(v) = profile.manage_power_plan {
+            eff.manage_power_plan = v;
+        }
+        if let Some(v) = profile.clean_ram_on_start {
+            eff.memory_cleaner.clean_on_game_start = v;
+        }
+        if let Some(v) = profile.optimize_network {
+            eff.network.optimize_on_game_start = v;
+        }
+        if let Some(dns) = profile.dns_preset {
+            eff.network.dns_preset = dns;
+        }
+        if let Some(routing) = profile.routing_mode {
+            eff.network.routing_mode = routing;
+        }
+        for extra in &profile.extra_kill_processes {
+            let trimmed = extra.trim();
+            if trimmed.is_empty()
+                || safety::is_process_denied(trimmed)
+                || safety::is_watched_process(trimmed, &eff.watch_processes)
+                || safety::is_whitelisted_process(trimmed, &eff.whitelist_processes)
+            {
+                continue;
+            }
+            let norm = safety::normalize_process_name(trimmed);
+            if let Some(existing) = eff
+                .kill_processes
+                .iter_mut()
+                .find(|r| safety::normalize_process_name(&r.name) == norm)
+            {
+                existing.enabled = true;
+            } else {
+                eff.kill_processes.push(ProcessRule {
+                    name: trimmed.to_string(),
+                    category: ResourceCategory::Ram,
+                    enabled: true,
+                    force_kill: false,
+                    relaunch_on_exit: !safety::is_os_auto_respawn_helper(trimmed)
+                        && !safety::is_non_relaunchable_console_or_helper(trimmed),
+                    note: format!("Ajouté par le profil {}.", profile.game),
+                });
+            }
+        }
+        (Some(profile.game.clone()), eff)
     }
 
     /// Enregistre les applications observées ouvertes pendant un jeu détecté
@@ -462,6 +584,20 @@ impl Config {
                     errors.push(format!(
                         "game_whitelists[{}] contient un processus vide.",
                         entry.game
+                    ));
+                }
+            }
+        }
+
+        for profile in &self.game_profiles {
+            if profile.game.trim().is_empty() {
+                errors.push("game_profiles contient une entrée avec un jeu vide.".to_string());
+            }
+            for proc in &profile.extra_kill_processes {
+                if proc.trim().is_empty() {
+                    errors.push(format!(
+                        "game_profiles[{}] contient un processus vide.",
+                        profile.game
                     ));
                 }
             }
@@ -882,5 +1018,63 @@ mod tests {
         assert_eq!(cfg.observed_game_apps.len(), 1);
         assert_eq!(cfg.observed_game_apps[0].game, "League of Legends.exe");
         assert!(!cfg.sanitize_detected_games());
+    }
+
+    #[test]
+    fn game_profiles_roundtrip_validate_and_apply_overrides() {
+        let mut cfg = Config::default();
+        cfg.game_profiles.push(GameProfile {
+            game: "VALORANT-Win64-Shipping.exe".to_string(),
+            manage_power_plan: Some(false),
+            clean_ram_on_start: Some(false),
+            optimize_network: Some(true),
+            dns_preset: Some(crate::network::DnsPreset::Cloudflare),
+            routing_mode: Some(crate::network::NetworkRoutingMode::SplitRoute),
+            extra_kill_processes: vec!["obs64.exe".to_string(), "MsMpEng.exe".to_string()],
+        });
+        assert!(cfg.validate().is_ok());
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.game_profiles, cfg.game_profiles);
+
+        let running = vec![crate::detect::RunningProcess {
+            pid: 4242,
+            parent_pid: 1,
+            name: "VALORANT-Win64-Shipping.exe".to_string(),
+        }];
+        let (matched, eff) = parsed.effective_config_for_running_games(&running);
+        assert_eq!(matched.as_deref(), Some("VALORANT-Win64-Shipping.exe"));
+        assert!(!eff.manage_power_plan);
+        assert!(!eff.memory_cleaner.clean_on_game_start);
+        assert!(eff.network.optimize_on_game_start);
+        assert_eq!(eff.network.dns_preset, crate::network::DnsPreset::Cloudflare);
+        assert_eq!(
+            eff.network.routing_mode,
+            crate::network::NetworkRoutingMode::SplitRoute
+        );
+        assert!(eff
+            .kill_processes
+            .iter()
+            .any(|r| r.name == "obs64.exe" && r.enabled));
+        // Denylist toujours ignorée même dans un profil
+        assert!(!eff
+            .kill_processes
+            .iter()
+            .any(|r| r.name == "MsMpEng.exe"));
+
+        let mut invalid = Config::default();
+        invalid.game_profiles.push(GameProfile {
+            game: "  ".to_string(),
+            manage_power_plan: None,
+            clean_ram_on_start: None,
+            optimize_network: None,
+            dns_preset: None,
+            routing_mode: None,
+            extra_kill_processes: vec!["  ".to_string()],
+        });
+        let errs = invalid.validate().unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("game_profiles")));
+        assert!(errs.iter().any(|e| e.contains("processus vide")));
     }
 }

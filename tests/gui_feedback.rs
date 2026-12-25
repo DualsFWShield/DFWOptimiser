@@ -236,3 +236,106 @@ fn shutdown_command_stops_worker_quickly() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(!h.snapshot().disk_busy && !h.snapshot().disk_loaded);
 }
+
+#[test]
+fn new_features_gamer_check_stk_test_relaunch_and_config_export_import() {
+    let h = Harness::new("new_features", |cfg| {
+        cfg.whitelist_processes.push("brave.exe".to_string());
+    });
+    h.wait_ready();
+
+    // 1. Diagnostic Gamer (lecture seule)
+    let seq0 = h.snapshot().notification_seq;
+    h.ctrl.send(WorkerCommand::RunGamerDiagnostics);
+    let snap = h.wait_until("diagnostic gamer", Duration::from_secs(20), |s| {
+        !s.gamer_busy && s.gamer_report.is_some()
+    });
+    let rep = snap.gamer_report.as_ref().unwrap();
+    assert!(!rep.items.is_empty());
+    assert!(rep.score <= 100);
+    assert!(Harness::notices_since(&snap, seq0)
+        .iter()
+        .any(|n| n.title == "DFWOptimizer — Diagnostic Gamer"));
+
+    // 2. Armer tous les STK (skip vocal / overlays + respect whitelist)
+    let seq1 = snap.notification_seq;
+    h.ctrl.send(WorkerCommand::ArmAllStk {
+        skip_voice_and_overlays: true,
+    });
+    let snap = h.wait_until("armement STK", Duration::from_secs(10), |s| {
+        Harness::notices_since(s, seq1)
+            .iter()
+            .any(|n| n.title == "DFWOptimizer — STK armés")
+    });
+    assert!(snap
+        .config
+        .kill_processes
+        .iter()
+        .any(|r| r.name == "SearchIndexer.exe" && r.enabled));
+    assert!(!snap
+        .config
+        .kill_processes
+        .iter()
+        .find(|r| r.name == "Discord.exe")
+        .map(|r| r.enabled)
+        .unwrap_or(false));
+    assert!(!snap
+        .config
+        .kill_processes
+        .iter()
+        .find(|r| r.name == "brave.exe")
+        .map(|r| r.enabled)
+        .unwrap_or(false));
+
+    // 3. Test relance sur helper CLI (refusé proprement avec toast + journal)
+    let seq2 = snap.notification_seq;
+    h.ctrl.send(WorkerCommand::TestRelaunch("python.exe".to_string()));
+    let snap = h.wait_until("test relance", Duration::from_secs(10), |s| {
+        Harness::notices_since(s, seq2)
+            .iter()
+            .any(|n| n.title == "Test relance — python.exe")
+    });
+    let test_notice = Harness::notices_since(&snap, seq2)
+        .into_iter()
+        .find(|n| n.title == "Test relance — python.exe")
+        .unwrap();
+    assert_eq!(test_notice.tone, NoticeTone::Warning);
+    assert!(snap.logs.iter().any(|l| l.contains("[TEST RELANCE]")));
+
+    // 4. Export / Import config.json (valide + invalide)
+    let export_path = h.dir.join("exported_config.json");
+    let seq3 = snap.notification_seq;
+    h.ctrl
+        .send(WorkerCommand::ExportConfigToPath(export_path.clone()));
+    let snap = h.wait_until("export config", Duration::from_secs(10), |s| {
+        Harness::notices_since(s, seq3)
+            .iter()
+            .any(|n| n.title == "DFWOptimizer — Export config" && n.tone == NoticeTone::Success)
+    });
+    assert!(export_path.exists());
+
+    // Import invalide : doit échouer sans altérer la config active
+    let bad_path = h.dir.join("bad_config.json");
+    std::fs::write(&bad_path, b"{ not valid json").unwrap();
+    let seq4 = snap.notification_seq;
+    h.ctrl.send(WorkerCommand::ImportConfigFromPath(bad_path));
+    let snap = h.wait_until("import invalide", Duration::from_secs(10), |s| {
+        Harness::notices_since(s, seq4)
+            .iter()
+            .any(|n| n.title == "DFWOptimizer — Import invalide" && n.tone == NoticeTone::Error)
+    });
+    assert!(snap
+        .config
+        .kill_processes
+        .iter()
+        .any(|r| r.name == "SearchIndexer.exe" && r.enabled));
+
+    // Import valide : doit remplacer la config proprement
+    let seq5 = snap.notification_seq;
+    h.ctrl.send(WorkerCommand::ImportConfigFromPath(export_path));
+    let _snap = h.wait_until("import valide", Duration::from_secs(10), |s| {
+        Harness::notices_since(s, seq5)
+            .iter()
+            .any(|n| n.title == "DFWOptimizer — Import config" && n.tone == NoticeTone::Success)
+    });
+}

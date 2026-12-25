@@ -322,6 +322,183 @@ pub fn active_game_whitelist(
     }
 }
 
+/// Résultat d'un diagnostic de relance sans fermer ni relancer l'application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelaunchDiagnostic {
+    pub app_name: String,
+    pub ok: bool,
+    pub running: bool,
+    pub method: String,
+    pub resolved_target: Option<String>,
+    pub summary_fr: String,
+}
+
+/// Diagnostique si une application pourra être relancée proprement en fin de session,
+/// sans la fermer ni lancer de doublon.
+pub fn diagnose_relaunch(process_name: &str, config: &Config) -> RelaunchDiagnostic {
+    let trimmed = process_name.trim();
+    if let Some(reason) = safety::denylist_reason_process(trimmed) {
+        return RelaunchDiagnostic {
+            app_name: trimmed.to_string(),
+            ok: false,
+            running: false,
+            method: "Bloqué".to_string(),
+            resolved_target: None,
+            summary_fr: format!("'{trimmed}' est protégé par la denylist ({reason})."),
+        };
+    }
+    if safety::is_os_auto_respawn_helper(trimmed)
+        || safety::is_non_relaunchable_console_or_helper(trimmed)
+    {
+        return RelaunchDiagnostic {
+            app_name: trimmed.to_string(),
+            ok: false,
+            running: false,
+            method: "Helper / console".to_string(),
+            resolved_target: None,
+            summary_fr: format!(
+                "'{trimmed}' est un helper / console système : jamais relancé automatiquement."
+            ),
+        };
+    }
+    if !config.relaunch_all_closed_apps {
+        return RelaunchDiagnostic {
+            app_name: trimmed.to_string(),
+            ok: false,
+            running: false,
+            method: "Désactivé".to_string(),
+            resolved_target: None,
+            summary_fr: "La relance automatique globale est désactivée dans Paramètres."
+                .to_string(),
+        };
+    }
+    if is_relaunch_excluded(trimmed, config) {
+        return RelaunchDiagnostic {
+            app_name: trimmed.to_string(),
+            ok: false,
+            running: false,
+            method: "Exclu".to_string(),
+            resolved_target: None,
+            summary_fr: format!(
+                "'{trimmed}' est exclue via « Ne pas relancer » (retirez l'exclusion pour la relancer)."
+            ),
+        };
+    }
+
+    let target_norm = safety::normalize_process_name(trimmed);
+    let running_matches: Vec<RunningProcess> = detect::enumerate_processes()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| {
+            safety::normalize_process_name(&p.name) == target_norm
+                && win_utils::query_process_session_id(p.pid) != Some(0)
+        })
+        .collect();
+    let is_running = !running_matches.is_empty();
+
+    let mut resolved_aumid: Option<String> = None;
+    let mut resolved_exe: Option<String> = None;
+    if is_running {
+        let refs: Vec<&RunningProcess> = running_matches.iter().collect();
+        let vis = collect_visible_main_window_pids(&running_matches, None);
+        let roots = find_group_root_pids(&refs, &vis);
+        for &rpid in &roots {
+            if resolved_aumid.is_none() {
+                resolved_aumid = win_utils::query_process_aumid(rpid);
+            }
+            if resolved_exe.is_none() {
+                resolved_exe = query_process_image_path(rpid);
+            }
+        }
+        if resolved_aumid.is_none() {
+            for p in &running_matches {
+                if let Some(id) = win_utils::query_process_aumid(p.pid) {
+                    resolved_aumid = Some(id);
+                    break;
+                }
+            }
+        }
+        if resolved_exe.is_none() {
+            for p in &running_matches {
+                if let Some(path) = query_process_image_path(p.pid) {
+                    resolved_exe = Some(path);
+                    break;
+                }
+            }
+        }
+    } else {
+        resolved_exe = win_utils::lookup_app_path_in_registry(trimmed);
+    }
+
+    if let Some(aumid) = resolved_aumid {
+        return RelaunchDiagnostic {
+            app_name: trimmed.to_string(),
+            ok: true,
+            running: is_running,
+            method: "Store / MSIX (AUMID)".to_string(),
+            resolved_target: Some(aumid.clone()),
+            summary_fr: format!("Prête (Store / MSIX) → {aumid}"),
+        };
+    }
+
+    if let Some(raw_exe) = resolved_exe {
+        let (final_exe, args) = win_utils::resolve_squirrel_launcher(&raw_exe)
+            .unwrap_or_else(|| (raw_exe, Vec::new()));
+        if !Path::new(&final_exe).exists() {
+            return RelaunchDiagnostic {
+                app_name: trimmed.to_string(),
+                ok: false,
+                running: is_running,
+                method: "Introuvable".to_string(),
+                resolved_target: Some(final_exe.clone()),
+                summary_fr: format!("Chemin résolu introuvable sur disque : {final_exe}"),
+            };
+        }
+        if args.is_empty() && win_utils::is_console_subsystem_exe(&final_exe) {
+            return RelaunchDiagnostic {
+                app_name: trimmed.to_string(),
+                ok: false,
+                running: is_running,
+                method: "Console (CUI)".to_string(),
+                resolved_target: Some(final_exe.clone()),
+                summary_fr: format!(
+                    "Exécutable console (CUI) ignoré pour éviter un terminal vide : {final_exe}"
+                ),
+            };
+        }
+        let method = if !args.is_empty() {
+            "Squirrel (Update.exe) via Explorer COM"
+        } else {
+            "Win32 GUI via Explorer COM → Shell Token → ShellExecuteW"
+        };
+        let target_desc = if args.is_empty() {
+            final_exe.clone()
+        } else {
+            format!("{final_exe} {}", args.join(" "))
+        };
+        let source = if is_running { "PID actif" } else { "registre App Paths" };
+        return RelaunchDiagnostic {
+            app_name: trimmed.to_string(),
+            ok: true,
+            running: is_running,
+            method: method.to_string(),
+            resolved_target: Some(target_desc.clone()),
+            summary_fr: format!("Prête ({source}, {method}) → {target_desc}"),
+        };
+    }
+
+    RelaunchDiagnostic {
+        app_name: trimmed.to_string(),
+        ok: false,
+        running: is_running,
+        method: "Non résolu".to_string(),
+        resolved_target: None,
+        summary_fr: format!(
+            "'{trimmed}' n'est pas en cours et introuvable dans App Paths. Lancez-la une fois avant le mode jeu : son chemin sera capturé depuis son PID."
+        ),
+    }
+}
+
 /// Indique si une application figure dans la liste « Ne pas relancer » des paramètres.
 pub fn is_relaunch_excluded(process_name: &str, config: &Config) -> bool {
     let target = safety::normalize_process_name(process_name);
@@ -2212,5 +2389,24 @@ mod tests {
         );
         assert_eq!(merged.stopped_services, vec!["DiagTrack".to_string()]);
         assert_eq!(merged.relaunch_processes.len(), 1);
+    }
+
+    #[test]
+    fn diagnose_relaunch_rejects_helpers_exclusions_and_disabled_global() {
+        let mut cfg = Config::default();
+
+        let helper = diagnose_relaunch("python.exe", &cfg);
+        assert!(!helper.ok);
+        assert!(helper.summary_fr.contains("helper"));
+
+        cfg.relaunch_exclusions.push("brave.exe".to_string());
+        let excluded = diagnose_relaunch("brave.exe", &cfg);
+        assert!(!excluded.ok);
+        assert!(excluded.summary_fr.contains("Ne pas relancer"));
+
+        cfg.relaunch_all_closed_apps = false;
+        let disabled = diagnose_relaunch("chrome.exe", &cfg);
+        assert!(!disabled.ok);
+        assert!(disabled.summary_fr.contains("désactivée"));
     }
 }

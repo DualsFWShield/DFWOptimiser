@@ -7,8 +7,9 @@
 //!   barre supérieure compacte (`< 660px`, jusqu'à `480×520`).
 
 use crate::analyzer::{AnalyzedApp, AppStopStatus};
-use crate::config::ResourceCategory;
+use crate::config::{GameProfile, ResourceCategory};
 use crate::disk_cleaner::DiskCleanPreset;
+use crate::gamer_check::GamerCheckStatus;
 use crate::gui::controller::{
     GuiController, NoticeTone, UiNotice, UiSnapshot, UpdateStatus, WorkerCommand,
 };
@@ -26,6 +27,7 @@ use crate::memory_cleaner::MemoryArea;
 use crate::network::{DnsPreset, NetworkRoutingMode};
 use crate::safety;
 use crate::updater;
+use crate::win_utils;
 use iced::alignment::{Horizontal, Vertical};
 use iced::clipboard;
 use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -50,6 +52,8 @@ enum AppEvent {
     StateUpdated,
     ExpireToasts,
     Tray(TrayEvent),
+    ExportPathPicked(Option<PathBuf>),
+    ImportPathPicked(Option<PathBuf>),
 }
 
 static EVENT_RX: OnceLock<Mutex<Option<UnboundedReceiver<AppEvent>>>> = OnceLock::new();
@@ -180,6 +184,15 @@ enum Message {
     // Paramètres
     NewRelaunchExclChanged(String),
     SubmitRelaunchExcl,
+    StartExportConfig,
+    StartImportConfig,
+    // Profils par jeu
+    UpdateGameProfilePower(String, Option<bool>),
+    UpdateGameProfileRam(String, Option<bool>),
+    UpdateGameProfileNet(String, Option<bool>),
+    UpdateGameProfileDns(String, Option<DnsPreset>),
+    UpdateGameProfileRouting(String, Option<NetworkRoutingMode>),
+    ResetGameProfile(String),
 }
 
 struct DfwApp {
@@ -233,6 +246,7 @@ struct DfwApp {
     disk_search: String,
     disk_requested: bool,
     new_relaunch_excl: String,
+    file_dialog_open: bool,
     toasts: Vec<Toast>,
     shutting_down: bool,
 }
@@ -538,6 +552,7 @@ fn boot() -> (DfwApp, Task<Message>) {
         disk_search: String::new(),
         disk_requested: false,
         new_relaunch_excl: String::new(),
+        file_dialog_open: false,
         toasts: Vec::new(),
         shutting_down: false,
     };
@@ -586,6 +601,20 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         Message::External(AppEvent::ExpireToasts) => {
             let now = Instant::now();
             app.toasts.retain(|t| t.expires_at > now);
+            Task::none()
+        }
+        Message::External(AppEvent::ExportPathPicked(maybe_path)) => {
+            app.file_dialog_open = false;
+            if let Some(path) = maybe_path {
+                app.controller.send(WorkerCommand::ExportConfigToPath(path));
+            }
+            Task::none()
+        }
+        Message::External(AppEvent::ImportPathPicked(maybe_path)) => {
+            app.file_dialog_open = false;
+            if let Some(path) = maybe_path {
+                app.controller.send(WorkerCommand::ImportConfigFromPath(path));
+            }
             Task::none()
         }
         Message::External(AppEvent::StateUpdated) => {
@@ -703,6 +732,12 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         }
         Message::SelectSystemSub(sub) => {
             app.sub_system = sub;
+            if sub == SystemSubTab::GamerCheck
+                && app.snap.gamer_report.is_none()
+                && !app.snap.gamer_busy
+            {
+                app.controller.send(WorkerCommand::RunGamerDiagnostics);
+            }
             Task::none()
         }
         Message::Goto(tab, sa, sc, ss) => {
@@ -718,6 +753,13 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             }
             if tab == NavTab::Apps && app.sub_apps == AppsSubTab::GameWhitelist {
                 let _ = app.ensure_selected_game();
+            }
+            if tab == NavTab::System
+                && app.sub_system == SystemSubTab::GamerCheck
+                && app.snap.gamer_report.is_none()
+                && !app.snap.gamer_busy
+            {
+                app.controller.send(WorkerCommand::RunGamerDiagnostics);
             }
             app.maybe_load_disk();
             Task::none()
@@ -946,6 +988,87 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::StartExportConfig => {
+            if !app.file_dialog_open {
+                app.file_dialog_open = true;
+                let tx = app.event_tx.clone();
+                std::thread::spawn(move || {
+                    let picked = win_utils::pick_export_json_path("dfw-optimizer-config.json");
+                    let _ = tx.unbounded_send(AppEvent::ExportPathPicked(picked));
+                });
+            }
+            Task::none()
+        }
+        Message::StartImportConfig => {
+            if !app.file_dialog_open {
+                app.file_dialog_open = true;
+                let tx = app.event_tx.clone();
+                std::thread::spawn(move || {
+                    let picked = win_utils::pick_import_json_path();
+                    let _ = tx.unbounded_send(AppEvent::ImportPathPicked(picked));
+                });
+            }
+            Task::none()
+        }
+        Message::UpdateGameProfilePower(game, val) => {
+            let mut prof = app
+                .snap
+                .config
+                .find_game_profile(&game)
+                .cloned()
+                .unwrap_or_else(|| GameProfile::empty_for(game));
+            prof.manage_power_plan = val;
+            app.controller.send(WorkerCommand::UpsertGameProfile(prof));
+            Task::none()
+        }
+        Message::UpdateGameProfileRam(game, val) => {
+            let mut prof = app
+                .snap
+                .config
+                .find_game_profile(&game)
+                .cloned()
+                .unwrap_or_else(|| GameProfile::empty_for(game));
+            prof.clean_ram_on_start = val;
+            app.controller.send(WorkerCommand::UpsertGameProfile(prof));
+            Task::none()
+        }
+        Message::UpdateGameProfileNet(game, val) => {
+            let mut prof = app
+                .snap
+                .config
+                .find_game_profile(&game)
+                .cloned()
+                .unwrap_or_else(|| GameProfile::empty_for(game));
+            prof.optimize_network = val;
+            app.controller.send(WorkerCommand::UpsertGameProfile(prof));
+            Task::none()
+        }
+        Message::UpdateGameProfileDns(game, val) => {
+            let mut prof = app
+                .snap
+                .config
+                .find_game_profile(&game)
+                .cloned()
+                .unwrap_or_else(|| GameProfile::empty_for(game));
+            prof.dns_preset = val;
+            app.controller.send(WorkerCommand::UpsertGameProfile(prof));
+            Task::none()
+        }
+        Message::UpdateGameProfileRouting(game, val) => {
+            let mut prof = app
+                .snap
+                .config
+                .find_game_profile(&game)
+                .cloned()
+                .unwrap_or_else(|| GameProfile::empty_for(game));
+            prof.routing_mode = val;
+            app.controller.send(WorkerCommand::UpsertGameProfile(prof));
+            Task::none()
+        }
+        Message::ResetGameProfile(game) => {
+            app.controller.send(WorkerCommand::RemoveGameProfile(game));
+            Task::none()
+        }
     }
 }
 
@@ -1036,7 +1159,6 @@ fn logo_widget<'a>(app: &'a DfwApp, size: f32) -> Element<'a, Message> {
 
 #[derive(Debug, Clone, Copy)]
 enum BtnKind {
-    Primary,
     Secondary,
     Outline,
     Ghost,
@@ -1074,7 +1196,7 @@ impl BtnSize {
 
 fn btn_icon_color(p: Palette, kind: BtnKind) -> iced::Color {
     match kind {
-        BtnKind::Primary | BtnKind::Pill(true) => p.on_accent,
+        BtnKind::Pill(true) => p.on_accent,
         BtnKind::Danger | BtnKind::Kill => p.danger,
         BtnKind::KillActive => iced::Color::WHITE,
         BtnKind::Protect => p.protect,
@@ -1092,7 +1214,6 @@ fn btn_icon_color(p: Palette, kind: BtnKind) -> iced::Color {
 
 fn btn_style(p: Palette, kind: BtnKind) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |t, s| match kind {
-        BtnKind::Primary => theme::btn_primary(p)(t, s),
         BtnKind::Secondary => theme::btn_secondary(p)(t, s),
         BtnKind::Outline => theme::btn_outline(p)(t, s),
         BtnKind::Ghost => theme::btn_ghost(p)(t, s),
@@ -2190,7 +2311,108 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
     if let Some(sc) = snapshot_card {
         page = page.push(sc);
     }
-    page.push(bottom).into()
+    page.push(bottom)
+        .push(view_session_history_card(app, p))
+        .into()
+}
+
+fn view_session_history_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let count = app.snap.session_history.len();
+    let header = row![
+        row![
+            text("Historique des sessions").size(14).color(p.text),
+            widgets::pill_badge(p, count.to_string(), Tone::Neutral, false),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        text_btn(
+            p,
+            "Effacer",
+            Some(&app.icons.trash),
+            BtnKind::Ghost,
+            BtnSize::Compact,
+            false,
+            (count > 0).then_some(Message::SendWorker(WorkerCommand::ClearSessionHistory)),
+            "Supprimer toutes les sessions enregistrées dans session_history.json.",
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let body: Element<'a, Message> = if app.snap.session_history.is_empty() {
+        widgets::empty_state(
+            p,
+            "Aucune session enregistrée. Les sessions terminées du mode jeu apparaîtront ici."
+                .to_string(),
+        )
+    } else {
+        let mut col = column![].spacing(6).width(Length::Fill);
+        for entry in app.snap.session_history.iter().take(5) {
+            let label = entry
+                .game_name
+                .as_deref()
+                .map(view_model::pretty_game_name)
+                .unwrap_or_else(|| entry.reason.clone());
+            let mut left = row![
+                text(label).size(12.5).color(p.text),
+                widgets::pill_badge(
+                    p,
+                    view_model::format_duration_fr(entry.duration_secs),
+                    Tone::Neutral,
+                    false,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if let Some(ref prof) = entry.profile_applied {
+                left = left.push(widgets::pill_badge(
+                    p,
+                    format!("Profil {}", view_model::pretty_game_name(prof)),
+                    Tone::Analyze,
+                    false,
+                ));
+            }
+            let status_badge = if entry.restore_failures == 0 {
+                widgets::pill_badge(p, "OK".to_string(), Tone::Success, false)
+            } else {
+                widgets::pill_badge(
+                    p,
+                    format!("{} échec(s)", entry.restore_failures),
+                    Tone::Warning,
+                    false,
+                )
+            };
+            let stats_line = format!(
+                "+{} Mo · {} fermée(s) · {} relancée(s) · {} svc",
+                entry.ram_freed_mb,
+                entry.apps_closed,
+                entry.apps_relaunched,
+                entry.services_stopped
+            );
+            col = col.push(
+                container(
+                    row![
+                        left.width(Length::Fill).wrap(),
+                        text(stats_line).size(11.5).color(p.text_dim),
+                        status_badge,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(move |_| theme::list_row(p, false, entry.restore_failures > 0)),
+            );
+        }
+        col.into()
+    };
+
+    container(column![header, body].spacing(10))
+        .padding(16)
+        .width(Length::Fill)
+        .style(move |_| theme::card(p))
+        .into()
 }
 
 fn view_update_banner<'a>(app: &'a DfwApp, p: Palette) -> Option<Element<'a, Message>> {
@@ -2392,10 +2614,26 @@ fn view_apps_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
             ),
             seg_button(
                 p,
-                format!("Whitelist par jeu ({})", app.snap.config.game_whitelists.len()),
+                format!(
+                    "Profils & Whitelist ({})",
+                    app.snap
+                        .config
+                        .game_whitelists
+                        .iter()
+                        .map(|g| safety::normalize_process_name(&g.game))
+                        .chain(
+                            app.snap
+                                .config
+                                .game_profiles
+                                .iter()
+                                .map(|g| safety::normalize_process_name(&g.game))
+                        )
+                        .collect::<HashSet<_>>()
+                        .len()
+                ),
                 app.sub_apps == AppsSubTab::GameWhitelist,
                 Message::SelectAppsSub(AppsSubTab::GameWhitelist),
-                "Applications protégées uniquement lorsqu'un jeu spécifique est lancé.",
+                "Configurer le profil d'optimisation et les applications protégées pour chaque jeu.",
             ),
         ]
         .spacing(2)
@@ -2497,6 +2735,18 @@ fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, M
                 false,
                 Some(Message::ResortAnalyzer),
                 "Réappliquer le tri sélectionné sur la liste figée.",
+            ),
+            text_btn(
+                p,
+                "Armer tous les STK",
+                Some(&app.icons.bolt),
+                BtnKind::Kill,
+                BtnSize::Regular,
+                false,
+                Some(Message::SendWorker(WorkerCommand::ArmAllStk {
+                    skip_voice_and_overlays: true,
+                })),
+                "Active automatiquement tous les processus Safe To Kill (hors Whitelist, Discord, Spotify et overlays).",
             ),
         ]
         .spacing(8)
@@ -2745,6 +2995,18 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 Some(Message::SendWorker(WorkerCommand::SetAllRelaunch(true))),
                 "Vide la liste « Ne pas relancer » pour tout relancer automatiquement.",
             ),
+            text_btn(
+                p,
+                "Armer tous les STK",
+                Some(&app.icons.bolt),
+                BtnKind::Kill,
+                BtnSize::Regular,
+                false,
+                Some(Message::SendWorker(WorkerCommand::ArmAllStk {
+                    skip_voice_and_overlays: true,
+                })),
+                "Active automatiquement tous les processus Safe To Kill (hors Whitelist, Discord, Spotify et overlays).",
+            ),
             text_input("Rechercher une app...", &app.kill_search)
                 .on_input(Message::KillSearchChanged)
                 .padding([6, 10])
@@ -2883,7 +3145,7 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         } else {
             WorkerCommand::AddToWhitelist { name: wl_name }
         };
-        let actions = row![
+        let mut actions = row![
             text_btn(
                 p,
                 if r.force_kill { "Force" } else { "Doux" },
@@ -2903,7 +3165,25 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 },
             ),
             rel_el,
-            text_btn(
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if !r.non_relaunchable {
+            actions = actions.push(text_btn(
+                p,
+                "Tester",
+                None,
+                BtnKind::Restore,
+                BtnSize::Compact,
+                false,
+                Some(Message::SendWorker(WorkerCommand::TestRelaunch(
+                    r.name.clone(),
+                ))),
+                "Vérifie sans fermer l'application que sa cible de relance (exe / AUMID / Squirrel / App Paths) est valide.",
+            ));
+        }
+        let actions = actions
+            .push(text_btn(
                 p,
                 if r.whitelisted { "WL ON" } else { "+ WL" },
                 None,
@@ -2920,8 +3200,8 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 } else {
                     "Protéger cette application dans la whitelist globale (ne jamais fermer)."
                 },
-            ),
-            icon_square_btn(
+            ))
+            .push(icon_square_btn(
                 p,
                 widgets::icon(&app.icons.trash, 13.0, p.danger),
                 28.0,
@@ -2930,11 +3210,8 @@ fn view_kill_list<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
                 Some(Message::SendWorker(WorkerCommand::RemoveKillProcess(r.idx))),
                 "Supprimer cette règle de la liste À fermer.",
                 tooltip::Position::Top,
-            ),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .wrap();
+            ))
+            .wrap();
 
         let line: Element<'a, Message> = if inner_w >= 760.0 {
             row![left, actions].spacing(10).align_y(Alignment::Center).into()
@@ -3093,6 +3370,20 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
             ]
             .spacing(8)
             .align_y(Alignment::Center);
+            let has_profile = app
+                .snap
+                .config
+                .find_game_profile(&g.name)
+                .map(|prof| !prof.is_empty())
+                .unwrap_or(false);
+            if has_profile {
+                item_row = item_row.push(widgets::pill_badge(
+                    p,
+                    "Profil".to_string(),
+                    Tone::Analyze,
+                    false,
+                ));
+            }
             if count > 0 {
                 item_row = item_row.push(widgets::pill_badge(
                     p,
@@ -3314,8 +3605,134 @@ fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element
             .padding(3)
             .style(move |_| theme::segmented_wrap(p));
 
+            let current_profile = app
+                .snap
+                .config
+                .find_game_profile(&sel.name)
+                .cloned()
+                .unwrap_or_else(|| GameProfile::empty_for(sel.name.clone()));
+            let has_custom_profile = !current_profile.is_empty();
+            let g_power = sel.name.clone();
+            let g_ram = sel.name.clone();
+            let g_net = sel.name.clone();
+            let g_dns = sel.name.clone();
+            let g_route = sel.name.clone();
+            let g_reset = sel.name.clone();
+
+            let tri_seg = |label: &'static str,
+                           cur: Option<bool>,
+                           make_msg: Box<dyn Fn(Option<bool>) -> Message>|
+             -> Element<'a, Message> {
+                row![
+                    text(label).size(11.5).color(p.text_dim).width(Length::Fixed(132.0)),
+                    container(
+                        row![
+                            seg_button(p, "Défaut".to_string(), cur.is_none(), make_msg(None), "Conserver le réglage global."),
+                            seg_button(p, "ON".to_string(), cur == Some(true), make_msg(Some(true)), "Forcer activé pour ce jeu."),
+                            seg_button(p, "OFF".to_string(), cur == Some(false), make_msg(Some(false)), "Forcer désactivé pour ce jeu."),
+                        ]
+                        .spacing(2),
+                    )
+                    .padding(2)
+                    .style(move |_| theme::segmented_wrap(p)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+            };
+
+            let dns_seg = container(
+                row![
+                    seg_button(p, "Défaut".to_string(), current_profile.dns_preset.is_none(), Message::UpdateGameProfileDns(g_dns.clone(), None), "Utiliser le DNS global."),
+                    seg_button(p, "Système".to_string(), current_profile.dns_preset == Some(DnsPreset::System), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::System)), "Garder les DNS Windows."),
+                    seg_button(p, "1.1.1.1".to_string(), current_profile.dns_preset == Some(DnsPreset::Cloudflare), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::Cloudflare)), "Forcer Cloudflare DNS pour ce jeu."),
+                    seg_button(p, "8.8.8.8".to_string(), current_profile.dns_preset == Some(DnsPreset::Google), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::Google)), "Forcer Google DNS pour ce jeu."),
+                    seg_button(p, "9.9.9.9".to_string(), current_profile.dns_preset == Some(DnsPreset::Quad9), Message::UpdateGameProfileDns(g_dns.clone(), Some(DnsPreset::Quad9)), "Forcer Quad9 DNS pour ce jeu."),
+                ]
+                .spacing(2)
+                .wrap(),
+            )
+            .padding(2)
+            .style(move |_| theme::segmented_wrap(p));
+
+            let route_seg = container(
+                row![
+                    seg_button(p, "Défaut".to_string(), current_profile.routing_mode.is_none(), Message::UpdateGameProfileRouting(g_route.clone(), None), "Utiliser le mode de routage global."),
+                    seg_button(p, "OFF".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::Off), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::Off)), "Ne pas modifier le routage pour ce jeu."),
+                    seg_button(p, "Split".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::SplitRoute), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::SplitRoute)), "Split Route pour ce jeu."),
+                    seg_button(p, "Wi-Fi".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::WifiOnly), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::WifiOnly)), "Priorité Wi-Fi pour ce jeu."),
+                    seg_button(p, "Eth/USB".to_string(), current_profile.routing_mode == Some(NetworkRoutingMode::EthernetOnly), Message::UpdateGameProfileRouting(g_route.clone(), Some(NetworkRoutingMode::EthernetOnly)), "Priorité Ethernet / USB pour ce jeu."),
+                ]
+                .spacing(2)
+                .wrap(),
+            )
+            .padding(2)
+            .style(move |_| theme::segmented_wrap(p));
+
+            let mut prof_header = row![
+                text(format!("Profil d'optimisation pour « {} »", sel.label))
+                    .size(13.5)
+                    .color(p.text)
+                    .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if has_custom_profile {
+                prof_header = prof_header
+                    .push(widgets::pill_badge(
+                        p,
+                        "Personnalisé".to_string(),
+                        Tone::Analyze,
+                        false,
+                    ))
+                    .push(text_btn(
+                        p,
+                        "Réinitialiser profil",
+                        None,
+                        BtnKind::Ghost,
+                        BtnSize::Compact,
+                        false,
+                        Some(Message::ResetGameProfile(g_reset)),
+                        "Supprimer les surcharges personnalisées et revenir aux réglages globaux.",
+                    ));
+            }
+
+            let profile_section = column![
+                prof_header,
+                tri_seg(
+                    "Plan d'alimentation",
+                    current_profile.manage_power_plan,
+                    Box::new(move |v| Message::UpdateGameProfilePower(g_power.clone(), v)),
+                ),
+                tri_seg(
+                    "Purge RAM au lancement",
+                    current_profile.clean_ram_on_start,
+                    Box::new(move |v| Message::UpdateGameProfileRam(g_ram.clone(), v)),
+                ),
+                tri_seg(
+                    "Optimisation réseau",
+                    current_profile.optimize_network,
+                    Box::new(move |v| Message::UpdateGameProfileNet(g_net.clone(), v)),
+                ),
+                row![
+                    text("DNS").size(11.5).color(p.text_dim).width(Length::Fixed(132.0)),
+                    dns_seg,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text("Routage").size(11.5).color(p.text_dim).width(Length::Fixed(132.0)),
+                    route_seg,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8);
+
             container(
                 column![
+                    profile_section,
+                    widgets::hairline_h(p),
                     row![
                         column![
                             text(format!("Applications protégées pendant « {} »", sel.label))
@@ -3953,8 +4370,16 @@ fn view_system_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a
                 Message::SelectSystemSub(SystemSubTab::Network),
                 "Diagnostiquer la latence et activer des optimisations réseau réversibles.",
             ),
+            seg_button(
+                p,
+                "Diagnostic Gamer".to_string(),
+                app.sub_system == SystemSubTab::GamerCheck,
+                Message::SelectSystemSub(SystemSubTab::GamerCheck),
+                "Audit Windows Gamer 100 % lecture seule (HAGS, Hz, souris, HVCI/Vanguard, Discord, Brave).",
+            ),
         ]
-        .spacing(2),
+        .spacing(2)
+        .wrap(),
     )
     .padding(3)
     .style(move |_| theme::segmented_wrap(p));
@@ -3962,9 +4387,152 @@ fn view_system_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a
     let body = match app.sub_system {
         SystemSubTab::Services => view_services(app, p),
         SystemSubTab::Network => view_network(app, p, inner_w),
+        SystemSubTab::GamerCheck => view_gamer_check(app, p),
     };
 
     column![header, subtabs, body].spacing(14).width(Length::Fill).into()
+}
+
+fn view_gamer_check<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
+    let rep = app.snap.gamer_report.as_ref();
+    let score = rep.map(|r| r.score);
+    let ring_color = match score {
+        None => p.border_strong,
+        Some(s) if s >= 80 => p.success,
+        Some(s) if s >= 50 => p.warning,
+        Some(_) => p.danger,
+    };
+    let ring = canvas(ScoreRing {
+        score,
+        track_color: p.surface_hover,
+        ring_color,
+        text_color: p.text,
+    })
+    .width(56)
+    .height(56);
+
+    let title_str = match rep {
+        Some(r) => format!("Score Windows Gamer : {}/100", r.score),
+        None if app.snap.gamer_busy => "Analyse Windows en cours…".to_string(),
+        None => "Diagnostic Windows Gamer".to_string(),
+    };
+    let subtitle = match rep {
+        Some(r) => format!(
+            "{} optimal · {} à vérifier · {} info (aucune modification automatique)",
+            r.optimal_count, r.attention_count, r.info_count
+        ),
+        None => "Inspection 100 % lecture seule de Windows, de l'écran, de la souris et de Discord/Brave.".to_string(),
+    };
+
+    let head = container(
+        row![
+            row![
+                ring,
+                column![
+                    row![
+                        text(title_str).size(14).color(p.text),
+                        widgets::pill_badge(p, "Lecture seule".to_string(), Tone::Analyze, true),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+                    text(subtitle).size(12).color(p.text_dim),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            text_btn(
+                p,
+                if app.snap.gamer_busy {
+                    "Analyse…"
+                } else {
+                    "Actualiser"
+                },
+                Some(&app.icons.search),
+                BtnKind::AnalyzeSoft,
+                BtnSize::Regular,
+                false,
+                (!app.snap.gamer_busy)
+                    .then_some(Message::SendWorker(WorkerCommand::RunGamerDiagnostics)),
+                "Relancer l'audit Windows Gamer en lecture seule.",
+            ),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::card(p));
+
+    let items_el: Element<'a, Message> = match rep {
+        None if app.snap.gamer_busy => {
+            widgets::empty_state(p, "Lecture des réglages Windows en cours…".to_string())
+        }
+        None => widgets::empty_state(
+            p,
+            "Cliquez sur « Actualiser » pour lancer le diagnostic Gamer (100 % lecture seule)."
+                .to_string(),
+        ),
+        Some(r) => {
+            let mut list = column![].spacing(8).width(Length::Fill);
+            for item in &r.items {
+                let (tone, is_warn) = match item.status {
+                    GamerCheckStatus::Optimal => (Tone::Success, false),
+                    GamerCheckStatus::Attention => (Tone::Warning, true),
+                    GamerCheckStatus::Info => (Tone::Analyze, false),
+                };
+                list = list.push(
+                    container(
+                        column![
+                            row![
+                                widgets::pill_badge(
+                                    p,
+                                    item.category.to_string(),
+                                    Tone::Neutral,
+                                    false,
+                                ),
+                                text(item.title.clone()).size(12.5).color(p.text),
+                                Space::new().width(Length::Fill),
+                                text(item.current_value.clone())
+                                    .size(11.5)
+                                    .font(FONT_MONO)
+                                    .color(p.text_dim),
+                                widgets::pill_badge(
+                                    p,
+                                    item.status.label_fr().to_string(),
+                                    tone,
+                                    false,
+                                ),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .wrap(),
+                            text(item.recommendation.clone()).size(11.5).color(p.text_dim),
+                        ]
+                        .spacing(5),
+                    )
+                    .padding([10, 12])
+                    .width(Length::Fill)
+                    .style(move |_| theme::list_row(p, false, is_warn)),
+                );
+            }
+            list.into()
+        }
+    };
+
+    column![
+        head,
+        container(items_el)
+            .padding(16)
+            .width(Length::Fill)
+            .style(move |_| theme::card(p)),
+    ]
+    .spacing(14)
+    .width(Length::Fill)
+    .into()
 }
 
 fn view_services<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
@@ -4550,6 +5118,26 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
                     false,
                     Some(Message::SendWorker(WorkerCommand::ReloadConfig)),
                     "Recharger config.json depuis le disque sans redémarrer.",
+                ),
+                text_btn(
+                    p,
+                    "Exporter",
+                    None,
+                    BtnKind::Restore,
+                    BtnSize::Regular,
+                    false,
+                    (!app.file_dialog_open).then_some(Message::StartExportConfig),
+                    "Exporter toute la configuration (règles, whitelists, profils) vers un fichier .json.",
+                ),
+                text_btn(
+                    p,
+                    "Importer",
+                    None,
+                    BtnKind::AnalyzeSoft,
+                    BtnSize::Regular,
+                    false,
+                    (!app.file_dialog_open).then_some(Message::StartImportConfig),
+                    "Importer et valider un fichier config.json existant avant application.",
                 ),
                 text_btn(
                     p,

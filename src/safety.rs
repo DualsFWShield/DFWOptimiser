@@ -743,6 +743,34 @@ pub fn is_known_stoppable_app(name: &str) -> bool {
     friendly_app_info(name).is_some()
 }
 
+/// Applications vocales, musique et overlays ignorées par défaut lors de l'armement en masse « STK ».
+pub const VOICE_OVERLAY_AND_MUSIC_APPS: &[&str] = &[
+    "discord",
+    "discordptb",
+    "discordcanary",
+    "spotify",
+    "overwolf",
+    "overwolfbrowser",
+    "overwolfhelper",
+    "overwolfhelper64",
+    "medal",
+    "medalencoder",
+    "blitz",
+    "porofessor",
+    "obs64",
+    "obs32",
+    "streamlabs obs",
+    "teamspeak",
+    "ts3client_win64",
+    "mumble",
+];
+
+/// Indique si l'application fait partie des outils vocal / musique / overlays courants.
+pub fn is_voice_overlay_or_music_app(name: &str) -> bool {
+    let norm = normalize_process_name(name);
+    VOICE_OVERLAY_AND_MUSIC_APPS.contains(&norm.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

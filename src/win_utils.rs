@@ -968,6 +968,194 @@ pub fn spawn_user_app(
     Err("Relance d'application disponible uniquement sous Windows".to_string())
 }
 
+/// Recherche le chemin d'un exécutable dans le registre Windows `App Paths` (`HKCU` puis `HKLM`).
+#[cfg(windows)]
+pub fn lookup_app_path_in_registry(exe_name: &str) -> Option<String> {
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let trimmed = exe_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_ext = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.exe")
+    };
+    let subkey = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{with_ext}");
+    let subkey_w = to_wide_null(&subkey);
+
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        unsafe {
+            let mut hkey: HKEY = null_mut();
+            if RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+                continue;
+            }
+            let mut kind: u32 = 0;
+            let mut size: u32 = 0;
+            let rc = RegQueryValueExW(hkey, null(), null(), &mut kind, null_mut(), &mut size);
+            let mut result = None;
+            if rc == ERROR_SUCCESS && size > 0 && (kind == REG_SZ || kind == REG_EXPAND_SZ) {
+                let mut buf = vec![0u16; (size as usize / 2) + 2];
+                let mut real_size = (buf.len() * 2) as u32;
+                let rc2 = RegQueryValueExW(
+                    hkey,
+                    null(),
+                    null(),
+                    &mut kind,
+                    buf.as_mut_ptr().cast::<u8>(),
+                    &mut real_size,
+                );
+                if rc2 == ERROR_SUCCESS {
+                    let raw = from_wide_null(&buf);
+                    let unquoted = raw.trim().trim_matches('"').trim();
+                    if !unquoted.is_empty() {
+                        let expanded = expand_env_vars_simple(unquoted);
+                        if Path::new(&expanded).exists() {
+                            result = Some(expanded);
+                        }
+                    }
+                }
+            }
+            RegCloseKey(hkey);
+            if result.is_some() {
+                return result;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn expand_env_vars_simple(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                    rest = &after_start[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            rest = after_start;
+        } else {
+            out.push('%');
+            rest = after_start;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(not(windows))]
+pub fn lookup_app_path_in_registry(_exe_name: &str) -> Option<String> {
+    None
+}
+
+/// Ouvre la boîte de dialogue native Windows « Enregistrer sous » pour exporter un fichier JSON.
+/// À appeler depuis un thread dédié (`hwndOwner = null_mut()`) pour éviter tout blocage UI.
+#[cfg(windows)]
+pub fn pick_export_json_path(default_name: &str) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
+
+    let filter: Vec<u16> = "Fichiers JSON (*.json)\0*.json\0Tous les fichiers (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = to_wide_null("Exporter la configuration DFWOptimizer");
+    let def_ext = to_wide_null("json");
+    let mut file_buf = vec![0u16; 32768];
+    let default_w: Vec<u16> = default_name.encode_utf16().collect();
+    let copy_len = default_w.len().min(file_buf.len().saturating_sub(1));
+    file_buf[..copy_len].copy_from_slice(&default_w[..copy_len]);
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = null_mut();
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.lpstrDefExt = def_ext.as_ptr();
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok != 0 {
+        let selected = from_wide_null(&file_buf);
+        if !selected.trim().is_empty() {
+            return Some(PathBuf::from(selected));
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn pick_export_json_path(_default_name: &str) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Ouvre la boîte de dialogue native Windows « Ouvrir » pour importer un fichier JSON.
+/// À appeler depuis un thread dédié (`hwndOwner = null_mut()`) pour éviter tout blocage UI.
+#[cfg(windows)]
+pub fn pick_import_json_path() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
+
+    let filter: Vec<u16> = "Fichiers JSON (*.json)\0*.json\0Tous les fichiers (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = to_wide_null("Importer une configuration DFWOptimizer");
+    let def_ext = to_wide_null("json");
+    let mut file_buf = vec![0u16; 32768];
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = null_mut();
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.lpstrDefExt = def_ext.as_ptr();
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok != 0 {
+        let selected = from_wide_null(&file_buf);
+        if !selected.trim().is_empty() {
+            return Some(PathBuf::from(selected));
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn pick_import_json_path() -> Option<std::path::PathBuf> {
+    None
+}
+
 /// Exécute une commande utilitaire (ex. `powercfg`, `nvidia-smi`) sans fenêtre flash sous Windows.
 pub fn run_hidden_command(program: &str, args: &[&str]) -> Result<Output, String> {
     let mut cmd = Command::new(program);

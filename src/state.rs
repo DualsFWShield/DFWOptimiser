@@ -300,6 +300,99 @@ pub fn save_lifetime_atomic(path: &Path, stats: &LifetimeStats) -> Result<(), St
     Ok(())
 }
 
+/// Nombre maximal de sessions conservées dans `session_history.json`.
+pub const MAX_SESSION_HISTORY: usize = 50;
+
+/// Entrée d'historique d'une session de mode jeu terminée/restaurée.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionHistoryEntry {
+    pub started_at_unix: u64,
+    pub ended_at_unix: u64,
+    pub duration_secs: u64,
+    pub reason: String,
+    pub game_name: Option<String>,
+    pub profile_applied: Option<String>,
+    pub ram_freed_mb: u64,
+    pub apps_closed: usize,
+    pub apps_relaunched: usize,
+    pub services_stopped: usize,
+    pub restore_failures: usize,
+}
+
+/// Charge l'historique des sessions (liste vide si absent ou invalide).
+pub fn load_session_history(path: &Path) -> Vec<SessionHistoryEntry> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .unwrap_or_default()
+}
+
+/// Sauvegarde atomique de l'historique des sessions (plafonné à [`MAX_SESSION_HISTORY`]).
+pub fn save_session_history_atomic(
+    path: &Path,
+    entries: &[SessionHistoryEntry],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Impossible de créer le dossier '{}' : {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let slice = if entries.len() > MAX_SESSION_HISTORY {
+        &entries[..MAX_SESSION_HISTORY]
+    } else {
+        entries
+    };
+    let json = serde_json::to_string_pretty(slice)
+        .map_err(|e| format!("Erreur de sérialisation de session_history.json : {e}"))?;
+    let tmp_path = temp_path_for(path);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Impossible d'écrire le fichier temporaire '{}' : {e}",
+            tmp_path.display()
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Impossible de renommer '{}' vers '{}' : {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Ajoute une session en tête de l'historique (plafonné à 50) et persiste atomiquement.
+pub fn append_session_history_atomic(
+    path: &Path,
+    entry: SessionHistoryEntry,
+) -> Result<Vec<SessionHistoryEntry>, String> {
+    let mut entries = load_session_history(path);
+    entries.insert(0, entry);
+    entries.truncate(MAX_SESSION_HISTORY);
+    save_session_history_atomic(path, &entries)?;
+    Ok(entries)
+}
+
+/// Supprime `session_history.json` s'il existe.
+pub fn clear_session_history(path: &Path) -> Result<(), String> {
+    remove_if_exists(path)
+}
+
 /// Supprime `state.json` s'il existe.
 pub fn remove_if_exists(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
@@ -595,5 +688,40 @@ mod tests {
         assert_eq!(parsed.relaunch_processes.len(), 1);
         assert_eq!(parsed.relaunch_processes[0].aumid, None);
         assert!(parsed.relaunch_processes[0].args.is_empty());
+    }
+
+    #[test]
+    fn session_history_append_caps_at_50_and_clears() {
+        let path = temp_state_path("history");
+        let _ = remove_if_exists(&path);
+
+        for i in 0..55u64 {
+            append_session_history_atomic(
+                &path,
+                SessionHistoryEntry {
+                    started_at_unix: i * 10,
+                    ended_at_unix: i * 10 + 5,
+                    duration_secs: 5,
+                    reason: format!("Session {i}"),
+                    game_name: Some("VALORANT".to_string()),
+                    profile_applied: None,
+                    ram_freed_mb: i,
+                    apps_closed: 2,
+                    apps_relaunched: 2,
+                    services_stopped: 1,
+                    restore_failures: 0,
+                },
+            )
+            .unwrap();
+        }
+
+        let loaded = load_session_history(&path);
+        assert_eq!(loaded.len(), MAX_SESSION_HISTORY);
+        assert_eq!(loaded[0].reason, "Session 54");
+        assert_eq!(loaded.last().unwrap().reason, "Session 5");
+
+        clear_session_history(&path).unwrap();
+        assert!(!path.exists());
+        assert!(load_session_history(&path).is_empty());
     }
 }

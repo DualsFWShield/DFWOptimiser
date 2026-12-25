@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod detect;
 pub mod disk_cleaner;
+pub mod gamer_check;
 pub mod gui;
 pub mod memory_cleaner;
 pub mod metrics;
