@@ -26,6 +26,28 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MAX_LOG_LINES: usize = 200;
+/// Nombre maximal de notifications conservées dans la file du snapshot.
+const MAX_NOTICES: usize = 24;
+
+/// Ton d'une notification utilisateur (toast in-app ou ballon tray).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NoticeTone {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Notification destinée à l'utilisateur, affichée en toast in-app (fenêtre ouverte)
+/// ou en ballon dans la zone de notification (application en arrière-plan).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiNotice {
+    pub seq: u64,
+    pub tone: NoticeTone,
+    pub title: String,
+    pub body: String,
+}
 
 /// Commande envoyée par la fenêtre Win32 / l'icône systray au thread de fond.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,7 +220,8 @@ pub struct UiSnapshot {
     pub net_status: String,
     pub net_analysis: Option<NetworkAnalysisReport>,
     pub notification_seq: u64,
-    pub last_notification: Option<(String, String)>,
+    /// File ordonnée des notifications émises depuis le dernier rafraîchissement UI.
+    pub notices: VecDeque<UiNotice>,
     pub update_status: UpdateStatus,
     pub update_restart_pending: bool,
     pub logs: VecDeque<String>,
@@ -238,7 +261,7 @@ impl UiSnapshot {
             net_status: "Cliquez sur « Analyser » pour tester les liens, DNS, serveurs de jeu et MTU.".to_string(),
             net_analysis: None,
             notification_seq: 0,
-            last_notification: None,
+            notices: VecDeque::new(),
             update_status: UpdateStatus::Idle,
             update_restart_pending: false,
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
@@ -363,6 +386,26 @@ fn update_and_notify(
         f(&mut guard);
     }
     notify();
+}
+
+/// Ajoute une notification utilisateur à la file du snapshot (à appeler sous verrou).
+fn notify_user(
+    s: &mut UiSnapshot,
+    tone: NoticeTone,
+    title: impl Into<String>,
+    body: impl Into<String>,
+) {
+    s.notification_seq = s.notification_seq.saturating_add(1);
+    let notice = UiNotice {
+        seq: s.notification_seq,
+        tone,
+        title: title.into(),
+        body: body.into(),
+    };
+    if s.notices.len() >= MAX_NOTICES {
+        s.notices.pop_front();
+    }
+    s.notices.push_back(notice);
 }
 
 /// Met à jour les statistiques cumulées dans le snapshot et les persiste sur disque.
@@ -876,7 +919,7 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
         WorkerCommand::ToggleMemoryNotifications => {
             cfg.memory_cleaner.show_notifications = !cfg.memory_cleaner.show_notifications;
             Ok(Some(format!(
-                "Notifications de nettoyage RAM : {}",
+                "Notifications automatiques (RAM, mode jeu) : {} — les actions manuelles notifient toujours",
                 if cfg.memory_cleaner.show_notifications {
                     "activées"
                 } else {
@@ -1013,6 +1056,7 @@ fn run_memory_clean(
     cfg: &Config,
     game_active: bool,
     reason: &str,
+    manual: bool,
     stats_path: &Path,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &(dyn Fn() + Send + 'static),
@@ -1020,18 +1064,33 @@ fn run_memory_clean(
     update_and_notify(shared, notify, |s| {
         s.memory_clean_in_progress = true;
         s.push_log(format!("Nettoyage mémoire en cours ({reason})..."));
+        if manual {
+            notify_user(
+                s,
+                NoticeTone::Info,
+                "DFWOptimizer — Nettoyage RAM",
+                "Nettoyage de la RAM en cours…",
+            );
+        }
     });
 
     let report = memory_cleaner::clean_memory(&cfg.memory_cleaner.areas, cfg, game_active, reason);
     let summary_line = report.format_compact_summary();
     let freed_mb = report.physical_freed_mb().max(0) as u64;
     let after_metrics = metrics::capture_metrics();
-    let notif_body = if report.failed_count() == report.outcomes.len() && !report.outcomes.is_empty() {
-        format!("Échec : {}", report.outcomes[0].error.as_deref().unwrap_or("erreur inconnue"))
+    let all_failed =
+        !report.outcomes.is_empty() && report.failed_count() == report.outcomes.len();
+    let notif_body = if all_failed {
+        format!(
+            "Échec : {}",
+            report.outcomes[0].error.as_deref().unwrap_or("erreur inconnue")
+        )
     } else {
         summary_line.clone()
     };
-    let send_notif = cfg.memory_cleaner.show_notifications;
+    // Les actions manuelles (bouton, raccourci, menu tray) notifient toujours ;
+    // le réglage `show_notifications` ne filtre que les nettoyages automatiques.
+    let send_notif = manual || cfg.memory_cleaner.show_notifications;
 
     update_and_notify(shared, notify, |s| {
         s.memory_clean_in_progress = false;
@@ -1044,8 +1103,11 @@ fn run_memory_clean(
         }
         s.last_memory_clean = Some(report);
         if send_notif {
-            s.notification_seq = s.notification_seq.saturating_add(1);
-            s.last_notification = Some(("DFWOptimizer — RAM nettoyée".to_string(), notif_body));
+            if all_failed {
+                notify_user(s, NoticeTone::Error, "DFWOptimizer — Nettoyage RAM", notif_body);
+            } else {
+                notify_user(s, NoticeTone::Success, "DFWOptimizer — RAM nettoyée", notif_body);
+            }
         }
     });
     if freed_mb > 0 {
@@ -1078,8 +1140,12 @@ fn run_in_game_standby_clean(
         }
         s.last_memory_clean = Some(report);
         if send_notif {
-            s.notification_seq = s.notification_seq.saturating_add(1);
-            s.last_notification = Some(("DFWOptimizer — Anti-stutter RAM".to_string(), summary_line));
+            notify_user(
+                s,
+                NoticeTone::Success,
+                "DFWOptimizer — Anti-stutter RAM",
+                summary_line,
+            );
         }
     });
     if freed_mb > 0 {
@@ -1096,16 +1162,39 @@ fn run_activation_with(
     state_path: &Path,
     reason: &str,
     close_apps: bool,
+    manual: bool,
     stats_path: &Path,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &(dyn Fn() + Send + 'static),
 ) {
+    let start_title = if close_apps {
+        "DFWOptimizer — Mode Jeu"
+    } else {
+        "DFWOptimizer — Optimisation"
+    };
+    let done_title = if close_apps {
+        "DFWOptimizer — Mode Jeu activé"
+    } else {
+        "DFWOptimizer — Optimisé"
+    };
     let before = metrics::capture_metrics();
     update_and_notify(shared, notify, |s| {
         s.optimize_in_progress = true;
         s.metrics = before.clone();
         s.baseline_ram_used_mb = Some(before.ram_used_mb);
         s.push_log(format!("Activation en cours ({reason})..."));
+        if manual {
+            notify_user(
+                s,
+                NoticeTone::Info,
+                start_title,
+                if close_apps {
+                    "Activation du mode jeu en cours…"
+                } else {
+                    "Optimisation en cours…"
+                },
+            );
+        }
     });
 
     match optimizer::apply_optimization_with_options(cfg, state_path, reason, false, close_apps) {
@@ -1124,7 +1213,10 @@ fn run_activation_with(
                 .unwrap_or(0);
             let apps_closed = summary.counts.total_processes() as u64;
             let notes = summary.notes;
-            let send_notif = cfg.memory_cleaner.show_notifications && mc_report.is_some();
+            // Manuel : toujours notifier. Automatique : uniquement si l'utilisateur a
+            // activé les notifications du nettoyeur mémoire.
+            let send_notif =
+                manual || (cfg.memory_cleaner.show_notifications && mc_report.is_some());
             let done_label = if close_apps {
                 "Mode jeu ACTIF"
             } else {
@@ -1144,6 +1236,7 @@ fn run_activation_with(
                 for note in notes {
                     s.push_log(format!("[INFO] {note}"));
                 }
+                let mut notif_body = line.clone();
                 if let Some(mc) = mc_report {
                     let mc_line = mc.format_compact_summary();
                     s.push_log(format!("[RAM] {mc_line}"));
@@ -1152,12 +1245,11 @@ fn run_activation_with(
                             s.push_log(format!("[RAM ERR] {} : {err}", outcome.area.label_fr()));
                         }
                     }
+                    notif_body = mc_line;
                     s.last_memory_clean = Some(mc);
-                    if send_notif {
-                        s.notification_seq = s.notification_seq.saturating_add(1);
-                        s.last_notification =
-                            Some(("DFWOptimizer — Mode Jeu & RAM".to_string(), mc_line));
-                    }
+                }
+                if send_notif {
+                    notify_user(s, NoticeTone::Success, done_title, notif_body);
                 }
             });
             if apps_closed > 0 {
@@ -1172,9 +1264,18 @@ fn run_activation_with(
             }
         }
         Err(err) => {
+            let send_notif = manual || cfg.memory_cleaner.show_notifications;
             update_and_notify(shared, notify, |s| {
                 s.optimize_in_progress = false;
                 s.push_log(format!("[ERREUR] Activation : {err}"));
+                if send_notif {
+                    notify_user(
+                        s,
+                        NoticeTone::Error,
+                        start_title,
+                        format!("Échec : {err}"),
+                    );
+                }
             });
         }
     }
@@ -1217,6 +1318,7 @@ fn run_game_mode(
         state_path,
         reason,
         true,
+        !auto_trigger,
         stats_path,
         shared,
         notify.as_ref(),
@@ -1234,6 +1336,7 @@ fn run_game_mode(
             Arc::clone(net_runtime),
             Arc::clone(shared),
             Arc::clone(notify),
+            !auto_trigger,
         );
     }
 
@@ -1268,6 +1371,7 @@ fn run_optimize_system(
         state_path,
         "optimisation sans fermeture (GUI)",
         false,
+        true,
         stats_path,
         shared,
         notify.as_ref(),
@@ -1279,6 +1383,7 @@ fn run_optimize_system(
         Arc::clone(net_runtime),
         Arc::clone(shared),
         Arc::clone(notify),
+        true,
     );
 
     update_and_notify(shared, notify.as_ref(), |s| {
@@ -1294,20 +1399,40 @@ fn run_restore(
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &(dyn Fn() + Send + 'static),
     label: &str,
+    manual: bool,
 ) {
     let restorer = WindowsSystemRestorer::new_from_config(cfg);
     match state::restore_from_state(state_path, &restorer, false) {
         Ok(Some(report)) => {
             let summary = report.format_summary();
             let after = metrics::capture_metrics();
+            let failures = report.failures.len();
+            let send_notif = manual || (cfg.memory_cleaner.show_notifications && failures > 0);
             update_and_notify(shared, notify, |s| {
-                s.active = !report.failures.is_empty();
-                if report.failures.is_empty() {
+                s.active = failures > 0;
+                if failures == 0 {
                     s.baseline_ram_used_mb = None;
                 }
                 s.metrics = after;
                 for line in summary.lines() {
                     s.push_log(line);
+                }
+                if send_notif {
+                    if failures == 0 {
+                        notify_user(
+                            s,
+                            NoticeTone::Success,
+                            "DFWOptimizer — Système restauré",
+                            format!("{label} : système restauré."),
+                        );
+                    } else {
+                        notify_user(
+                            s,
+                            NoticeTone::Warning,
+                            "DFWOptimizer — Restauration partielle",
+                            format!("{failures} échec(s) lors de la restauration."),
+                        );
+                    }
                 }
             });
         }
@@ -1316,11 +1441,27 @@ fn run_restore(
                 s.active = false;
                 s.baseline_ram_used_mb = None;
                 s.push_log(format!("{label} : aucun state.json actif à restaurer."));
+                if manual {
+                    notify_user(
+                        s,
+                        NoticeTone::Info,
+                        "DFWOptimizer — Restauration",
+                        format!("{label} : aucun état actif à restaurer."),
+                    );
+                }
             });
         }
         Err(err) => {
             update_and_notify(shared, notify, |s| {
                 s.push_log(format!("[ERREUR] {label} : {err}"));
+                if manual {
+                    notify_user(
+                        s,
+                        NoticeTone::Error,
+                        "DFWOptimizer — Restauration",
+                        format!("Échec : {err}"),
+                    );
+                }
             });
         }
     }
@@ -1392,7 +1533,9 @@ fn spawn_disk_load(
     }
     notify();
 
-    let _ = thread::Builder::new()
+    let shared_err = Arc::clone(&shared);
+    let notify_err = Arc::clone(&notify);
+    let spawn_res = thread::Builder::new()
         .name("dfw-optimizer-disk-load".to_string())
         .spawn(move || {
             let db = disk_cleaner::load_installed_entries(&cfg.disk_cleaner, win_utils::is_elevated());
@@ -1403,6 +1546,13 @@ fn spawn_disk_load(
                 build_disk_views(&c, &cfg)
             };
             let count = views.len();
+            let parsed = db.total_rules_parsed;
+            let status_line = if count == 0 {
+                "Aucune règle disque trouvée (Winapp2.ini / Winsys.ini absents ou illisibles)."
+                    .to_string()
+            } else {
+                format!("{count} règle(s) détectée(s) sur ce PC ({parsed} parsées).")
+            };
             {
                 let mut s = shared.lock().unwrap();
                 s.disk_entries = Arc::new(views);
@@ -1412,17 +1562,37 @@ fn spawn_disk_load(
                 s.disk_busy = false;
                 s.disk_reclaimable_bytes = total;
                 s.disk_source_summary = db.source_summary.clone();
-                s.disk_status = format!(
-                    "{count} règle(s) détectée(s) sur ce PC ({} parsées).",
-                    db.total_rules_parsed
-                );
+                s.disk_status = status_line.clone();
                 s.push_log(format!(
                     "[DISQUE] Base chargée : {} ({count} règle(s) applicables).",
                     db.source_summary
                 ));
+                notify_user(
+                    &mut s,
+                    if count == 0 {
+                        NoticeTone::Warning
+                    } else {
+                        NoticeTone::Success
+                    },
+                    "DFWOptimizer — Nettoyeur disque",
+                    status_line,
+                );
             }
             notify();
         });
+    if let Err(err) = spawn_res {
+        update_and_notify(&shared_err, notify_err.as_ref(), |s| {
+            s.disk_busy = false;
+            s.disk_status = format!("Erreur interne : impossible de charger les règles ({err}).");
+            s.push_log(format!("[ERREUR] Chargement disque : {err}"));
+            notify_user(
+                s,
+                NoticeTone::Error,
+                "DFWOptimizer — Nettoyeur disque",
+                format!("Échec du chargement des règles : {err}"),
+            );
+        });
+    }
 }
 
 fn spawn_disk_scan(
@@ -1440,10 +1610,18 @@ fn spawn_disk_scan(
         }
         s.disk_busy = true;
         s.disk_status = "Préparation de l'analyse disque...".to_string();
+        notify_user(
+            &mut s,
+            NoticeTone::Info,
+            "DFWOptimizer — Analyse disque",
+            "Analyse des règles sélectionnées en cours…",
+        );
     }
     notify();
 
-    let _ = thread::Builder::new()
+    let shared_err = Arc::clone(&shared);
+    let notify_err = Arc::clone(&notify);
+    let spawn_res = thread::Builder::new()
         .name("dfw-optimizer-disk-scan".to_string())
         .spawn(move || {
             let entries = {
@@ -1467,6 +1645,30 @@ fn spawn_disk_scan(
             };
 
             let total_entries = entries.len();
+            if total_entries == 0 {
+                let (views, total_bytes, active_preset) = {
+                    let c = cache.lock().unwrap();
+                    build_disk_views(&c, &cfg)
+                };
+                {
+                    let mut s = shared.lock().unwrap();
+                    s.disk_entries = Arc::new(views);
+                    s.disk_version = s.disk_version.wrapping_add(1);
+                    s.disk_active_preset = active_preset;
+                    s.disk_busy = false;
+                    s.disk_reclaimable_bytes = total_bytes;
+                    s.disk_status = "Aucune règle disque sélectionnée.".to_string();
+                    s.push_log("[DISQUE] Analyse : aucune règle sélectionnée.");
+                    notify_user(
+                        &mut s,
+                        NoticeTone::Warning,
+                        "DFWOptimizer — Analyse disque",
+                        "Aucune règle disque sélectionnée. Cochez au moins une règle.",
+                    );
+                }
+                notify();
+                return;
+            }
             let mut processed = 0usize;
             for entry in entries {
                 if cancel.load(Ordering::Relaxed) {
@@ -1516,9 +1718,37 @@ fn spawn_disk_scan(
                 };
                 s.disk_status = status_line.clone();
                 s.push_log(format!("[DISQUE] {status_line}"));
+                if cancelled {
+                    notify_user(
+                        &mut s,
+                        NoticeTone::Warning,
+                        "DFWOptimizer — Analyse annulée",
+                        status_line,
+                    );
+                } else {
+                    notify_user(
+                        &mut s,
+                        NoticeTone::Success,
+                        "DFWOptimizer — Analyse terminée",
+                        status_line,
+                    );
+                }
             }
             notify();
         });
+    if let Err(err) = spawn_res {
+        update_and_notify(&shared_err, notify_err.as_ref(), |s| {
+            s.disk_busy = false;
+            s.disk_status = format!("Erreur interne : impossible de lancer l'analyse ({err}).");
+            s.push_log(format!("[ERREUR] Analyse disque : {err}"));
+            notify_user(
+                s,
+                NoticeTone::Error,
+                "DFWOptimizer — Analyse disque",
+                format!("Échec de l'analyse : {err}"),
+            );
+        });
+    }
 }
 
 fn spawn_disk_clean(
@@ -1537,11 +1767,19 @@ fn spawn_disk_clean(
         }
         s.disk_busy = true;
         s.disk_status = "Préparation du nettoyage disque...".to_string();
+        notify_user(
+            &mut s,
+            NoticeTone::Info,
+            "DFWOptimizer — Nettoyage disque",
+            "Nettoyage du disque en cours…",
+        );
     }
     notify();
 
     let stats_path = stats_path.to_path_buf();
-    let _ = thread::Builder::new()
+    let shared_err = Arc::clone(&shared);
+    let notify_err = Arc::clone(&notify);
+    let spawn_res = thread::Builder::new()
         .name("dfw-optimizer-disk-clean".to_string())
         .spawn(move || {
             // Si la base n'a pas encore été chargée (ex. bouton « Optimiser » sans ouvrir
@@ -1567,10 +1805,17 @@ fn spawn_disk_clean(
                 {
                     let mut s = shared.lock().unwrap();
                     s.disk_entries = Arc::new(views);
+                    s.disk_version = s.disk_version.wrapping_add(1);
                     s.disk_active_preset = active_preset;
                     s.disk_loaded = true;
                     s.disk_reclaimable_bytes = total;
                     s.disk_source_summary = db.source_summary.clone();
+                    s.disk_status = if count == 0 {
+                        "Aucune règle disque trouvée (Winapp2.ini / Winsys.ini absents ou illisibles)."
+                            .to_string()
+                    } else {
+                        format!("{count} règle(s) détectée(s) sur ce PC.")
+                    };
                     s.push_log(format!(
                         "[DISQUE] Base chargée : {} ({count} règle(s) applicables).",
                         db.source_summary
@@ -1589,6 +1834,31 @@ fn spawn_disk_clean(
             };
 
             let total_targets = targets.len();
+            if total_targets == 0 {
+                let (views, remaining_bytes, active_preset) = {
+                    let c = cache.lock().unwrap();
+                    build_disk_views(&c, &cfg)
+                };
+                {
+                    let mut s = shared.lock().unwrap();
+                    s.disk_entries = Arc::new(views);
+                    s.disk_version = s.disk_version.wrapping_add(1);
+                    s.disk_active_preset = active_preset;
+                    s.disk_busy = false;
+                    s.disk_reclaimable_bytes = remaining_bytes;
+                    s.disk_last_freed_bytes = Some(0);
+                    s.disk_status = "Aucune règle disque sélectionnée.".to_string();
+                    s.push_log("[DISQUE] Nettoyage : aucune règle sélectionnée.");
+                    notify_user(
+                        &mut s,
+                        NoticeTone::Warning,
+                        "DFWOptimizer — Nettoyage disque",
+                        "Aucune règle disque sélectionnée. Cochez au moins une règle.",
+                    );
+                }
+                notify();
+                return;
+            }
             let mut freed_total = 0u64;
             let mut files_total = 0usize;
             let mut regs_total = 0usize;
@@ -1655,10 +1925,29 @@ fn spawn_disk_clean(
                 s.disk_last_freed_bytes = Some(freed_total);
                 s.disk_status = status_msg.clone();
                 s.push_log(format!("[DISQUE] {status_msg}"));
-                if cfg.memory_cleaner.show_notifications && !cancelled && freed_total > 0 {
-                    s.notification_seq = s.notification_seq.saturating_add(1);
-                    s.last_notification =
-                        Some(("DFWOptimizer — Disque nettoyé".to_string(), status_msg));
+                // Nettoyage disque toujours déclenché par une action utilisateur
+                // (bouton « Nettoyer » ou « Optimiser ») : notification systématique.
+                if cancelled {
+                    notify_user(
+                        &mut s,
+                        NoticeTone::Warning,
+                        "DFWOptimizer — Nettoyage annulé",
+                        status_msg,
+                    );
+                } else if freed_total > 0 {
+                    notify_user(
+                        &mut s,
+                        NoticeTone::Success,
+                        "DFWOptimizer — Disque nettoyé",
+                        status_msg,
+                    );
+                } else {
+                    notify_user(
+                        &mut s,
+                        NoticeTone::Info,
+                        "DFWOptimizer — Nettoyage terminé",
+                        status_msg,
+                    );
                 }
             }
             notify();
@@ -1668,6 +1957,19 @@ fn spawn_disk_clean(
                 });
             }
         });
+    if let Err(err) = spawn_res {
+        update_and_notify(&shared_err, notify_err.as_ref(), |s| {
+            s.disk_busy = false;
+            s.disk_status = format!("Erreur interne : impossible de lancer le nettoyage ({err}).");
+            s.push_log(format!("[ERREUR] Nettoyage disque : {err}"));
+            notify_user(
+                s,
+                NoticeTone::Error,
+                "DFWOptimizer — Nettoyage disque",
+                format!("Échec du nettoyage : {err}"),
+            );
+        });
+    }
 }
 
 fn spawn_network_analyze(
@@ -1681,10 +1983,18 @@ fn spawn_network_analyze(
         }
         s.net_busy = true;
         s.net_status = "Analyse réseau en cours (ICMP Win32, DNS, serveurs de jeu, MTU)...".to_string();
+        notify_user(
+            &mut s,
+            NoticeTone::Info,
+            "DFWOptimizer — Réseau",
+            "Analyse réseau en cours (liens, DNS, serveurs de jeu, MTU)…",
+        );
     }
     notify();
 
-    let _ = thread::Builder::new()
+    let shared_err = Arc::clone(&shared);
+    let notify_err = Arc::clone(&notify);
+    let spawn_res = thread::Builder::new()
         .name("dfw-optimizer-net-analyze".to_string())
         .spawn(move || {
             let report = network::run_full_network_analysis();
@@ -1698,6 +2008,7 @@ fn spawn_network_analyze(
                     .map(|m| format!("{m} o"))
                     .unwrap_or_else(|| "n/a".to_string())
             );
+            let score = report.quality_score;
             {
                 let mut s = shared.lock().unwrap();
                 s.net_busy = false;
@@ -1719,9 +2030,32 @@ fn spawn_network_analyze(
                 }
                 s.push_log(format!("[RÉSEAU] {status_line}"));
                 s.net_analysis = Some(report);
+                notify_user(
+                    &mut s,
+                    if score >= 60 {
+                        NoticeTone::Success
+                    } else {
+                        NoticeTone::Warning
+                    },
+                    "DFWOptimizer — Réseau analysé",
+                    status_line,
+                );
             }
             notify();
         });
+    if let Err(err) = spawn_res {
+        update_and_notify(&shared_err, notify_err.as_ref(), |s| {
+            s.net_busy = false;
+            s.net_status = format!("Erreur interne : analyse réseau impossible ({err}).");
+            s.push_log(format!("[ERREUR] Analyse réseau : {err}"));
+            notify_user(
+                s,
+                NoticeTone::Error,
+                "DFWOptimizer — Réseau",
+                format!("Échec de l'analyse réseau : {err}"),
+            );
+        });
+    }
 }
 
 fn spawn_network_apply(
@@ -1730,7 +2064,9 @@ fn spawn_network_apply(
     runtime: Arc<Mutex<NetworkRuntime>>,
     shared: Arc<Mutex<UiSnapshot>>,
     notify: Arc<dyn Fn() + Send + Sync + 'static>,
+    always_notify: bool,
 ) {
+    let send_notif = always_notify || cfg.memory_cleaner.show_notifications;
     {
         let mut s = shared.lock().unwrap();
         if s.net_busy {
@@ -1738,10 +2074,20 @@ fn spawn_network_apply(
         }
         s.net_busy = true;
         s.net_status = "Application des optimisations réseau...".to_string();
+        if always_notify {
+            notify_user(
+                &mut s,
+                NoticeTone::Info,
+                "DFWOptimizer — Réseau",
+                "Application des optimisations réseau en cours…",
+            );
+        }
     }
     notify();
 
-    let _ = thread::Builder::new()
+    let shared_err = Arc::clone(&shared);
+    let notify_err = Arc::clone(&notify);
+    let spawn_res = thread::Builder::new()
         .name("dfw-optimizer-net-apply".to_string())
         .spawn(move || {
             if !win_utils::is_elevated() {
@@ -1749,6 +2095,14 @@ fn spawn_network_apply(
                 s.net_busy = false;
                 s.net_status = "Droits administrateur requis pour optimiser le réseau.".to_string();
                 s.push_log("[RÉSEAU] Échec : droits administrateur requis.");
+                if send_notif {
+                    notify_user(
+                        &mut s,
+                        NoticeTone::Error,
+                        "DFWOptimizer — Réseau",
+                        "Droits administrateur requis pour optimiser le réseau.",
+                    );
+                }
                 drop(s);
                 notify();
                 return;
@@ -1789,16 +2143,56 @@ fn spawn_network_apply(
                     for note in outcome.notes {
                         s.push_log(note);
                     }
+                    if send_notif {
+                        if is_active {
+                            notify_user(
+                                &mut s,
+                                NoticeTone::Success,
+                                "DFWOptimizer — Réseau optimisé",
+                                "Optimisations réseau actives (rollback enregistré).",
+                            );
+                        } else {
+                            notify_user(
+                                &mut s,
+                                NoticeTone::Info,
+                                "DFWOptimizer — Réseau",
+                                "Aucune modification réseau n'a été appliquée.",
+                            );
+                        }
+                    }
                 }
                 Err(err) => {
                     let mut s = shared.lock().unwrap();
                     s.net_busy = false;
                     s.net_status = format!("Erreur réseau : {err}");
                     s.push_log(format!("[RÉSEAU ERR] {err}"));
+                    if send_notif {
+                        notify_user(
+                            &mut s,
+                            NoticeTone::Error,
+                            "DFWOptimizer — Réseau",
+                            format!("Échec : {err}"),
+                        );
+                    }
                 }
             }
             notify();
         });
+    if let Err(err) = spawn_res {
+        update_and_notify(&shared_err, notify_err.as_ref(), |s| {
+            s.net_busy = false;
+            s.net_status = format!("Erreur interne : application réseau impossible ({err}).");
+            s.push_log(format!("[ERREUR] Réseau : {err}"));
+            if always_notify {
+                notify_user(
+                    s,
+                    NoticeTone::Error,
+                    "DFWOptimizer — Réseau",
+                    format!("Échec de l'application réseau : {err}"),
+                );
+            }
+        });
+    }
 }
 
 /// Retourne `true` uniquement si la fenêtre principale existe, est visible,
@@ -1898,7 +2292,7 @@ fn worker_loop(
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.push_log("state.json orphelin détecté : restauration automatique...");
         });
-        run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Récupération");
+        run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Récupération", false);
     } else if opts.start_minimized {
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.push_log("Démarrage en zone de notification (télémétrie en pause).");
@@ -1972,7 +2366,7 @@ fn worker_loop(
                         rt.stop_all();
                     }
                     if manual_active || auto_session_active || debounce.is_active() || opts.state_path.exists() {
-                        run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Fermeture");
+                        run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Fermeture", false);
                     }
                     break;
                 }
@@ -1986,6 +2380,7 @@ fn worker_loop(
                         Arc::clone(&net_runtime),
                         Arc::clone(&shared),
                         Arc::clone(&notify),
+                        true,
                     );
                 }
                 WorkerCommand::RestoreNetworkNow => {
@@ -1999,13 +2394,30 @@ fn worker_loop(
                             Ok(list) => {
                                 s.net_active = false;
                                 s.net_status = "Configuration réseau restaurée.".to_string();
+                                let count = list.len();
                                 for n in list {
                                     s.push_log(format!("[RÉSEAU] {n}"));
                                 }
+                                notify_user(
+                                    s,
+                                    NoticeTone::Success,
+                                    "DFWOptimizer — Réseau restauré",
+                                    if count == 0 {
+                                        "Configuration réseau restaurée.".to_string()
+                                    } else {
+                                        format!("Configuration réseau restaurée ({count} réglage(s)).")
+                                    },
+                                );
                             }
                             Err(e) => {
                                 s.net_status = format!("Erreur restauration réseau : {e}");
                                 s.push_log(format!("[RÉSEAU ERR] {e}"));
+                                notify_user(
+                                    s,
+                                    NoticeTone::Error,
+                                    "DFWOptimizer — Réseau",
+                                    format!("Échec de la restauration : {e}"),
+                                );
                             }
                         }
                     });
@@ -2193,7 +2605,7 @@ fn worker_loop(
                     if let Ok(mut rt) = net_runtime.lock() {
                         rt.stop_all();
                     }
-                    run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Restauration");
+                    run_restore(&opts.state_path, &active_config, &shared, notify.as_ref(), "Restauration", true);
                     manual_active = false;
                     auto_session_active = false;
                     debounce = DebounceMachine::new(
@@ -2218,6 +2630,12 @@ fn worker_loop(
                         for line in text.lines() {
                             s.push_log(line);
                         }
+                        notify_user(
+                            s,
+                            NoticeTone::Info,
+                            "DFWOptimizer — Simulation",
+                            "Simulation terminée : rapport détaillé dans le journal.",
+                        );
                     });
                 }
                 WorkerCommand::CleanMemoryNow(reason) => {
@@ -2225,6 +2643,7 @@ fn worker_loop(
                         &active_config,
                         manual_active || debounce.is_active(),
                         &reason,
+                        true,
                         &stats_path,
                         &shared,
                         notify.as_ref(),
@@ -2412,6 +2831,7 @@ fn worker_loop(
                                                     &active_config,
                                                     true,
                                                     &format!("lancement jeu : {detected_label}"),
+                                                    false,
                                                     &stats_path,
                                                     &shared,
                                                     notify.as_ref(),
@@ -2465,6 +2885,7 @@ fn worker_loop(
                                         &shared,
                                         notify.as_ref(),
                                         "Fin de session",
+                                        false,
                                     );
                                 }
                             }
@@ -2512,6 +2933,7 @@ fn worker_loop(
                                     &active_config,
                                     in_game,
                                     "auto (intervalle)",
+                                    false,
                                     &stats_path,
                                     &shared,
                                     notify.as_ref(),
@@ -2533,6 +2955,7 @@ fn worker_loop(
                                         &active_config,
                                         in_game,
                                         &format!("auto (RAM libre {free_pct:.0}% < {threshold}%)"),
+                                        false,
                                         &stats_path,
                                         &shared,
                                         notify.as_ref(),
@@ -2669,6 +3092,12 @@ fn spawn_update_check(
                         "[MAJ] DFWOptimizer est à jour ({}).",
                         latest.display_version
                     ));
+                    notify_user(
+                        s,
+                        NoticeTone::Success,
+                        "DFWOptimizer — Mise à jour",
+                        format!("Vous utilisez déjà la dernière version ({}).", latest.display_version),
+                    );
                 }
             }
             Ok(UpdateCheckResult::UpdateAvailable(rel)) => {
@@ -2677,17 +3106,24 @@ fn spawn_update_check(
                     "[MAJ] Mise à jour disponible : {ver} ({:.2} Mo).",
                     rel.gui_size as f64 / (1024.0 * 1024.0)
                 ));
-                s.notification_seq += 1;
-                s.last_notification = Some((
-                    "Mise à jour disponible".to_string(),
+                notify_user(
+                    s,
+                    NoticeTone::Info,
+                    "Mise à jour disponible",
                     format!("Version {ver} prête à installer."),
-                ));
+                );
                 s.update_status = UpdateStatus::Available(rel);
             }
             Err(err) => {
                 if manual {
                     s.update_status = UpdateStatus::Error(err.clone());
                     s.push_log(format!("[MAJ ERR] {err}"));
+                    notify_user(
+                        s,
+                        NoticeTone::Error,
+                        "DFWOptimizer — Mise à jour",
+                        format!("Échec de la vérification : {err}"),
+                    );
                 } else {
                     // Silencieux si la vérification automatique échoue (hors-ligne, DNS, etc.)
                     s.update_status = UpdateStatus::Idle;
@@ -3192,5 +3628,38 @@ mod tests {
     fn closed_window_is_never_foreground() {
         assert!(!is_window_open_and_foreground(0, true));
         assert!(!is_window_open_and_foreground(0, false));
+    }
+
+    #[test]
+    fn notices_keep_order_tone_and_are_capped() {
+        let mut snap = UiSnapshot::new(Config::default(), false);
+        assert!(snap.notices.is_empty());
+        assert_eq!(snap.notification_seq, 0);
+
+        notify_user(&mut snap, NoticeTone::Info, "Titre A", "Corps A");
+        notify_user(&mut snap, NoticeTone::Success, "Titre B", "Corps B");
+        assert_eq!(snap.notification_seq, 2);
+        assert_eq!(snap.notices.len(), 2);
+        assert_eq!(snap.notices[0].seq, 1);
+        assert_eq!(snap.notices[0].tone, NoticeTone::Info);
+        assert_eq!(snap.notices[0].title, "Titre A");
+        assert_eq!(snap.notices[0].body, "Corps A");
+        assert_eq!(snap.notices[1].seq, 2);
+        assert_eq!(snap.notices[1].tone, NoticeTone::Success);
+
+        for i in 0..(MAX_NOTICES + 5) {
+            notify_user(&mut snap, NoticeTone::Warning, "T", format!("Corps {i}"));
+        }
+        assert_eq!(snap.notices.len(), MAX_NOTICES);
+        // La file conserve les notifications les plus récentes, avec des seq croissants.
+        let seqs: Vec<u64> = snap.notices.iter().map(|n| n.seq).collect();
+        let mut sorted = seqs.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(seqs, sorted);
+        assert_eq!(
+            snap.notices.back().unwrap().seq,
+            snap.notification_seq
+        );
     }
 }

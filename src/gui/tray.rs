@@ -41,7 +41,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const TRAY_WINDOW_CLASS: &str = "DFWOptimizerTrayClass";
 const APP_USER_MODEL_ID: &str = "DualsFWShield.DFWOptimizer.3";
-const SINGLE_INSTANCE_MUTEX: &str = "Local\\dfw-optimizer-gui-instance";
+/// Nom du mutex d'instance unique. Peut être surchargé à la compilation via
+/// `DFWOPTIMIZER_INSTANCE_MUTEX` pour isoler une instance de test d'une installation réelle.
+const SINGLE_INSTANCE_MUTEX: &str = match option_env!("DFWOPTIMIZER_INSTANCE_MUTEX") {
+    Some(name) => name,
+    None => "Local\\dfw-optimizer-gui-instance",
+};
 
 const WM_APP_TRAY: u32 = WM_APP + 10;
 const WM_APP_UPDATE: u32 = WM_APP + 11;

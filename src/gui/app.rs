@@ -9,7 +9,9 @@
 use crate::analyzer::{AnalyzedApp, AppStopStatus};
 use crate::config::ResourceCategory;
 use crate::disk_cleaner::DiskCleanPreset;
-use crate::gui::controller::{GuiController, UiSnapshot, UpdateStatus, WorkerCommand};
+use crate::gui::controller::{
+    GuiController, NoticeTone, UiNotice, UiSnapshot, UpdateStatus, WorkerCommand,
+};
 use crate::gui::icon;
 use crate::gui::theme::{self, Palette, Tone};
 use crate::gui::tray::{self, TrayEvent, TrayHandle};
@@ -395,13 +397,52 @@ impl DfwApp {
         }
     }
 
+    /// Affiche les notifications émises par le worker depuis le dernier rendu :
+    /// toast dans la fenêtre si elle est ouverte, ballon tray sinon.
+    fn drain_notices(&mut self) {
+        let pending: Vec<UiNotice> = self
+            .snap
+            .notices
+            .iter()
+            .filter(|n| n.seq > self.last_notif_seq)
+            .cloned()
+            .collect();
+        for notice in pending {
+            self.last_notif_seq = notice.seq;
+            if self.window_id.is_some() {
+                self.push_toast(
+                    format!("{} — {}", notice.title, notice.body),
+                    tone_from_notice(notice.tone),
+                );
+            } else {
+                self.tray.show_balloon(&notice.title, &notice.body);
+            }
+        }
+    }
+
     fn shutdown_and_exit(&mut self) -> Task<Message> {
         if !self.shutting_down {
             self.shutting_down = true;
             self.controller.shutdown();
             self.tray.shutdown();
+            // En iced 0.14, `iced::exit()` n'arrête pas toujours la boucle d'événements
+            // (le daemon reste vivant et le processus avec lui). Après la restauration
+            // effectuée par `controller.shutdown()`, on force donc la sortie du processus.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::process::exit(0);
+            });
         }
         iced::exit()
+    }
+}
+
+fn tone_from_notice(tone: NoticeTone) -> Tone {
+    match tone {
+        NoticeTone::Info => Tone::Accent,
+        NoticeTone::Success => Tone::Success,
+        NoticeTone::Warning => Tone::Warning,
+        NoticeTone::Error => Tone::Danger,
     }
 }
 
@@ -411,6 +452,7 @@ fn boot() -> (DfwApp, Task<Message>) {
         .and_then(|m| m.lock().ok().and_then(|mut g| g.take()))
         .expect("BootPayload manquant");
     let snap = payload.controller.snapshot();
+    let initial_notif_seq = snap.notification_seq;
     let prefs = load_prefs(&payload.opts.config_path);
     let (logo_idle, logo_active) = widgets::build_logo_handles();
 
@@ -424,7 +466,7 @@ fn boot() -> (DfwApp, Task<Message>) {
         window_raw_hwnd: 0,
         window_focused: false,
         last_active_icon: false,
-        last_notif_seq: 0,
+        last_notif_seq: initial_notif_seq,
         logo_idle,
         logo_active,
         icons: IconHandles::new(),
@@ -516,15 +558,11 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.sync_tray();
             app.refresh_view_caches();
             app.sync_pinned_order(false);
-            if app.snap.notification_seq > app.last_notif_seq {
-                app.last_notif_seq = app.snap.notification_seq;
-                if let Some((title, body)) = app.snap.last_notification.clone() {
-                    if app.window_id.is_some() {
-                        app.push_toast(format!("{title} — {body}"), Tone::Success);
-                    } else {
-                        app.tray.show_balloon(&title, &body);
-                    }
-                }
+            app.drain_notices();
+            // Acquitte la demande de chargement des règles disque dès que le worker
+            // l'a prise en compte (disk_busy), pour pouvoir la réémettre si besoin.
+            if app.snap.disk_busy {
+                app.disk_requested = false;
             }
             if let Some(id) = app.window_id {
                 if app.last_active_icon != app.snap.active {
@@ -3216,7 +3254,7 @@ fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Messag
             widgets::setting_row(p, "Nettoyer au lancement d'un jeu".to_string(), None, mc.clean_on_game_start, Some(|_| Message::SendWorker(WorkerCommand::ToggleCleanOnGameStart))),
             widgets::setting_row(p, "Anti-stutter en jeu (Standby < 20%)".to_string(), None, mc.clean_while_gaming, Some(|_| Message::SendWorker(WorkerCommand::ToggleCleanWhileGaming))),
             widgets::setting_row(p, "Raccourci global Ctrl+Shift+M".to_string(), None, mc.enable_hotkey, Some(|_| Message::SendWorker(WorkerCommand::ToggleMemoryHotkey))),
-            widgets::setting_row(p, "Notifications après nettoyage".to_string(), None, mc.show_notifications, Some(|_| Message::SendWorker(WorkerCommand::ToggleMemoryNotifications))),
+            widgets::setting_row(p, "Notifications auto (RAM, mode jeu)".to_string(), None, mc.show_notifications, Some(|_| Message::SendWorker(WorkerCommand::ToggleMemoryNotifications))),
             widgets::setting_row(p, "Protéger jeux & Whitelist (Working Set)".to_string(), None, mc.protect_games_and_whitelist, Some(|_| Message::SendWorker(WorkerCommand::ToggleProtectGamesInCleaner))),
             widgets::hairline_h(p),
             row![

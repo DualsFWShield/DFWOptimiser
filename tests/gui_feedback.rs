@@ -1,0 +1,238 @@
+//! Tests d'intégration du contrôleur GUI : démarrage du worker, chargement des règles
+//! disque, notifications de début/fin pour chaque action manuelle.
+
+use dfw_optimizer::config::Config;
+use dfw_optimizer::gui::controller::{GuiController, NoticeTone, UiNotice, UiSnapshot, WorkerCommand};
+use dfw_optimizer::gui::GuiOptions;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+struct Harness {
+    dir: PathBuf,
+    ctrl: GuiController,
+}
+
+impl Harness {
+    fn new(name: &str, tweak: impl FnOnce(&mut Config)) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "dfw_gui_feedback_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let mut cfg = Config::default();
+        tweak(&mut cfg);
+        cfg.save_to_path(&config_path).unwrap();
+        let opts = GuiOptions {
+            config_path,
+            state_path: dir.join("state.json"),
+            start_minimized: true,
+            updated_to: None,
+        };
+        let ctrl = GuiController::spawn(opts, Box::new(|| {}));
+        Self { dir, ctrl }
+    }
+
+    fn snapshot(&self) -> UiSnapshot {
+        self.ctrl.snapshot()
+    }
+
+    fn wait_until(
+        &self,
+        what: &str,
+        timeout: Duration,
+        mut pred: impl FnMut(&UiSnapshot) -> bool,
+    ) -> UiSnapshot {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let snap = self.snapshot();
+            if pred(&snap) {
+                return snap;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "Timeout en attendant : {what}\nlogs récents:\n{}",
+                    snap.logs
+                        .iter()
+                        .rev()
+                        .take(12)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn wait_ready(&self) {
+        self.wait_until("démarrage du worker", Duration::from_secs(20), |s| {
+            s.logs
+                .iter()
+                .any(|l| l.contains("Surveillance passive") || l.contains("zone de notification"))
+        });
+    }
+
+    /// Notifications dont la séquence est strictement supérieure à `after_seq`.
+    fn notices_since(snap: &UiSnapshot, after_seq: u64) -> Vec<UiNotice> {
+        snap.notices
+            .iter()
+            .filter(|n| n.seq > after_seq)
+            .cloned()
+            .collect()
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn disk_load_shows_rules_and_empty_selection_is_reported() {
+    let h = Harness::new("disk", |_| {});
+    h.wait_ready();
+
+    let seq0 = h.snapshot().notification_seq;
+    h.ctrl.send(WorkerCommand::LoadDiskEntries);
+    let snap = h.wait_until("chargement des règles disque", Duration::from_secs(30), |s| {
+        s.disk_loaded && !s.disk_busy
+    });
+    assert_eq!(snap.disk_version, 1, "la version disque doit être incrémentée");
+    assert!(
+        !snap.disk_entries.is_empty(),
+        "les règles Winapp2/Winsys du dépôt doivent être chargées"
+    );
+    let notices = Harness::notices_since(&snap, seq0);
+    let load_notice = notices
+        .iter()
+        .find(|n| n.title == "DFWOptimizer — Nettoyeur disque")
+        .expect("notification de fin de chargement attendue");
+    assert_eq!(load_notice.tone, NoticeTone::Success);
+    assert!(load_notice.body.contains("règle(s) détectée(s)"), "corps: {}", load_notice.body);
+
+    // Tout décocher puis lancer analyse et nettoyage : avertissement clair, pas de blocage.
+    h.ctrl.send(WorkerCommand::DeselectAllDiskEntries);
+    let snap = h.wait_until("décochage global", Duration::from_secs(10), |s| {
+        s.disk_version >= 2 && s.disk_entries.iter().all(|e| !e.selected)
+    });
+
+    let seq2 = snap.notification_seq;
+    h.ctrl.send(WorkerCommand::ScanDiskNow);
+    let snap = h.wait_until("analyse sans sélection", Duration::from_secs(10), |s| {
+        !s.disk_busy
+            && Harness::notices_since(s, seq2)
+                .iter()
+                .any(|n| n.title == "DFWOptimizer — Analyse disque" && n.tone == NoticeTone::Warning)
+    });
+    assert!(snap.disk_entries.iter().all(|e| !e.selected));
+    let scan_notices = Harness::notices_since(&snap, seq2);
+    assert!(
+        scan_notices.iter().any(|n| n.tone == NoticeTone::Info && n.body.contains("en cours")),
+        "notification de début d'analyse attendue: {scan_notices:?}"
+    );
+
+    let seq3 = snap.notification_seq;
+    h.ctrl.send(WorkerCommand::CleanDiskNow);
+    let snap = h.wait_until("nettoyage sans sélection", Duration::from_secs(10), |s| {
+        !s.disk_busy
+            && Harness::notices_since(s, seq3)
+                .iter()
+                .any(|n| n.title == "DFWOptimizer — Nettoyage disque" && n.tone == NoticeTone::Warning)
+    });
+    let clean_notices = Harness::notices_since(&snap, seq3);
+    assert!(
+        clean_notices.iter().any(|n| n.tone == NoticeTone::Info && n.body.contains("en cours")),
+        "notification de début de nettoyage attendue: {clean_notices:?}"
+    );
+}
+
+#[test]
+fn manual_memory_clean_notifies_even_when_auto_notifications_are_disabled() {
+    let h = Harness::new("ram", |cfg| {
+        cfg.memory_cleaner.show_notifications = false;
+    });
+    h.wait_ready();
+    assert!(!h.snapshot().config.memory_cleaner.show_notifications);
+
+    let seq0 = h.snapshot().notification_seq;
+    h.ctrl.send(WorkerCommand::CleanMemoryNow("test manuel".to_string()));
+    let snap = h.wait_until("nettoyage RAM manuel", Duration::from_secs(30), |s| {
+        !s.memory_clean_in_progress
+            && s.notices.iter().filter(|n| n.seq > seq0).count() >= 2
+    });
+    let notices = Harness::notices_since(&snap, seq0);
+    assert_eq!(notices[0].tone, NoticeTone::Info, "début: {:?}", notices[0]);
+    assert_eq!(notices[0].title, "DFWOptimizer — Nettoyage RAM");
+    assert!(notices[0].body.contains("en cours"));
+    let last = notices.last().unwrap();
+    assert!(
+        matches!(last.tone, NoticeTone::Success | NoticeTone::Error),
+        "fin: {last:?}"
+    );
+    assert!(
+        last.title == "DFWOptimizer — RAM nettoyée" || last.title == "DFWOptimizer — Nettoyage RAM",
+        "titre fin: {}",
+        last.title
+    );
+    assert!(!last.body.is_empty());
+    assert_eq!(last.seq, snap.notification_seq);
+}
+
+#[test]
+fn dry_run_and_restore_without_state_report_back_to_user() {
+    let h = Harness::new("dryrun", |cfg| {
+        cfg.memory_cleaner.show_notifications = false;
+    });
+    h.wait_ready();
+
+    let seq0 = h.snapshot().notification_seq;
+    h.ctrl.send(WorkerCommand::RunDryRun);
+    let snap = h.wait_until("simulation", Duration::from_secs(15), |s| {
+        Harness::notices_since(s, seq0)
+            .iter()
+            .any(|n| n.title == "DFWOptimizer — Simulation")
+    });
+    let sim = Harness::notices_since(&snap, seq0)
+        .into_iter()
+        .find(|n| n.title == "DFWOptimizer — Simulation")
+        .unwrap();
+    assert_eq!(sim.tone, NoticeTone::Info);
+    assert!(sim.body.contains("journal"));
+
+    let seq1 = snap.notification_seq;
+    h.ctrl.send(WorkerCommand::RestoreNow);
+    let snap = h.wait_until("restauration sans état", Duration::from_secs(15), |s| {
+        Harness::notices_since(s, seq1)
+            .iter()
+            .any(|n| n.title == "DFWOptimizer — Restauration")
+    });
+    let restore = Harness::notices_since(&snap, seq1)
+        .into_iter()
+        .find(|n| n.title == "DFWOptimizer — Restauration")
+        .unwrap();
+    assert_eq!(restore.tone, NoticeTone::Info);
+    assert!(restore.body.contains("aucun état actif"), "corps: {}", restore.body);
+    assert!(!snap.active);
+    assert!(!std::path::Path::new(&h.dir.join("state.json")).exists());
+}
+
+#[test]
+fn shutdown_command_stops_worker_quickly() {
+    let mut h = Harness::new("shutdown", |_| {});
+    h.wait_ready();
+    let start = Instant::now();
+    h.ctrl.shutdown();
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "l'arrêt du worker a pris {:?}",
+        start.elapsed()
+    );
+    // Le worker ne doit plus répondre après l'arrêt (canal déconnecté).
+    h.ctrl.send(WorkerCommand::LoadDiskEntries);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!h.snapshot().disk_busy && !h.snapshot().disk_loaded);
+}

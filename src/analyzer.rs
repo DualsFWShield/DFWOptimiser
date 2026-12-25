@@ -1,7 +1,7 @@
 //! Analyseur temps réel strictement passif des applications (RAM, CPU, GPU, VRAM).
 //!
 //! N'appelle **jamais** `OpenProcess` : utilise uniquement `CreateToolhelp32Snapshot`,
-//! `EnumWindows` / `EnumChildWindows` + `IsWindowVisible` + `GetWindowTextW`
+//! `EnumWindows` / `EnumChildWindows` + `IsWindowVisible` + `SendMessageTimeoutW`
 //! et les compteurs système Windows PDH.
 
 use crate::config::{Config, ResourceCategory};
@@ -486,12 +486,17 @@ mod win_impl {
         PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_FMT_LARGE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, EnumWindows, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible,
+        EnumChildWindows, EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_GETTEXT,
     };
 
     const ERROR_SUCCESS_U32: u32 = 0;
     const PDH_MORE_DATA_U32: u32 = 0x8000_07D2;
+
+    /// Délai maximal (ms) laissé au thread propriétaire pour répondre à `WM_GETTEXT`.
+    const WINDOW_TITLE_TIMEOUT_MS: u32 = 40;
+    /// Longueur maximale (en unités UTF-16) d'un titre de fenêtre lu.
+    const MAX_WINDOW_TITLE_LEN: usize = 512;
 
     fn is_technical_window_title(trimmed: &str) -> bool {
         if trimmed.is_empty()
@@ -520,18 +525,29 @@ mod win_impl {
         NOISE.iter().any(|n| low.contains(n))
     }
 
+    /// Lit le titre d'une fenêtre **visible** sans jamais bloquer indéfiniment :
+    /// `WM_GETTEXT` est envoyé via `SendMessageTimeoutW` avec un délai court, car
+    /// certaines fenêtres appartiennent à des threads qui ne pompent pas de
+    /// messages (ex. fenêtre technique « wgpu Device Class ») et un
+    /// `GetWindowTextW` classique resterait bloqué pour toujours.
     fn read_window_title(hwnd: HWND) -> Option<String> {
         unsafe {
-            let len = GetWindowTextLengthW(hwnd);
-            if len <= 0 || len > 512 {
+            let mut buf = vec![0u16; MAX_WINDOW_TITLE_LEN + 1];
+            let mut copied: usize = 0;
+            let ok = SendMessageTimeoutW(
+                hwnd,
+                WM_GETTEXT,
+                buf.len(),
+                buf.as_mut_ptr() as isize,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                WINDOW_TITLE_TIMEOUT_MS,
+                &mut copied,
+            );
+            if ok == 0 || copied == 0 {
                 return None;
             }
-            let mut buf = vec![0u16; (len + 1) as usize];
-            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            if copied <= 0 {
-                return None;
-            }
-            let title = String::from_utf16_lossy(&buf[..copied as usize]);
+            let len = copied.min(MAX_WINDOW_TITLE_LEN);
+            let title = String::from_utf16_lossy(&buf[..len]);
             let trimmed = title.trim();
             if is_technical_window_title(trimmed) {
                 None
@@ -588,11 +604,13 @@ mod win_impl {
         if pid == 0 {
             return 1;
         }
-        let visible = IsWindowVisible(hwnd) != 0;
-        let title = read_window_title(hwnd);
-        if !visible && title.is_none() {
+        // Les fenêtres invisibles sont ignorées sans jamais demander leur titre :
+        // elles n'apportent rien à l'affichage et certaines (fenêtres techniques
+        // de pilotes/GPU) vivent sur des threads sans boucle de messages.
+        if IsWindowVisible(hwnd) == 0 {
             return 1;
         }
+        let title = read_window_title(hwnd);
 
         // Si c'est une fenêtre ApplicationFrameHost (appli UWP/Store), résoudre le vrai PID enfant
         if ctx.uwp_host_pids.contains(&pid) {
@@ -606,12 +624,12 @@ mod win_impl {
                 (&mut child_ctx as *mut UwpChildCtx) as LPARAM,
             );
             if let Some(real_pid) = child_ctx.child_pid {
-                record_window_meta(&mut ctx.meta, real_pid, visible, title);
+                record_window_meta(&mut ctx.meta, real_pid, true, title);
                 return 1;
             }
         }
 
-        record_window_meta(&mut ctx.meta, pid, visible, title);
+        record_window_meta(&mut ctx.meta, pid, true, title);
         1
     }
 

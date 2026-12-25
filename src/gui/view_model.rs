@@ -562,7 +562,7 @@ mod tests {
             net_status: "OK".to_string(),
             net_analysis: None,
             notification_seq: 0,
-            last_notification: None,
+            notices: Default::default(),
             update_status: crate::gui::controller::UpdateStatus::Idle,
             update_restart_pending: false,
             logs: Default::default(),
