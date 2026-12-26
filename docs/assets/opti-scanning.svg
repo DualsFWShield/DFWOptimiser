@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
+  <defs>
+    <linearGradient id="optiBodyS" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+  </defs>
+  <line x1="48" y1="12" x2="48" y2="23" stroke="#38BDF8" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="48" cy="10" r="6" fill="#7DD3FC"/>
+  <circle cx="48" cy="10" r="10" fill="none" stroke="#38BDF8" stroke-width="1.8" opacity="0.55"/>
+  <rect x="8" y="40" width="11" height="22" rx="5.5" fill="#1E293B" stroke="#38BDF8" stroke-width="2.5"/>
+  <rect x="77" y="40" width="11" height="22" rx="5.5" fill="#1E293B" stroke="#38BDF8" stroke-width="2.5"/>
+  <rect x="16" y="23" width="64" height="54" rx="20" fill="url(#optiBodyS)" stroke="#38BDF8" stroke-width="3.5"/>
+  <rect x="25" y="34" width="46" height="29" rx="12" fill="#060B14" stroke="#0EA5E9" stroke-width="1.5"/>
+  <line x1="27" y1="48.5" x2="69" y2="48.5" stroke="#38BDF8" stroke-width="2" opacity="0.45"/>
+  <circle cx="38" cy="48.5" r="7.5" fill="none" stroke="#38BDF8" stroke-width="2.4"/>
+  <circle cx="38" cy="48.5" r="3" fill="#7DD3FC"/>
+  <line x1="38" y1="38.5" x2="38" y2="41.5" stroke="#38BDF8" stroke-width="2"/>
+  <line x1="38" y1="55.5" x2="38" y2="58.5" stroke="#38BDF8" stroke-width="2"/>
+  <rect x="52" y="44" width="12" height="9" rx="4" fill="#38BDF8" opacity="0.9"/>
+  <rect x="54.5" y="46.5" width="7" height="4" rx="2" fill="#060B14"/>
+  <rect x="34" y="79" width="28" height="7" rx="3.5" fill="#1E293B" stroke="#38BDF8" stroke-width="2"/>
+</svg>

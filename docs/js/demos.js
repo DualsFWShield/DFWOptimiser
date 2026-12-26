@@ -1,0 +1,1131 @@
+const SITE_DATA_URL = './data/site-data.json';
+const TIMELINE_INTERVAL_MS = 4500;
+const OPTI_INTERVAL_MS = 3800;
+
+const BUILTIN_SIM_APPS = [
+  {
+    id: 'wallpaper-engine',
+    labelFr: 'Wallpaper Engine',
+    labelEn: 'Wallpaper Engine',
+    ramMb: 639,
+    vramMb: 981,
+    defaultSelected: true
+  },
+  {
+    id: 'browsers',
+    labelFr: 'Navigateurs',
+    labelEn: 'Browsers',
+    ramMb: 480,
+    vramMb: 180,
+    defaultSelected: true
+  },
+  {
+    id: 'ide-webview2',
+    labelFr: 'IDE & WebView2',
+    labelEn: 'IDE & WebView2',
+    ramMb: 282,
+    vramMb: 112,
+    defaultSelected: true
+  },
+  {
+    id: 'widgets-win11',
+    labelFr: 'Widgets Windows 11',
+    labelEn: 'Windows 11 Widgets',
+    ramMb: 110,
+    vramMb: 45,
+    defaultSelected: false
+  },
+  {
+    id: 'onedrive-updaters',
+    labelFr: 'OneDrive & Updaters',
+    labelEn: 'OneDrive & Updaters',
+    ramMb: 145,
+    vramMb: 0,
+    defaultSelected: false
+  }
+];
+
+const BUILTIN_PROTECTED = [
+  'Discord',
+  'Spotify',
+  'Blitz.gg',
+  'Overwolf',
+  'Valorant Tracker',
+  'Medal.tv'
+];
+
+const BUILTIN_REPLACE_TAGS = {
+  booster: { fr: 'Mode Jeu', en: 'Game Mode' },
+  ram: { fr: 'RAM 8 zones', en: 'RAM 8 areas' },
+  disk: { fr: 'Disque 4 139 règles', en: 'Disk 4,139 rules' },
+  network: { fr: 'Réseau 0,93 s', en: 'Network 0.93 s' }
+};
+
+const BUILTIN_SESSIONS = [
+  {
+    ramFreedMb: 1434,
+    processesClosed: 114,
+    servicesPaused: 31,
+    appsRelaunched: 8,
+    restoreFailures: 1
+  },
+  {
+    ramFreedMb: 1008,
+    processesClosed: 54,
+    servicesPaused: 33,
+    appsRelaunched: 5,
+    restoreFailures: 0
+  },
+  {
+    ramFreedMb: 870,
+    processesClosed: 103,
+    servicesPaused: 33,
+    appsRelaunched: 10,
+    restoreFailures: 1
+  }
+];
+
+const OPTI_MOOD_ORDER = ['happy', 'scanning', 'gaming', 'proud'];
+
+const OPTI_MOODS = {
+  happy: {
+    asset: './assets/opti-happy.svg',
+    fr: 'Salut ! Dès que tu fermes ma fenêtre, je veille dans les icônes cachées à 2,7 Mo de RAM et 0 Mo de VRAM.',
+    en: 'Hi! The moment you close my window, I wait silently in the system tray using 2.7 MB RAM and 0 MB VRAM.'
+  },
+  scanning: {
+    asset: './assets/opti-scanning.svg',
+    fr: 'Analyse terminée en 0,93 s (réseau) et 7,25 s (4 139 règles disque). Je repère ce qui consomme sans toucher à tes outils en jeu.',
+    en: 'Scan complete in 0.93 s (network) and 7.25 s (4,139 disk rules). I spot heavy apps without touching your in-game tools.'
+  },
+  gaming: {
+    asset: './assets/opti-gaming.svg',
+    fr: 'Mode jeu actif : 0 Mo de VRAM réservé par DFWOptimizer, anti-saccades RAM armé et Discord / Blitz / Medal.tv protégés.',
+    en: 'Game mode active: 0 MB VRAM used by DFWOptimizer, RAM anti-stutter armed, and Discord / Blitz / Medal.tv protected.'
+  },
+  proud: {
+    asset: './assets/opti-proud.svg',
+    fr: '41,1 Go de RAM libérés et 10,13 Go nettoyés sur la machine de test, avec restauration automatique après chaque partie.',
+    en: '41.1 GB RAM freed and 10.13 GB disk cleaned on the test PC, with automatic restore after every session.'
+  }
+};
+
+const TIMELINE_STEPS = [
+  {
+    badgeFr: '2,7 Mo RAM · 0,1 % CPU',
+    badgeEn: '2.7 MB RAM · 0.1% CPU',
+    titleFr: '01 · Veille silencieuse dans les icônes cachées',
+    titleEn: '01 · Silent standby in the system tray',
+    bodyFr: 'Lorsque vous fermez la fenêtre (×), DFWOptimizer détruit son moteur graphique et reste en veille dans la zone de notification Windows. Zéro VRAM utilisée, zéro pop-up, prêt à réagir dès le lancement d’un jeu.',
+    bodyEn: 'When you close the window (×), DFWOptimizer destroys its graphics engine and stays quiet in the Windows notification area. Zero VRAM used, zero pop-ups, ready the instant a game launches.'
+  },
+  {
+    badgeFr: 'Passive · Anti-cheat safe',
+    badgeEn: 'Passive · Anti-cheat safe',
+    titleFr: '02 · Détection passive du jeu lancé',
+    titleEn: '02 · Passive game launch detection',
+    bodyFr: 'Repère vos jeux Steam, Riot, Epic, Battle.net, EA, Ubisoft, Xbox ou plein écran Direct3D. Zéro injection, zéro OpenProcess, zéro risque anti-cheat.',
+    bodyEn: 'Detects Steam, Riot, Epic, Battle.net, EA, Ubisoft, Xbox or fullscreen Direct3D games. Zero injection, zero OpenProcess, zero anti-cheat risk.'
+  },
+  {
+    badgeFr: 'Point de restauration',
+    badgeEn: 'Restore point',
+    titleFr: '03 · Sauvegarde atomique de votre PC (state.json)',
+    titleEn: '03 · Atomic snapshot of your PC (state.json)',
+    bodyFr: 'Avant de modifier quoi que ce soit, DFWOptimizer enregistre les applis ouvertes, les services concernés et le plan d’alimentation actif pour garantir un retour exact.',
+    bodyEn: 'Before changing anything, DFWOptimizer records open apps, targeted services and your active power plan to guarantee an exact rollback.'
+  },
+  {
+    badgeFr: 'Compagnons protégés',
+    badgeEn: 'Companions protected',
+    titleFr: '04 · RAM libérée, réseau prêt, outils en jeu intacts',
+    titleEn: '04 · RAM freed, network ready, in-game tools intact',
+    bodyFr: 'Wallpaper Engine, IDE et applis lourdes sont mis en pause pendant que Discord, Spotify, Blitz.gg, Overwolf, Valorant Tracker et Medal.tv restent ouverts.',
+    bodyEn: 'Wallpaper Engine, IDEs and heavy apps pause while Discord, Spotify, Blitz.gg, Overwolf, Valorant Tracker and Medal.tv stay open.'
+  },
+  {
+    badgeFr: 'Retour exact',
+    badgeEn: 'Exact rollback',
+    titleFr: '05 · Tout revient exactement comme avant',
+    titleEn: '05 · Everything comes back exactly as before',
+    bodyFr: 'Dès la fermeture du jeu (ou au redémarrage après un crash), vos applications se rouvrent, les services repartent et le plan d’alimentation est restauré.',
+    bodyEn: 'As soon as the game exits (or on restart after a crash), your apps reopen, services resume and your original power plan is restored.'
+  }
+];
+
+const prefersReducedMotion = () => Boolean(
+  globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+);
+
+const state = {
+  getLang: () => 'fr',
+  gameModeActive: false,
+  ramMode: 'minimized',
+  optiMood: 'happy',
+  activeStepIndex: 0,
+  activeSessionIndex: 0,
+  compareFilter: 'all',
+  simApps: structuredClone(BUILTIN_SIM_APPS),
+  selectedAppIds: new Set(
+    BUILTIN_SIM_APPS.filter((app) => app.defaultSelected).map((app) => app.id)
+  ),
+  protectedApps: [...BUILTIN_PROTECTED],
+  selectedReplaceIds: new Set(['booster', 'ram', 'disk', 'network']),
+  replaceTags: structuredClone(BUILTIN_REPLACE_TAGS),
+  sessions: structuredClone(BUILTIN_SESSIONS),
+  kpiSpecs: [],
+  timelineAuto: {
+    enabled: !prefersReducedMotion(),
+    visible: false,
+    hovered: false,
+    timerId: null
+  },
+  optiAuto: {
+    enabled: !prefersReducedMotion(),
+    visible: false,
+    hovered: false,
+    timerId: null
+  }
+};
+
+const formatInt = (value, lang) => {
+  try {
+    return new Intl.NumberFormat(lang === 'en' ? 'en-US' : 'fr-FR').format(Math.round(value));
+  } catch {
+    return String(Math.round(value));
+  }
+};
+
+const formatDecimal = (value, lang, digits = 1) => {
+  try {
+    return new Intl.NumberFormat(lang === 'en' ? 'en-US' : 'fr-FR', {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits
+    }).format(value);
+  } catch {
+    return value.toFixed(digits);
+  }
+};
+
+const retriggerClass = (el, className, durationMs = 450) => {
+  if (!el || prefersReducedMotion()) return;
+  el.classList.remove(className);
+  // Force reflow to restart CSS keyframe animation cleanly.
+  void el.offsetWidth;
+  el.classList.add(className);
+  globalThis.setTimeout(() => {
+    el.classList.remove(className);
+  }, durationMs);
+};
+
+const normalizeSiteData = (siteData) => {
+  const rawApps = siteData?.optiSim?.apps;
+  if (Array.isArray(rawApps) && rawApps.length > 0) {
+    const normalized = rawApps
+      .map((item, idx) => {
+        const ramMb = Number(item?.ramMb ?? item?.ram ?? 0);
+        const vramMb = Number(item?.vramMb ?? item?.vram ?? 0);
+        if (!Number.isFinite(ramMb) || ramMb <= 0) return null;
+        const fallback = BUILTIN_SIM_APPS[idx];
+        const id = String(item?.id || fallback?.id || `app-${idx}`);
+        return {
+          id,
+          labelFr: String(item?.nameFr || item?.labelFr || item?.name || item?.label || fallback?.labelFr || id),
+          labelEn: String(item?.nameEn || item?.labelEn || item?.name || item?.label || fallback?.labelEn || id),
+          ramMb,
+          vramMb: Number.isFinite(vramMb) && vramMb >= 0 ? vramMb : 0,
+          defaultSelected: typeof item?.defaultSelected === 'boolean'
+            ? item.defaultSelected
+            : (fallback ? fallback.defaultSelected : idx < 3)
+        };
+      })
+      .filter(Boolean);
+
+    if (normalized.length > 0) {
+      state.simApps = normalized;
+      state.selectedAppIds = new Set(
+        normalized.filter((app) => app.defaultSelected).map((app) => app.id)
+      );
+    }
+  }
+
+  const rawProtected = siteData?.optiSim?.protectedCompanions ?? siteData?.optiSim?.protected;
+  if (Array.isArray(rawProtected) && rawProtected.length > 0) {
+    const names = rawProtected
+      .map((entry) => (typeof entry === 'string' ? entry : entry?.name || entry?.label))
+      .filter((name) => typeof name === 'string' && name.trim().length > 0);
+    if (names.length > 0) {
+      state.protectedApps = names;
+    }
+  }
+
+  const rawSessions = siteData?.benchmarks?.sessions;
+  if (Array.isArray(rawSessions) && rawSessions.length >= 3) {
+    state.sessions = rawSessions.slice(0, 3).map((item, idx) => {
+      const fb = BUILTIN_SESSIONS[idx];
+      return {
+        ramFreedMb: Number.isFinite(Number(item?.ramFreedMb)) ? Number(item.ramFreedMb) : fb.ramFreedMb,
+        processesClosed: Number.isFinite(Number(item?.processesClosed)) ? Number(item.processesClosed) : fb.processesClosed,
+        servicesPaused: Number.isFinite(Number(item?.servicesPaused)) ? Number(item.servicesPaused) : fb.servicesPaused,
+        appsRelaunched: Number.isFinite(Number(item?.appsRelaunched)) ? Number(item.appsRelaunched) : fb.appsRelaunched,
+        restoreFailures: Number.isFinite(Number(item?.restoreFailures)) ? Number(item.restoreFailures) : fb.restoreFailures
+      };
+    });
+  }
+
+  const rawReplaced = siteData?.whyDfw?.replacedApps;
+  if (Array.isArray(rawReplaced) && rawReplaced.length > 0) {
+    for (const item of rawReplaced) {
+      if (!item?.id) continue;
+      if (item.id === 'booster' || item.id === 'ram' || item.id === 'disk' || item.id === 'network') {
+        state.replaceTags[item.id] = {
+          fr: String(item.tagFr || BUILTIN_REPLACE_TAGS[item.id].fr),
+          en: String(item.tagEn || BUILTIN_REPLACE_TAGS[item.id].en)
+        };
+      }
+    }
+  }
+};
+
+const loadSiteData = async () => {
+  try {
+    const response = await fetch(SITE_DATA_URL);
+    if (!response.ok) return;
+    const data = await response.json();
+    normalizeSiteData(data);
+  } catch {
+    // Keep built-in fallback data.
+  }
+};
+
+const renderGameMode = (lang) => {
+  const active = state.gameModeActive;
+  document.documentElement.dataset.gamemode = active ? 'active' : 'idle';
+
+  const button = document.getElementById('btn-demo-gamemode');
+  if (button) {
+    button.setAttribute('aria-pressed', String(active));
+    button.classList.toggle('is-active', active);
+    const labelTarget = button.querySelector('[data-i18n="demo.toggleBtn"]')
+      || button.querySelector('span:last-of-type')
+      || button;
+    labelTarget.textContent = active
+      ? (lang === 'en' ? 'Exit Game Mode' : 'Quitter le Mode Jeu')
+      : (lang === 'en' ? 'Simulate Game Mode' : 'Simuler le Mode Jeu');
+  }
+
+  const pill = document.getElementById('demo-status-pill');
+  if (pill) {
+    pill.textContent = active
+      ? (lang === 'en' ? 'Game Mode · 2.7 MB RAM' : 'Mode Jeu · 2,7 Mo RAM')
+      : (lang === 'en' ? 'Idle · 120.6 MB UI open' : 'Veille · 120,6 Mo UI ouverte');
+    pill.classList.toggle('is-active', active);
+  }
+
+  const ramVal = document.getElementById('demo-ram-val');
+  const ramBar = document.getElementById('demo-ram-bar');
+  const vramVal = document.getElementById('demo-vram-val');
+  const vramBar = document.getElementById('demo-vram-bar');
+  const cpuVal = document.getElementById('demo-cpu-val');
+  const pingVal = document.getElementById('demo-ping-val');
+  const miniOpti = document.getElementById('demo-opti-mini');
+
+  const unitMb = lang === 'en' ? 'MB' : 'Mo';
+
+  if (ramVal) {
+    ramVal.textContent = active
+      ? `${formatDecimal(2.7, lang)} ${unitMb}`
+      : `${formatDecimal(120.6, lang)} ${unitMb}`;
+  }
+  if (ramBar) {
+    ramBar.style.width = active ? '2.24%' : '100%';
+  }
+
+  if (vramVal) {
+    vramVal.textContent = active ? `0 ${unitMb}` : 'UI DX12';
+  }
+  if (vramBar) {
+    vramBar.style.width = active ? '0%' : '18%';
+  }
+
+  if (cpuVal) {
+    cpuVal.textContent = `${formatDecimal(0.1, lang)} %`;
+  }
+  if (pingVal) {
+    pingVal.textContent = `${formatDecimal(4.2, lang)} ms`;
+  }
+  if (miniOpti) {
+    miniOpti.setAttribute('src', active ? './assets/opti-gaming.svg' : './assets/opti-happy.svg');
+    miniOpti.setAttribute(
+      'alt',
+      active
+        ? (lang === 'en' ? 'Opti in Game Mode' : 'Opti en mode jeu')
+        : (lang === 'en' ? 'Opti in standby' : 'Opti en veille')
+    );
+  }
+};
+
+const renderRamMode = (lang) => {
+  const isMin = state.ramMode === 'minimized';
+  const unitMb = lang === 'en' ? 'MB' : 'Mo';
+
+  document.querySelectorAll('[data-ram-mode]').forEach((btn) => {
+    const selected = btn.getAttribute('data-ram-mode') === state.ramMode;
+    btn.setAttribute('aria-pressed', String(selected));
+    btn.classList.toggle('is-active', selected);
+  });
+
+  const bar = document.getElementById('ram-live-bar');
+  const value = document.getElementById('ram-live-value');
+  const delta = document.getElementById('ram-live-delta');
+  const caption = document.getElementById('ram-live-caption');
+
+  if (bar) {
+    bar.style.width = isMin ? '2.24%' : '100%';
+  }
+  if (value) {
+    value.textContent = isMin
+      ? `${formatDecimal(2.7, lang)} ${unitMb}`
+      : `${formatDecimal(120.6, lang)} ${unitMb}`;
+  }
+  if (delta) {
+    delta.textContent = isMin
+      ? (lang === 'en' ? '−97.8%' : '−97,8 %')
+      : (lang === 'en' ? 'UI peak' : 'Pic UI');
+  }
+  if (caption) {
+    caption.textContent = isMin
+      ? (lang === 'en'
+          ? '0.1% CPU · 0 MB VRAM · 3 context switches/s · 0 child processes (0.017% of a 16 GB PC).'
+          : '0,1 % CPU · 0 Mo VRAM · 3 changements de contexte/s · 0 processus enfant (0,017 % d’un PC 16 Go).')
+      : (lang === 'en'
+          ? 'Full native interface open: 0.1% CPU · 243 context switches/s · 0 child processes.'
+          : 'Interface native complète ouverte : 0,1 % CPU · 243 changements de contexte/s · 0 processus enfant.');
+  }
+};
+
+const renderOptiMood = (lang, animate = false) => {
+  const moodConfig = OPTI_MOODS[state.optiMood] || OPTI_MOODS.happy;
+
+  document.querySelectorAll('[data-opti-mood]').forEach((btn) => {
+    const isActive = btn.getAttribute('data-opti-mood') === state.optiMood;
+    btn.setAttribute('aria-pressed', String(isActive));
+    btn.classList.toggle('is-active', isActive);
+    if (isActive && animate && !prefersReducedMotion()) {
+      const prog = btn.querySelector('.mood-progress');
+      if (prog) {
+        prog.style.animation = 'none';
+        void prog.offsetWidth;
+        prog.style.animation = '';
+      }
+    }
+  });
+
+  const avatar = document.getElementById('opti-avatar-img');
+  if (avatar) {
+    avatar.setAttribute('src', moodConfig.asset);
+    if (animate) retriggerClass(avatar, 'is-popping', 420);
+  }
+
+  const speech = document.getElementById('opti-speech-text');
+  if (speech) {
+    speech.textContent = lang === 'en' ? moodConfig.en : moodConfig.fr;
+    if (animate) retriggerClass(speech, 'is-switching', 360);
+  }
+};
+
+const renderOptiSimTotals = (lang, animate = false) => {
+  let ramTotal = 0;
+  let vramTotal = 0;
+  let count = 0;
+
+  for (const app of state.simApps) {
+    if (state.selectedAppIds.has(app.id)) {
+      ramTotal += app.ramMb;
+      vramTotal += app.vramMb;
+      count += 1;
+    }
+  }
+
+  const unitMb = lang === 'en' ? 'MB' : 'Mo';
+  const ramEl = document.getElementById('opti-sim-ram-total');
+  const vramEl = document.getElementById('opti-sim-vram-total');
+  const countEl = document.getElementById('opti-sim-count');
+
+  if (ramEl) {
+    ramEl.textContent = `${formatInt(ramTotal, lang)} ${unitMb}`;
+    if (animate) retriggerClass(ramEl, 'is-switching', 280);
+  }
+  if (vramEl) {
+    vramEl.textContent = `${formatInt(vramTotal, lang)} ${unitMb}`;
+    if (animate) retriggerClass(vramEl, 'is-switching', 280);
+  }
+  if (countEl) {
+    countEl.textContent = `${count} / ${state.simApps.length}`;
+  }
+};
+
+const renderOptiSimChips = (lang) => {
+  const appsContainer = document.getElementById('opti-sim-apps');
+  if (appsContainer) {
+    const fragment = document.createDocumentFragment();
+    const unitMb = lang === 'en' ? 'MB' : 'Mo';
+
+    for (const app of state.simApps) {
+      const selected = state.selectedAppIds.has(app.id);
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'app-chip';
+      chip.dataset.appId = app.id;
+      chip.dataset.ram = String(app.ramMb);
+      chip.dataset.vram = String(app.vramMb);
+      chip.setAttribute('aria-pressed', String(selected));
+      if (selected) chip.classList.add('is-active');
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'app-chip-name';
+      nameSpan.textContent = lang === 'en' ? app.labelEn : app.labelFr;
+
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'app-chip-meta';
+      const vramPart = app.vramMb > 0 ? ` · ${formatInt(app.vramMb, lang)} ${unitMb} VRAM` : '';
+      metaSpan.textContent = `${formatInt(app.ramMb, lang)} ${unitMb} RAM${vramPart}`;
+
+      chip.append(nameSpan, metaSpan);
+      chip.addEventListener('click', () => {
+        if (state.selectedAppIds.has(app.id)) {
+          state.selectedAppIds.delete(app.id);
+        } else {
+          state.selectedAppIds.add(app.id);
+        }
+        const nowSelected = state.selectedAppIds.has(app.id);
+        chip.setAttribute('aria-pressed', String(nowSelected));
+        chip.classList.toggle('is-active', nowSelected);
+        renderOptiSimTotals(state.getLang(), true);
+      });
+
+      fragment.appendChild(chip);
+    }
+
+    appsContainer.replaceChildren(fragment);
+  }
+
+  const protectedContainer = document.getElementById('opti-sim-protected');
+  if (protectedContainer) {
+    const fragment = document.createDocumentFragment();
+    for (const appName of state.protectedApps) {
+      const badge = document.createElement('span');
+      badge.className = 'protected-chip';
+      badge.textContent = appName;
+      fragment.appendChild(badge);
+    }
+    protectedContainer.replaceChildren(fragment);
+  }
+
+  renderOptiSimTotals(lang, false);
+};
+
+const renderTimelineStep = (lang, animate = false) => {
+  const safeIndex = Math.max(0, Math.min(state.activeStepIndex, TIMELINE_STEPS.length - 1));
+  const step = TIMELINE_STEPS[safeIndex];
+
+  document.querySelectorAll('[data-step-index]').forEach((btn) => {
+    const idx = Number(btn.getAttribute('data-step-index'));
+    const active = idx === safeIndex;
+    btn.setAttribute('aria-pressed', String(active));
+    btn.classList.toggle('is-active', active);
+    if (active && animate && !prefersReducedMotion()) {
+      const prog = btn.querySelector('.step-progress');
+      if (prog) {
+        prog.style.animation = 'none';
+        void prog.offsetWidth;
+        prog.style.animation = '';
+      }
+    }
+  });
+
+  const panel = document.querySelector('.step-detail');
+  const badge = document.getElementById('step-detail-badge');
+  const title = document.getElementById('step-detail-title');
+  const body = document.getElementById('step-detail-body');
+
+  if (badge) badge.textContent = lang === 'en' ? step.badgeEn : step.badgeFr;
+  if (title) title.textContent = lang === 'en' ? step.titleEn : step.titleFr;
+  if (body) body.textContent = lang === 'en' ? step.bodyEn : step.bodyFr;
+  if (animate) {
+    retriggerClass(panel || title, 'is-switching', 360);
+  }
+};
+
+const syncAutoplayUi = () => {
+  const lang = state.getLang();
+  const timelineBtn = document.getElementById('btn-timeline-autoplay');
+  const timelineWrap = document.querySelector('.timeline');
+  const timelinePaused = !state.timelineAuto.enabled || !state.timelineAuto.visible || state.timelineAuto.hovered;
+
+  if (timelineBtn) {
+    timelineBtn.setAttribute('aria-pressed', String(state.timelineAuto.enabled));
+    timelineBtn.textContent = state.timelineAuto.enabled
+      ? 'Pause'
+      : (lang === 'en' ? 'Resume' : 'Reprendre');
+  }
+  if (timelineWrap) {
+    timelineWrap.classList.toggle('is-paused', timelinePaused);
+  }
+  document.querySelectorAll('.step-btn').forEach((btn) => {
+    btn.classList.toggle('is-paused', timelinePaused);
+  });
+
+  const optiBtn = document.getElementById('btn-opti-autoplay');
+  const optiWrap = document.querySelector('.opti-moods');
+  const optiPaused = !state.optiAuto.enabled || !state.optiAuto.visible || state.optiAuto.hovered;
+
+  if (optiBtn) {
+    optiBtn.setAttribute('aria-pressed', String(state.optiAuto.enabled));
+    optiBtn.textContent = state.optiAuto.enabled
+      ? 'Pause'
+      : (lang === 'en' ? 'Resume' : 'Reprendre');
+  }
+  if (optiWrap) {
+    optiWrap.classList.toggle('is-paused', optiPaused);
+  }
+  document.querySelectorAll('.mood-btn').forEach((btn) => {
+    btn.classList.toggle('is-paused', optiPaused);
+  });
+};
+
+const clearTimelineTimer = () => {
+  if (state.timelineAuto.timerId !== null) {
+    globalThis.clearInterval(state.timelineAuto.timerId);
+    state.timelineAuto.timerId = null;
+  }
+};
+
+const refreshTimelineTimer = () => {
+  clearTimelineTimer();
+  syncAutoplayUi();
+  if (!state.timelineAuto.enabled || !state.timelineAuto.visible || state.timelineAuto.hovered) {
+    return;
+  }
+  state.timelineAuto.timerId = globalThis.setInterval(() => {
+    state.activeStepIndex = (state.activeStepIndex + 1) % TIMELINE_STEPS.length;
+    renderTimelineStep(state.getLang(), true);
+  }, TIMELINE_INTERVAL_MS);
+};
+
+const clearOptiTimer = () => {
+  if (state.optiAuto.timerId !== null) {
+    globalThis.clearInterval(state.optiAuto.timerId);
+    state.optiAuto.timerId = null;
+  }
+};
+
+const refreshOptiTimer = () => {
+  clearOptiTimer();
+  syncAutoplayUi();
+  if (!state.optiAuto.enabled || !state.optiAuto.visible || state.optiAuto.hovered) {
+    return;
+  }
+  state.optiAuto.timerId = globalThis.setInterval(() => {
+    const currentIdx = OPTI_MOOD_ORDER.indexOf(state.optiMood);
+    const nextIdx = (currentIdx + 1) % OPTI_MOOD_ORDER.length;
+    state.optiMood = OPTI_MOOD_ORDER[nextIdx];
+    renderOptiMood(state.getLang(), true);
+  }, OPTI_INTERVAL_MS);
+};
+
+const renderReplaceSummary = (lang) => {
+  const count = state.selectedReplaceIds.size;
+  document.querySelectorAll('[data-replace-id]').forEach((btn) => {
+    const id = btn.getAttribute('data-replace-id');
+    const selected = id ? state.selectedReplaceIds.has(id) : false;
+    btn.setAttribute('aria-pressed', String(selected));
+    btn.classList.toggle('is-active', selected);
+  });
+
+  const countEl = document.getElementById('replace-summary-count');
+  if (countEl) {
+    if (count === 0) {
+      countEl.textContent = lang === 'en'
+        ? 'Select the tools you want to replace with DFWOptimizer'
+        : 'Sélectionnez les logiciels à remplacer par DFWOptimizer';
+    } else {
+      countEl.textContent = lang === 'en'
+        ? `${count} ${count > 1 ? 'apps' : 'app'} replaced → 1 single app · 2.7 MB in game`
+        : `${count} ${count > 1 ? 'logiciels remplacés' : 'logiciel remplacé'} → 1 seule app · 2,7 Mo en jeu`;
+    }
+  }
+
+  const badgesEl = document.getElementById('replace-summary-badges');
+  if (badgesEl) {
+    const fragment = document.createDocumentFragment();
+    for (const id of ['booster', 'ram', 'disk', 'network']) {
+      if (!state.selectedReplaceIds.has(id)) continue;
+      const badge = document.createElement('span');
+      badge.className = 'badge badge--accent';
+      badge.textContent = lang === 'en'
+        ? state.replaceTags[id].en
+        : state.replaceTags[id].fr;
+      fragment.appendChild(badge);
+    }
+    badgesEl.replaceChildren(fragment);
+  }
+};
+
+const renderCompareFilter = () => {
+  const activeFilter = state.compareFilter;
+  document.querySelectorAll('[data-compare-filter]').forEach((btn) => {
+    const isActive = btn.getAttribute('data-compare-filter') === activeFilter;
+    btn.setAttribute('aria-pressed', String(isActive));
+    btn.classList.toggle('is-active', isActive);
+  });
+
+  document.querySelectorAll('tr[data-compare-cat]').forEach((row) => {
+    const cat = row.getAttribute('data-compare-cat');
+    const hidden = activeFilter !== 'all' && cat !== activeFilter;
+    row.classList.toggle('is-filtered-out', hidden);
+  });
+};
+
+const renderSessionFocus = (lang, animate = false) => {
+  const idx = Math.max(0, Math.min(state.activeSessionIndex, state.sessions.length - 1));
+  const session = state.sessions[idx];
+  const unitMb = lang === 'en' ? 'MB' : 'Mo';
+
+  document.querySelectorAll('[data-session-index]').forEach((btn) => {
+    const isActive = Number(btn.getAttribute('data-session-index')) === idx;
+    btn.setAttribute('aria-pressed', String(isActive));
+    btn.classList.toggle('is-active', isActive);
+  });
+
+  const ramEl = document.getElementById('session-focus-ram');
+  const procsEl = document.getElementById('session-focus-procs');
+  const servicesEl = document.getElementById('session-focus-services');
+  const relaunchEl = document.getElementById('session-focus-relaunch');
+  const statusEl = document.getElementById('session-focus-status');
+
+  if (ramEl) ramEl.textContent = `+${formatInt(session.ramFreedMb, lang)} ${unitMb}`;
+  if (procsEl) procsEl.textContent = formatInt(session.processesClosed, lang);
+  if (servicesEl) servicesEl.textContent = formatInt(session.servicesPaused, lang);
+  if (relaunchEl) relaunchEl.textContent = formatInt(session.appsRelaunched, lang);
+  if (statusEl) {
+    if (session.restoreFailures === 0) {
+      statusEl.textContent = lang === 'en' ? '0 failures' : '0 échec';
+    } else if (session.restoreFailures === 1) {
+      statusEl.textContent = lang === 'en' ? '1 failure' : '1 échec';
+    } else {
+      statusEl.textContent = lang === 'en'
+        ? `${session.restoreFailures} failures`
+        : `${session.restoreFailures} échecs`;
+    }
+  }
+
+  if (animate) {
+    retriggerClass(document.querySelector('.session-focus'), 'is-switching', 320);
+  }
+};
+
+const bindGameMode = () => {
+  const button = document.getElementById('btn-demo-gamemode');
+  if (!button) return;
+
+  button.addEventListener('click', () => {
+    state.gameModeActive = !state.gameModeActive;
+    renderGameMode(state.getLang());
+  });
+};
+
+const bindRamToggle = () => {
+  document.querySelectorAll('[data-ram-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.getAttribute('data-ram-mode');
+      if (mode === 'minimized' || mode === 'foreground') {
+        state.ramMode = mode;
+        renderRamMode(state.getLang());
+      }
+    });
+  });
+};
+
+const bindOptiMoods = () => {
+  document.querySelectorAll('[data-opti-mood]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mood = btn.getAttribute('data-opti-mood');
+      if (mood && Object.hasOwn(OPTI_MOODS, mood)) {
+        state.optiMood = mood;
+        renderOptiMood(state.getLang(), true);
+        refreshOptiTimer();
+      }
+    });
+  });
+
+  const autoplayBtn = document.getElementById('btn-opti-autoplay');
+  if (autoplayBtn) {
+    autoplayBtn.addEventListener('click', () => {
+      state.optiAuto.enabled = !state.optiAuto.enabled;
+      refreshOptiTimer();
+    });
+  }
+
+  const stage = document.querySelector('.opti-stage');
+  if (stage) {
+    stage.addEventListener('mouseenter', () => {
+      state.optiAuto.hovered = true;
+      refreshOptiTimer();
+    });
+    stage.addEventListener('mouseleave', () => {
+      state.optiAuto.hovered = false;
+      refreshOptiTimer();
+    });
+    stage.addEventListener('focusin', () => {
+      state.optiAuto.hovered = true;
+      refreshOptiTimer();
+    });
+    stage.addEventListener('focusout', (event) => {
+      if (!stage.contains(event.relatedTarget)) {
+        state.optiAuto.hovered = false;
+        refreshOptiTimer();
+      }
+    });
+  }
+
+  const section = document.getElementById('opti');
+  if (section && typeof IntersectionObserver === 'function') {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          state.optiAuto.visible = entry.isIntersecting;
+          refreshOptiTimer();
+        }
+      },
+      { threshold: 0.2 }
+    );
+    observer.observe(section);
+  }
+};
+
+const bindTimeline = () => {
+  document.querySelectorAll('[data-step-index]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-step-index'));
+      if (Number.isInteger(idx) && idx >= 0 && idx < TIMELINE_STEPS.length) {
+        state.activeStepIndex = idx;
+        renderTimelineStep(state.getLang(), true);
+        refreshTimelineTimer();
+      }
+    });
+  });
+
+  const autoplayBtn = document.getElementById('btn-timeline-autoplay');
+  if (autoplayBtn) {
+    autoplayBtn.addEventListener('click', () => {
+      state.timelineAuto.enabled = !state.timelineAuto.enabled;
+      refreshTimelineTimer();
+    });
+  }
+
+  const section = document.getElementById('how-it-works');
+  if (section) {
+    section.addEventListener('mouseenter', () => {
+      state.timelineAuto.hovered = true;
+      refreshTimelineTimer();
+    });
+    section.addEventListener('mouseleave', () => {
+      state.timelineAuto.hovered = false;
+      refreshTimelineTimer();
+    });
+    section.addEventListener('focusin', () => {
+      state.timelineAuto.hovered = true;
+      refreshTimelineTimer();
+    });
+    section.addEventListener('focusout', (event) => {
+      if (!section.contains(event.relatedTarget)) {
+        state.timelineAuto.hovered = false;
+        refreshTimelineTimer();
+      }
+    });
+
+    if (typeof IntersectionObserver === 'function') {
+      const observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            state.timelineAuto.visible = entry.isIntersecting;
+            refreshTimelineTimer();
+          }
+        },
+        { threshold: 0.2 }
+      );
+      observer.observe(section);
+    }
+  }
+};
+
+const bindWhyDfw = () => {
+  document.querySelectorAll('[data-replace-id]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-replace-id');
+      if (!id) return;
+      if (state.selectedReplaceIds.has(id)) {
+        state.selectedReplaceIds.delete(id);
+      } else {
+        state.selectedReplaceIds.add(id);
+      }
+      renderReplaceSummary(state.getLang());
+    });
+  });
+
+  document.querySelectorAll('[data-compare-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const filter = btn.getAttribute('data-compare-filter');
+      if (filter === 'all' || filter === 'light' || filter === 'safety' || filter === 'comfort') {
+        state.compareFilter = filter;
+        renderCompareFilter();
+      }
+    });
+  });
+};
+
+const bindBenchmarkTabs = () => {
+  document.querySelectorAll('[data-session-index]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-session-index'));
+      if (Number.isInteger(idx) && idx >= 0 && idx < state.sessions.length) {
+        state.activeSessionIndex = idx;
+        renderSessionFocus(state.getLang(), true);
+      }
+    });
+  });
+};
+
+const bindExclusiveFaq = () => {
+  const items = Array.from(document.querySelectorAll('.faq-item'));
+  if (items.length <= 1) return;
+
+  for (const item of items) {
+    item.addEventListener('toggle', () => {
+      if (!item.open) return;
+      for (const other of items) {
+        if (other !== item && other.open) {
+          other.open = false;
+        }
+      }
+    });
+  }
+};
+
+const bindWatchVideo = () => {
+  const button = document.getElementById('hero-watch-video');
+  const section = document.getElementById('video-showcase');
+  const video = document.getElementById('showcase-video');
+  if (!button || !section) return;
+
+  button.addEventListener('click', () => {
+    section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
+    if (video && typeof video.play === 'function') {
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {});
+      }
+    }
+  });
+};
+
+const bindLightbox = () => {
+  const dialog = document.getElementById('image-lightbox');
+  const img = document.getElementById('lightbox-img');
+  const caption = document.getElementById('lightbox-caption');
+  const closeBtn = document.getElementById('lightbox-close');
+  if (!dialog || !img || typeof dialog.showModal !== 'function') return;
+
+  const openLightbox = (trigger) => {
+    const src = trigger.getAttribute('data-lightbox');
+    if (!src) return;
+    const innerImg = trigger.querySelector('img');
+    const altText = trigger.getAttribute('data-lightbox-caption')
+      || innerImg?.getAttribute('alt')
+      || '';
+
+    img.setAttribute('src', src);
+    img.setAttribute('alt', altText);
+    if (caption) caption.textContent = altText;
+    dialog.showModal();
+  };
+
+  document.querySelectorAll('[data-lightbox]').forEach((trigger) => {
+    trigger.addEventListener('click', (event) => {
+      event.preventDefault();
+      openLightbox(trigger);
+    });
+  });
+
+  if (closeBtn) {
+    closeBtn.addEventListener('click', () => {
+      if (dialog.open) dialog.close();
+    });
+  }
+
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog && dialog.open) {
+      dialog.close();
+    }
+  });
+
+  dialog.addEventListener('close', () => {
+    img.removeAttribute('src');
+  });
+};
+
+const parseKpiSpec = (el) => {
+  const raw = (el.textContent || '').trim();
+  const match = raw.match(/^(\d[\d\s.,]*?)(\s*[^\d\s.,].*)?$/);
+  if (!match) return null;
+  const numPart = match[1].replace(/\s/g, '');
+  const suffix = match[2] || '';
+  const hasDecimal = numPart.includes(',') || numPart.includes('.');
+  const digits = hasDecimal ? (numPart.split(/[,.]/)[1]?.length ?? 1) : 0;
+  const normalized = Number(numPart.replace(',', '.'));
+  if (!Number.isFinite(normalized)) return null;
+  return { el, value: normalized, digits, suffix };
+};
+
+const formatKpiValue = (spec, current, lang) => {
+  const localizedNum = spec.digits > 0
+    ? formatDecimal(current, lang, spec.digits)
+    : formatInt(current, lang);
+  let suffix = spec.suffix;
+  if (lang === 'en') {
+    suffix = suffix.replace('Go', 'GB').replace('Mo', 'MB');
+  } else {
+    suffix = suffix.replace('GB', 'Go').replace('MB', 'Mo');
+  }
+  return `${localizedNum}${suffix}`;
+};
+
+const animateKpiCountUp = (strip) => {
+  if (!strip || prefersReducedMotion()) return;
+  const specs = state.kpiSpecs;
+  if (specs.length === 0) return;
+
+  const durationMs = 900;
+  const start = performance.now();
+
+  const tick = (now) => {
+    const t = Math.min(1, (now - start) / durationMs);
+    const eased = 1 - (1 - t) ** 3;
+    const lang = state.getLang();
+    for (const spec of specs) {
+      spec.el.textContent = formatKpiValue(spec, spec.value * eased, lang);
+    }
+    if (t < 1) {
+      globalThis.requestAnimationFrame(tick);
+    }
+  };
+
+  globalThis.requestAnimationFrame(tick);
+};
+
+const refreshKpiLocalization = (lang) => {
+  for (const spec of state.kpiSpecs) {
+    spec.el.textContent = formatKpiValue(spec, spec.value, lang);
+  }
+};
+
+const initScrollRevealAndBars = () => {
+  const reveals = Array.from(document.querySelectorAll('.reveal'));
+  const bars = Array.from(document.querySelectorAll('.bench-bar-fill[data-fill-pct]'));
+  const kpiStrip = document.querySelector('.kpi-strip');
+
+  state.kpiSpecs = Array.from(document.querySelectorAll('.kpi-value'))
+    .map(parseKpiSpec)
+    .filter(Boolean);
+
+  const applyBarFill = (bar) => {
+    const pct = Number(bar.getAttribute('data-fill-pct'));
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+      bar.style.width = `${pct}%`;
+    }
+  };
+
+  if (prefersReducedMotion() || typeof IntersectionObserver !== 'function') {
+    reveals.forEach((el) => el.classList.add('is-visible'));
+    bars.forEach(applyBarFill);
+    return;
+  }
+
+  const revealObserver = new IntersectionObserver(
+    (entries, observer) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        entry.target.classList.add('is-visible');
+        entry.target.querySelectorAll('.bench-bar-fill[data-fill-pct]').forEach(applyBarFill);
+        if (kpiStrip && entry.target === kpiStrip) {
+          animateKpiCountUp(kpiStrip);
+        }
+        observer.unobserve(entry.target);
+      }
+    },
+    { threshold: 0.14, rootMargin: '0px 0px -32px 0px' }
+  );
+
+  reveals.forEach((el) => revealObserver.observe(el));
+
+  const barObserver = new IntersectionObserver(
+    (entries, observer) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        applyBarFill(entry.target);
+        observer.unobserve(entry.target);
+      }
+    },
+    { threshold: 0.2 }
+  );
+
+  bars.forEach((bar) => barObserver.observe(bar));
+};
+
+export const refreshDemoLocalization = (lang) => {
+  const currentLang = lang === 'en' ? 'en' : 'fr';
+  renderGameMode(currentLang);
+  renderRamMode(currentLang);
+  renderOptiMood(currentLang, false);
+  renderOptiSimChips(currentLang);
+  renderTimelineStep(currentLang, false);
+  renderReplaceSummary(currentLang);
+  renderCompareFilter();
+  renderSessionFocus(currentLang, false);
+  refreshKpiLocalization(currentLang);
+  syncAutoplayUi();
+};
+
+export const initDemos = async (getLang = () => 'fr') => {
+  state.getLang = getLang;
+
+  bindGameMode();
+  bindRamToggle();
+  bindOptiMoods();
+  bindTimeline();
+  bindWhyDfw();
+  bindBenchmarkTabs();
+  bindExclusiveFaq();
+  bindWatchVideo();
+  bindLightbox();
+  initScrollRevealAndBars();
+
+  const lang = state.getLang();
+  renderGameMode(lang);
+  renderRamMode(lang);
+  renderOptiMood(lang, false);
+  renderOptiSimChips(lang);
+  renderTimelineStep(lang, false);
+  renderReplaceSummary(lang);
+  renderCompareFilter();
+  renderSessionFocus(lang, false);
+  refreshKpiLocalization(lang);
+  syncAutoplayUi();
+
+  await loadSiteData();
+  const updatedLang = state.getLang();
+  renderOptiSimChips(updatedLang);
+  renderReplaceSummary(updatedLang);
+  renderSessionFocus(updatedLang, false);
+};

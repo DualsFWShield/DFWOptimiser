@@ -1,0 +1,1011 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="dark" data-gamemode="idle">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DFWOptimizer — Votre PC prêt pour le jeu, automatiquement (2,7 Mo RAM)</title>
+  <meta name="description" content="DFWOptimizer optimise votre PC Windows 11 automatiquement quand un jeu se lance, puis restaure tout à la fermeture. 2,7 Mo de RAM en jeu, 0 Mo VRAM, 0,1 % CPU, 100 % passif anti-cheat et sans publicité." />
+  <meta name="theme-color" content="#090C12" />
+  <meta name="color-scheme" content="dark light" />
+  <link rel="canonical" href="https://dualsfwshield.github.io/DFWOptimiser/" />
+
+  <!-- OpenGraph -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="DFWOptimizer" />
+  <meta property="og:locale" content="fr_FR" />
+  <meta property="og:locale:alternate" content="en_US" />
+  <meta property="og:title" content="DFWOptimizer — 2,7 Mo RAM en jeu, 0 Mo VRAM, 100 % local" />
+  <meta property="og:description" content="Optimiseur gaming Windows 11 écrit en Rust natif. Met en pause les applis lourdes au lancement du jeu et restaure tout automatiquement à la fermeture." />
+  <meta property="og:url" content="https://dualsfwshield.github.io/DFWOptimiser/" />
+  <meta property="og:image" content="https://dualsfwshield.github.io/DFWOptimiser/assets/preview.png" />
+
+  <!-- Twitter -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="DFWOptimizer — Votre PC prêt pour le jeu, automatiquement" />
+  <meta name="twitter:description" content="De 120,6 Mo à 2,7 Mo de RAM en jeu (−97,8 %). Zéro WebView2, zéro publicité, zéro risque anti-cheat." />
+  <meta name="twitter:image" content="https://dualsfwshield.github.io/DFWOptimiser/assets/preview.png" />
+
+  <!-- Favicons -->
+  <link rel="icon" type="image/svg+xml" href="./assets/DFWOptimizer.svg" />
+  <link rel="icon" type="image/x-icon" href="./assets/favicon.ico" />
+  <link rel="apple-touch-icon" href="./assets/DFWOptimizer.svg" />
+
+  <!-- Google Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+
+  <!-- Stylesheets -->
+  <link rel="stylesheet" href="./css/tokens.css" />
+  <link rel="stylesheet" href="./css/layout.css" />
+  <link rel="stylesheet" href="./css/components.css" />
+
+  <!-- Scripts -->
+  <script type="module" src="./js/main.js"></script>
+</head>
+<body>
+  <div class="ambient-orbs" aria-hidden="true"><span></span><span></span><span></span></div>
+  <a class="skip-link" href="#main-content" data-i18n="a11y.skipLink">Aller au contenu principal</a>
+
+  <!-- Navbar -->
+  <header class="site-header" role="banner">
+    <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
+    <div class="container navbar">
+      <a class="brand" href="#hero" aria-label="DFWOptimizer accueil" data-i18n-aria="nav.brandAria">
+        <img class="brand-logo" src="./assets/DFWOptimizer.svg" alt="Logo DFWOptimizer" width="32" height="32" />
+        <span class="brand-name">DFWOptimizer</span>
+        <span class="badge badge--mono" id="nav-version-badge">v0.1.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Navigation principale" data-i18n-aria="nav.mainAria">
+        <a class="nav-link" href="#footprint" data-i18n="nav.footprint">Empreinte</a>
+        <a class="nav-link" href="#opti" data-i18n="nav.opti">Opti</a>
+        <a class="nav-link" href="#features" data-i18n="nav.features">Modules</a>
+        <a class="nav-link" href="#why-dfw" data-i18n="nav.why">Pourquoi DFW</a>
+        <a class="nav-link" href="#how-it-works" data-i18n="nav.how">Fonctionnement</a>
+        <a class="nav-link" href="#benchmark" data-i18n="nav.benchmark">Benchmark</a>
+        <a class="nav-link" href="#faq" data-i18n="nav.faq">FAQ</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button type="button" class="btn-pill btn-icon" id="btn-lang-toggle" aria-label="Changer la langue (FR/EN)" data-i18n-aria="nav.langAria">FR</button>
+        <button type="button" class="btn-pill btn-icon" id="btn-theme-toggle" aria-label="Basculer le thème clair ou sombre" data-i18n-aria="nav.themeAria" aria-pressed="false">
+          <svg class="icon icon--moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+          <svg class="icon icon--sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+        </button>
+        <a class="btn btn--primary btn--sm nav-cta" id="nav-download-cta" href="https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/DFWOptimizer-setup.exe" download>
+          <span data-i18n="nav.download">Télécharger</span>
+        </a>
+        <button type="button" class="btn-pill btn-icon mobile-menu-btn" id="btn-mobile-menu" aria-label="Ouvrir le menu" data-i18n-aria="nav.menuAria" aria-expanded="false" aria-controls="mobile-nav-drawer">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="4" y1="6" x2="20" y2="6" />
+            <line x1="4" y1="12" x2="20" y2="12" />
+            <line x1="4" y1="18" x2="20" y2="18" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="mobile-nav-drawer" id="mobile-nav-drawer" hidden>
+      <nav class="container mobile-nav-links" aria-label="Navigation mobile" data-i18n-aria="nav.mobileAria">
+        <a class="mobile-nav-link" href="#footprint" data-i18n="nav.footprint">Empreinte</a>
+        <a class="mobile-nav-link" href="#opti" data-i18n="nav.opti">Opti</a>
+        <a class="mobile-nav-link" href="#features" data-i18n="nav.features">Modules</a>
+        <a class="mobile-nav-link" href="#why-dfw" data-i18n="nav.why">Pourquoi DFW</a>
+        <a class="mobile-nav-link" href="#how-it-works" data-i18n="nav.how">Fonctionnement</a>
+        <a class="mobile-nav-link" href="#benchmark" data-i18n="nav.benchmark">Benchmark</a>
+        <a class="mobile-nav-link" href="#download" data-i18n="nav.download">Télécharger</a>
+        <a class="mobile-nav-link" href="#faq" data-i18n="nav.faq">FAQ</a>
+        <a class="btn btn--primary mobile-nav-cta" href="https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/DFWOptimizer-setup.exe" download data-i18n="hero.ctaPrimary">Télécharger pour Windows 11</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- Hero -->
+    <section class="hero section" id="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy reveal">
+          <div class="eyebrow-row">
+            <span class="badge badge--accent" data-i18n="hero.badge">Windows 11 x64 · 100 % Rust natif</span>
+            <span class="badge badge--success" data-i18n="hero.badgeAntiCheat">Anti-cheat 100 % passif</span>
+          </div>
+
+          <h1 class="hero-title" data-i18n="hero.title">Votre PC prêt pour le jeu, automatiquement.</h1>
+          <p class="hero-subtitle" data-i18n="hero.subtitle">Dès qu’un jeu démarre, DFWOptimizer met en pause les applications inutiles, libère la RAM et se retire dans les icônes cachées à 2,7 Mo de RAM et 0 Mo VRAM. Quand vous quittez, tout revient exactement comme avant.</p>
+
+          <div class="hero-cta-group">
+            <a class="btn btn--primary btn--lg" id="hero-download-primary" href="https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/DFWOptimizer-setup.exe" download>
+              <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span data-i18n="hero.ctaPrimary">Télécharger pour Windows 11</span>
+              <span class="btn-meta" id="hero-download-meta">v0.1.0 · setup.exe</span>
+            </a>
+
+            <a class="btn btn--outline btn--lg" id="hero-download-portable" href="https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/DFWOptimizer.exe" download>
+              <span data-i18n="hero.ctaPortable">Version portable (7,71 Mio)</span>
+            </a>
+
+            <button type="button" class="btn btn--ghost btn--lg" id="hero-watch-video">
+              <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+                <polygon points="6 4 20 12 6 20 6 4" />
+              </svg>
+              <span data-i18n="hero.ctaVideo">Voir la démo</span>
+            </button>
+          </div>
+
+          <ul class="hero-trust-row" aria-label="Garanties clés" data-i18n-aria="hero.trustAria">
+            <li class="trust-item">
+              <span class="trust-value" data-i18n="hero.trustRamVal">2,7 Mo</span>
+              <span class="trust-label" data-i18n="hero.trustRam">RAM en jeu</span>
+            </li>
+            <li class="trust-item">
+              <span class="trust-value" data-i18n="hero.trustVramVal">0 Mo</span>
+              <span class="trust-label" data-i18n="hero.trustVram">VRAM en jeu</span>
+            </li>
+            <li class="trust-item">
+              <span class="trust-value" data-i18n="hero.trustCpuVal">0,1 %</span>
+              <span class="trust-label" data-i18n="hero.trustCpu">CPU en veille</span>
+            </li>
+            <li class="trust-item">
+              <span class="trust-value" data-i18n="hero.trustDropVal">−97,8 %</span>
+              <span class="trust-label" data-i18n="hero.trustDrop">RAM libérée</span>
+            </li>
+          </ul>
+        </div>
+
+        <div class="hero-visual reveal">
+          <!-- Interactive Game Mode Demo Bar -->
+          <div class="demo-panel card">
+            <div class="demo-header">
+              <div class="demo-identity">
+                <img id="demo-opti-mini" class="demo-opti-mini" src="./assets/opti-happy.svg" alt="Assistant Opti" width="36" height="36" />
+                <div>
+                  <span class="demo-title" data-i18n="demo.title">Simulation Mode Jeu</span>
+                  <span class="status-pill" id="demo-status-pill" data-i18n="demo.statusIdle">Veille · 2,7 Mo RAM</span>
+                </div>
+              </div>
+              <button type="button" class="btn-toggle" id="btn-demo-gamemode" aria-pressed="false">
+                <span class="toggle-dot" aria-hidden="true"></span>
+                <span data-i18n="demo.toggleBtn">Simuler le Mode Jeu</span>
+              </button>
+            </div>
+
+            <div class="demo-metrics">
+              <div class="demo-metric">
+                <div class="demo-metric-head">
+                  <span class="demo-metric-label" data-i18n="demo.ramLabel">RAM de l’app</span>
+                  <span class="demo-metric-val" id="demo-ram-val">120,6 Mo</span>
+                </div>
+                <div class="meter-track" aria-hidden="true">
+                  <div class="meter-fill" id="demo-ram-bar" style="width: 100%;"></div>
+                </div>
+              </div>
+
+              <div class="demo-metric">
+                <div class="demo-metric-head">
+                  <span class="demo-metric-label" data-i18n="demo.vramLabel">VRAM consommée par l’app</span>
+                  <span class="demo-metric-val" id="demo-vram-val">0 Mo</span>
+                </div>
+                <div class="meter-track" aria-hidden="true">
+                  <div class="meter-fill meter-fill--vram" id="demo-vram-bar" style="width: 18%;"></div>
+                </div>
+              </div>
+
+              <div class="demo-stats-inline">
+                <div class="demo-stat-chip">
+                  <span class="demo-stat-label" data-i18n="demo.cpuLabel">CPU</span>
+                  <strong class="demo-stat-val" id="demo-cpu-val">0,1 %</strong>
+                </div>
+                <div class="demo-stat-chip">
+                  <span class="demo-stat-label" data-i18n="demo.pingLabel">Ping Ethernet</span>
+                  <strong class="demo-stat-val" id="demo-ping-val">4,2 ms</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Real App Screenshot in Win11 Frame -->
+          <figure class="app-frame">
+            <div class="app-frame-bar" aria-hidden="true">
+              <span class="app-frame-dot"></span>
+              <span class="app-frame-dot"></span>
+              <span class="app-frame-dot"></span>
+              <span class="app-frame-title">DFWOptimizer.exe — Windows 11</span>
+            </div>
+            <button type="button" class="lightbox-trigger" data-lightbox="./assets/dashboard-opti.png" data-lightbox-caption="Interface réelle de DFWOptimizer avec télémétrie en direct et l’assistant Opti." aria-label="Agrandir la capture d’écran du tableau de bord DFWOptimizer" data-i18n-aria="hero.screenshotAria">
+              <img src="./assets/dashboard-opti.png" alt="Interface réelle de DFWOptimizer avec l’assistant Opti" width="1280" height="800" loading="eager" />
+              <span class="lightbox-hint" aria-hidden="true" data-i18n="ui.zoomHint">Agrandir</span>
+            </button>
+            <figcaption class="app-frame-caption" data-i18n="hero.screenshotCaption">Capture réelle de l’interface native Rust (iced 0.14 + wgpu DX12, zéro WebView2).</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- Video Showcase -->
+    <section class="section section--alt" id="video-showcase">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-eyebrow" data-i18n="video.eyebrow">Démonstration 1080p · 60 fps</span>
+          <h2 class="section-title" data-i18n="video.title">DFWOptimizer en action</h2>
+          <p class="section-desc" data-i18n="video.desc">Découvrez en vidéo le lancement automatique du Mode Jeu, l’assistant Opti, la purge mémoire et la restauration après la partie.</p>
+        </div>
+
+        <div class="video-card reveal">
+          <video id="showcase-video" poster="./assets/preview.png" controls playsinline preload="metadata" width="1920" height="1080" aria-label="Vidéo de démonstration de DFWOptimizer" data-i18n-aria="video.aria">
+            <source src="./assets/DFWOptimizer-showcase-tts.mp4" type="video/mp4" />
+            <source src="https://raw.githubusercontent.com/DualsFWShield/DFWOptimiser/main/film/DFWOptimizer-showcase-tts.mp4" type="video/mp4" />
+            <p data-i18n="video.fallback">Votre navigateur ne lit pas la vidéo HTML5. Téléchargez la démonstration depuis GitHub.</p>
+          </video>
+        </div>
+      </div>
+    </section>
+
+    <!-- RAM Footprint Comparison -->
+    <section class="section" id="footprint">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-eyebrow" data-i18n="footprint.eyebrow">Ultra-léger en arrière-plan</span>
+          <h2 class="section-title" data-i18n="footprint.title">De 120,6 Mo à 2,7 Mo de RAM dès que vous fermez la fenêtre</h2>
+          <p class="section-desc" data-i18n="footprint.desc">Contrairement aux optimiseurs lourds basés sur Chromium ou Electron, DFWOptimizer détruit sa fenêtre et son moteur graphique dès qu’elle passe dans les icônes cachées : 0 Mo VRAM et −97,8 % de mémoire vive en jeu.</p>
+        </div>
+
+        <div class="footprint-grid">
+          <div class="card footprint-interactive reveal">
+            <div class="segmented-control" role="group" aria-label="Mode d’affichage de la consommation RAM" data-i18n-aria="footprint.switchAria">
+              <button type="button" class="segmented-btn" data-ram-mode="minimized" aria-pressed="true" data-i18n="footprint.btnMinimized">Minimisée / en jeu</button>
+              <button type="button" class="segmented-btn" data-ram-mode="foreground" aria-pressed="false" data-i18n="footprint.btnForeground">Fenêtre ouverte</button>
+            </div>
+
+            <div class="ram-readout">
+              <div class="ram-readout-top">
+                <span class="ram-live-value" id="ram-live-value">2,7 Mo</span>
+                <span class="badge badge--success" id="ram-live-delta">−97,8 %</span>
+              </div>
+              <div class="ram-meter-track" aria-hidden="true">
+                <div class="ram-meter-fill" id="ram-live-bar" style="width: 2.24%;"></div>
+              </div>
+              <p class="ram-live-caption" id="ram-live-caption" data-i18n="footprint.captionMinimized">0,1 % CPU · 0 Mo VRAM · 3 changements de contexte/s · 0 processus enfant (0,017 % d’un PC 16 Go).</p>
+            </div>
+
+            <ul class="footprint-bullets">
+              <li data-i18n="footprint.bullet1">Fermeture (×) : repli discret dans les icônes cachées près de l’horloge.</li>
+              <li data-i18n="footprint.bullet2">Destruction complète de la fenêtre et du rendu DX12 (0 Mo de VRAM).</li>
+              <li data-i18n="footprint.bullet3">Architecture 64 bits pure-Rust : zéro WebView2, zéro Chromium, zéro service lourd.</li>
+            </ul>
+          </div>
+
+          <div class="footprint-proofs reveal">
+            <figure class="proof-card">
+              <button type="button" class="lightbox-trigger" data-lightbox="./assets/footprint-minimized.png" data-lightbox-caption="Gestionnaire des tâches Windows : DFWOptimizer minimisé à 2,7 Mo RAM et 0,1 % CPU." aria-label="Agrandir la preuve Gestionnaire des tâches en mode minimisé" data-i18n-aria="footprint.minAria">
+                <img src="./assets/footprint-minimized.png" alt="DFWOptimizer minimisé : 2,7 Mo RAM et 0,1 % CPU" width="640" height="400" loading="lazy" />
+                <span class="lightbox-hint" aria-hidden="true" data-i18n="ui.zoomHint">Agrandir</span>
+              </button>
+              <figcaption class="proof-caption">
+                <strong data-i18n="footprint.proofMinTitle">Minimisée / en jeu</strong>
+                <span data-i18n="footprint.proofMinMeta">2,7 Mo RAM · 0,1 % CPU · 0 Mo VRAM · 3 ctx/s</span>
+              </figcaption>
+            </figure>
+
+            <figure class="proof-card">
+              <button type="button" class="lightbox-trigger" data-lightbox="./assets/footprint-foreground.png" data-lightbox-caption="Gestionnaire des tâches Windows : DFWOptimizer au premier plan à 120,6 Mo RAM et 0,1 % CPU." aria-label="Agrandir la preuve Gestionnaire des tâches au premier plan" data-i18n-aria="footprint.fgAria">
+                <img src="./assets/footprint-foreground.png" alt="DFWOptimizer au premier plan : 120,6 Mo RAM et 0,1 % CPU" width="640" height="400" loading="lazy" />
+                <span class="lightbox-hint" aria-hidden="true" data-i18n="ui.zoomHint">Agrandir</span>
+              </button>
+              <figcaption class="proof-caption">
+                <strong data-i18n="footprint.proofFgTitle">Fenêtre ouverte (maximum)</strong>
+                <span data-i18n="footprint.proofFgMeta">120,6 Mo RAM · 0,1 % CPU · 243 ctx/s · 0 enfant</span>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Opti Assistant -->
+    <section class="section section--alt" id="opti">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-eyebrow" data-i18n="opti.eyebrow">Assistant intégré &amp; Configurateur Auto</span>
+          <h2 class="section-title" data-i18n="opti.title">Opti configure tout pour vous</h2>
+          <p class="section-desc" data-i18n="opti.desc">Au premier lancement, Opti scanne votre PC et règle tout en 30 secondes. Il met en pause les applications gourmandes tout en protégeant vos outils de jeu favoris.</p>
+        </div>
+
+        <div class="opti-grid">
+          <div class="card opti-stage reveal">
+            <div class="opti-avatar-wrap">
+              <img id="opti-avatar-img" class="opti-avatar-img" src="./assets/opti-happy.svg" alt="Avatar de l’assistant Opti" width="160" height="160" />
+            </div>
+            <blockquote class="opti-speech" id="opti-speech-text" data-i18n="opti.speechHappy">Salut ! Je configure ton PC en 30 secondes pour tes jeux, sans jamais fermer Discord, Spotify ni tes trackers.</blockquote>
+
+            <div class="opti-controls">
+              <div class="opti-moods" role="group" aria-label="Changer l’humeur d’Opti" data-i18n-aria="opti.moodsAria">
+                <button type="button" class="btn-pill mood-btn is-active" data-opti-mood="happy" aria-pressed="true">
+                  <span data-i18n="opti.moodHappy">Accueil</span>
+                  <span class="mood-progress" aria-hidden="true"></span>
+                </button>
+                <button type="button" class="btn-pill mood-btn" data-opti-mood="scanning" aria-pressed="false">
+                  <span data-i18n="opti.moodScanning">Scan</span>
+                  <span class="mood-progress" aria-hidden="true"></span>
+                </button>
+                <button type="button" class="btn-pill mood-btn" data-opti-mood="gaming" aria-pressed="false">
+                  <span data-i18n="opti.moodGaming">En jeu</span>
+                  <span class="mood-progress" aria-hidden="true"></span>
+                </button>
+                <button type="button" class="btn-pill mood-btn" data-opti-mood="proud" aria-pressed="false">
+                  <span data-i18n="opti.moodProud">Restauré</span>
+                  <span class="mood-progress" aria-hidden="true"></span>
+                </button>
+              </div>
+              <button type="button" class="btn-pill autoplay-btn" id="btn-opti-autoplay" aria-pressed="true" data-i18n="ui.pause" data-i18n-aria="opti.autoplayAria">Pause</button>
+            </div>
+          </div>
+
+          <div class="card opti-simulator reveal">
+            <div class="opti-sim-head">
+              <h3 class="card-title" data-i18n="opti.simTitle">Simulateur de pause intelligente</h3>
+              <p class="card-desc" data-i18n="opti.simDesc">Cochez les applications que vous gardez ouvertes et voyez immédiatement la mémoire libérée.</p>
+            </div>
+
+            <div class="opti-sim-group">
+              <span class="group-label" data-i18n="opti.simPauseLabel">Applications à mettre en pause</span>
+              <div class="chip-grid" id="opti-sim-apps">
+                <button type="button" class="app-chip" data-app-id="wallpaper" data-ram="639" data-vram="981" aria-pressed="true">
+                  <span class="app-chip-name">Wallpaper Engine</span>
+                  <span class="app-chip-meta">639 Mo RAM · 981 Mo VRAM</span>
+                </button>
+                <button type="button" class="app-chip" data-app-id="browsers" data-ram="480" data-vram="180" aria-pressed="true">
+                  <span class="app-chip-name" data-i18n="opti.appBrowsers">Navigateurs</span>
+                  <span class="app-chip-meta">480 Mo RAM · 180 Mo VRAM</span>
+                </button>
+                <button type="button" class="app-chip" data-app-id="ide" data-ram="282" data-vram="112" aria-pressed="true">
+                  <span class="app-chip-name">IDE &amp; WebView2</span>
+                  <span class="app-chip-meta">282 Mo RAM · 112 Mo VRAM</span>
+                </button>
+                <button type="button" class="app-chip" data-app-id="widgets" data-ram="110" data-vram="45" aria-pressed="true">
+                  <span class="app-chip-name" data-i18n="opti.appWidgets">Widgets Windows 11</span>
+                  <span class="app-chip-meta">110 Mo RAM · 45 Mo VRAM</span>
+                </button>
+                <button type="button" class="app-chip" data-app-id="onedrive" data-ram="145" data-vram="0" aria-pressed="true">
+                  <span class="app-chip-name" data-i18n="opti.appOnedrive">OneDrive &amp; Updaters</span>
+                  <span class="app-chip-meta">145 Mo RAM · 0 Mo VRAM</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="opti-sim-group">
+              <span class="group-label" data-i18n="opti.simProtectedLabel">Compagnons protégés (jamais fermés par Opti)</span>
+              <div class="chip-grid" id="opti-sim-protected">
+                <span class="protected-chip">Discord</span>
+                <span class="protected-chip">Spotify</span>
+                <span class="protected-chip">Blitz.gg</span>
+                <span class="protected-chip">Overwolf</span>
+                <span class="protected-chip">Valorant Tracker</span>
+                <span class="protected-chip">Medal.tv</span>
+              </div>
+            </div>
+
+            <div class="opti-sim-summary">
+              <div class="summary-stat">
+                <span class="summary-label" data-i18n="opti.totalRam">RAM estimée libérée</span>
+                <strong class="summary-value" id="opti-sim-ram-total">1 656 Mo</strong>
+              </div>
+              <div class="summary-stat">
+                <span class="summary-label" data-i18n="opti.totalVram">VRAM estimée libérée</span>
+                <strong class="summary-value" id="opti-sim-vram-total">1 318 Mo</strong>
+              </div>
+              <div class="summary-stat">
+                <span class="summary-label" data-i18n="opti.totalCount">Applis sélectionnées</span>
+                <strong class="summary-value" id="opti-sim-count">5</strong>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6 Modules Bento Grid -->
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-eyebrow" data-i18n="features.eyebrow">Tout dans une seule app</span>
+          <h2 class="section-title" data-i18n="features.title">6 outils essentiels, zéro surcharge</h2>
+          <p class="section-desc" data-i18n="features.desc">DFWOptimizer réunit les fonctions essentielles de quatre outils distincts dans une seule application native sans publicité.</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-card bento-card--wide reveal">
+            <div class="bento-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /><polyline points="9 22 9 12 15 12 15 22" /></svg>
+            </div>
+            <h3 class="bento-title" data-i18n="features.m1Title">Accueil &amp; assistant Opti</h3>
+            <p class="bento-desc" data-i18n="features.m1Desc">Deux actions directes : « Activer le mode jeu » pour tout préparer ou « Optimiser sans fermer d’app » pour purger RAM, réseau et disque sans toucher à vos fenêtres. Inclut la télémétrie en direct et l’historique de vos gains cumulés.</p>
+            <div class="bento-tags">
+              <span class="badge">Ctrl+Shift+M</span>
+              <span class="badge" data-i18n="features.m1Tag">Configurateur 30 s</span>
+            </div>
+          </article>
+
+          <article class="bento-card reveal">
+            <div class="bento-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2" /><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01" /></svg>
+            </div>
+            <h3 class="bento-title" data-i18n="features.m2Title">Mes Jeux</h3>
+            <p class="bento-desc" data-i18n="features.m2Desc">Détecte automatiquement vos jeux Steam, Riot, Epic, Xbox et plein écran Direct3D. Définissez des exceptions propres à chaque jeu (ex. garder Blitz sur League of Legends).</p>
+          </article>
+
+          <article class="bento-card reveal">
+            <div class="bento-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" /><rect x="14" y="3" width="7" height="7" /><rect x="14" y="14" width="7" height="7" /><rect x="3" y="14" width="7" height="7" /></svg>
+            </div>
+            <h3 class="bento-title" data-i18n="features.m3Title">Applications</h3>
+            <p class="bento-desc" data-i18n="features.m3Desc">Affiche en langage clair ce qui consomme RAM, CPU et VRAM. Choisissez librement ce qui se met en pause et ce qui reste protégé dans votre whitelist.</p>
+          </article>
+
+          <article class="bento-card bento-card--wide reveal">
+            <div class="bento-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" /></svg>
+            </div>
+            <h3 class="bento-title" data-i18n="features.m4Title">Nettoyage RAM &amp; Disque</h3>
+            <p class="bento-desc" data-i18n="features.m4Desc">Purge 8 zones mémoire Windows (Standby List, Working Set, cache système) avec mode anti-saccades automatique sous 20 % libre. Nettoyeur disque basé sur 4 139 règles (Winapp2 + Winsys) et 5 niveaux de prudence, sans toucher aux mots de passe ni aux shaders GPU par défaut.</p>
+            <div class="bento-tags">
+              <span class="badge" data-i18n="features.m4Tag1">8 zones API Windows</span>
+              <span class="badge" data-i18n="features.m4Tag2">4 139 règles · 7,25 s</span>
+            </div>
+          </article>
+
+          <article class="bento-card reveal">
+            <div class="bento-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" /></svg>
+            </div>
+            <h3 class="bento-title" data-i18n="features.m5Title">Système, Réseau &amp; Ping</h3>
+            <p class="bento-desc" data-i18n="features.m5Desc">Services Windows mis en pause temporairement sans modifier leur démarrage. Diagnostic réseau complet en 0,93 s (ping, DNS, MTU, serveurs de jeu) et optimisations réversibles (Nagle, MMCSS, QoS DSCP 46, Split Route).</p>
+          </article>
+
+          <article class="bento-card reveal">
+            <div class="bento-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
+            </div>
+            <h3 class="bento-title" data-i18n="features.m6Title">Paramètres &amp; Mises à jour</h3>
+            <p class="bento-desc" data-i18n="features.m6Desc">FR/EN, thème sombre ou clair, démarrage auto discret, relance d’Opti et mises à jour intégrées vérifiées en SHA-256 pure-Rust depuis GitHub Releases.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Why DFWOptimizer & Replaced Apps -->
+    <section class="section section--alt" id="why-dfw">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-eyebrow" data-i18n="why.eyebrow">Pourquoi DFWOptimizer</span>
+          <h2 class="section-title" data-i18n="why.title">Une seule app légère à la place de quatre</h2>
+          <p class="section-desc" data-i18n="why.desc">Sélectionnez les utilitaires que vous utilisez déjà pour voir ce que DFWOptimizer remplace au quotidien, sans publicité ni surcouche lourde.</p>
+        </div>
+
+        <div class="replace-grid reveal" role="group" aria-label="Calculateur d’applications remplacées" data-i18n-aria="why.replaceAria">
+          <button type="button" class="replace-card" data-replace-id="booster" aria-pressed="true">
+            <div class="replace-card-head">
+              <span class="replace-card-tools">Razer Cortex / Game Boosters</span>
+              <span class="replace-check" aria-hidden="true">✓</span>
+            </div>
+            <strong class="replace-card-module" data-i18n="why.repBoosterTitle">Mode Jeu automatique</strong>
+            <span class="replace-card-benefit" data-i18n="why.repBoosterDesc">Met en pause vos applis lourdes dès le lancement du jeu et restaure tout à la fermeture.</span>
+          </button>
+
+          <button type="button" class="replace-card" data-replace-id="ram" aria-pressed="true">
+            <div class="replace-card-head">
+              <span class="replace-card-tools">WinMemoryCleaner / ISLC</span>
+              <span class="replace-check" aria-hidden="true">✓</span>
+            </div>
+            <strong class="replace-card-module" data-i18n="why.repRamTitle">Nettoyage RAM natif</strong>
+            <span class="replace-card-benefit" data-i18n="why.repRamDesc">Purge 8 zones mémoire Windows et évite les saccades sous 20 % de RAM libre.</span>
+          </button>
+
+          <button type="button" class="replace-card" data-replace-id="disk" aria-pressed="true">
+            <div class="replace-card-head">
+              <span class="replace-card-tools">CCleaner / FluentCleaner / BleachBit</span>
+              <span class="replace-check" aria-hidden="true">✓</span>
+            </div>
+            <strong class="replace-card-module" data-i18n="why.repDiskTitle">Nettoyage disque sûr</strong>
+            <span class="replace-card-benefit" data-i18n="why.repDiskDesc">4 139 règles communautaires avec 5 niveaux de prudence et explications claires.</span>
+          </button>
+
+          <button type="button" class="replace-card" data-replace-id="network" aria-pressed="true">
+            <div class="replace-card-head">
+              <span class="replace-card-tools">TCP Optimizer / DNS Jumper / AetherRoute</span>
+              <span class="replace-check" aria-hidden="true">✓</span>
+            </div>
+            <strong class="replace-card-module" data-i18n="why.repNetTitle">Diagnostic Réseau &amp; Ping</strong>
+            <span class="replace-card-benefit" data-i18n="why.repNetDesc">Analyse ping, DNS, MTU et serveurs de jeu en 0,93 s avec réglages réversibles.</span>
+          </button>
+        </div>
+
+        <div class="card replace-summary reveal" role="status" aria-live="polite">
+          <div class="replace-summary-main">
+            <strong class="replace-summary-count" id="replace-summary-count" data-i18n="why.summaryDefault">4 logiciels remplacés → 1 seule app · 2,7 Mo en jeu</strong>
+          </div>
+          <div class="replace-summary-badges" id="replace-summary-badges">
+            <span class="badge badge--accent" data-i18n="why.tagBooster">Mode Jeu</span>
+            <span class="badge badge--accent" data-i18n="why.tagRam">RAM 8 zones</span>
+            <span class="badge badge--accent" data-i18n="why.tagDisk">Disque 4 139 règles</span>
+            <span class="badge badge--accent" data-i18n="why.tagNetwork">Réseau 0,93 s</span>
+          </div>
+        </div>
+
+        <div class="compare-block reveal">
+          <div class="compare-head">
+            <h3 class="card-title" data-i18n="why.compareTitle">Comparaison rapide</h3>
+            <div class="compare-filters" role="group" aria-label="Filtrer les critères de comparaison" data-i18n-aria="why.filterAria">
+              <button type="button" class="btn-pill compare-filter-btn" data-compare-filter="all" aria-pressed="true" data-i18n="why.filterAll">Tous</button>
+              <button type="button" class="btn-pill compare-filter-btn" data-compare-filter="light" aria-pressed="false" data-i18n="why.filterLight">Légèreté</button>
+              <button type="button" class="btn-pill compare-filter-btn" data-compare-filter="safety" aria-pressed="false" data-i18n="why.filterSafety">Sécurité</button>
+              <button type="button" class="btn-pill compare-filter-btn" data-compare-filter="comfort" aria-pressed="false" data-i18n="why.filterComfort">Confort</button>
+            </div>
+          </div>
+
+          <div class="compare-table-wrap">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th scope="col" data-i18n="why.colCriteria">Critère</th>
+                  <th scope="col" class="is-dfw">DFWOptimizer</th>
+                  <th scope="col" data-i18n="why.colBoosters">Optimiseurs gaming classiques</th>
+                  <th scope="col" data-i18n="why.colCleaners">Nettoyeurs classiques / Electron</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-compare-cat="light">
+                  <th scope="row" data-i18n="why.rowFootprint">Empreinte en jeu</th>
+                  <td class="is-dfw" data-i18n="why.dfwFootprint">2,7 Mo RAM · 0 Mo VRAM</td>
+                  <td data-i18n="why.boostersFootprint">Souvent nettement supérieure</td>
+                  <td data-i18n="why.cleanersFootprint">Souvent nettement supérieure</td>
+                </tr>
+                <tr data-compare-cat="comfort">
+                  <th scope="row" data-i18n="why.rowAds">Publicités &amp; offres Pro</th>
+                  <td class="is-dfw" data-i18n="why.dfwAds">Aucune</td>
+                  <td data-i18n="why.boostersAds">Fréquentes</td>
+                  <td data-i18n="why.cleanersAds">Fréquentes</td>
+                </tr>
+                <tr data-compare-cat="safety">
+                  <th scope="row" data-i18n="why.rowTelemetry">Télémétrie</th>
+                  <td class="is-dfw" data-i18n="why.dfwTelemetry">Aucune, 100 % local</td>
+                  <td data-i18n="why.boostersTelemetry">Compte souvent requis</td>
+                  <td data-i18n="why.cleanersTelemetry">Variable selon l’éditeur</td>
+                </tr>
+                <tr data-compare-cat="safety">
+                  <th scope="row" data-i18n="why.rowAnticheat">Respect anti-cheat</th>
+                  <td class="is-dfw" data-i18n="why.dfwAnticheat">100 % passif</td>
+                  <td data-i18n="why.boostersAnticheat">Variable</td>
+                  <td data-i18n="why.cleanersAnticheat">Non pensé pour le jeu</td>
+                </tr>
+                <tr data-compare-cat="comfort">
+                  <th scope="row" data-i18n="why.rowRestore">Restauration après crash</th>
+                  <td class="is-dfw" data-i18n="why.dfwRestore">Automatique (state.json)</td>
+                  <td data-i18n="why.boostersRestore">Variable</td>
+                  <td data-i18n="why.cleanersRestore">Absente</td>
+                </tr>
+                <tr data-compare-cat="safety">
+                  <th scope="row" data-i18n="why.rowDisk">Nettoyage disque par défaut</th>
+                  <td class="is-dfw" data-i18n="why.dfwDisk">Strictement sûr</td>
+                  <td data-i18n="why.boostersDisk">Opaque</td>
+                  <td data-i18n="why.cleanersDisk">Parfois agressif</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5-Step Lifecycle -->
+    <section class="section" id="how-it-works">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-eyebrow" data-i18n="how.eyebrow">Cycle automatique et réversible</span>
+          <h2 class="section-title" data-i18n="how.title">Comment ça marche en 5 étapes</h2>
+          <p class="section-desc" data-i18n="how.desc">Aucun réglage complexe après l’installation : tout s’exécute automatiquement, puis revient à l’état exact d’origine — même après un redémarrage brutal.</p>
+        </div>
+
+        <div class="timeline-controls reveal">
+          <button type="button" class="btn-pill autoplay-btn" id="btn-timeline-autoplay" aria-pressed="true" data-i18n="ui.pause" data-i18n-aria="how.autoplayAria">Pause</button>
+        </div>
+
+        <div class="timeline reveal" role="tablist" aria-label="Étapes du cycle automatique" data-i18n-aria="how.tablistAria">
+          <button type="button" class="step-btn is-active" data-step-index="0" aria-pressed="true">
+            <span class="step-num">01</span>
+            <span class="step-label" data-i18n="how.step0Label">Veille discrète</span>
+            <span class="step-progress" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="step-btn" data-step-index="1" aria-pressed="false">
+            <span class="step-num">02</span>
+            <span class="step-label" data-i18n="how.step1Label">Détection du jeu</span>
+            <span class="step-progress" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="step-btn" data-step-index="2" aria-pressed="false">
+            <span class="step-num">03</span>
+            <span class="step-label" data-i18n="how.step2Label">Photo state.json</span>
+            <span class="step-progress" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="step-btn" data-step-index="3" aria-pressed="false">
+            <span class="step-num">04</span>
+            <span class="step-label" data-i18n="how.step3Label">Session optimisée</span>
+            <span class="step-progress" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="step-btn" data-step-index="4" aria-pressed="false">
+            <span class="step-num">05</span>
+            <span class="step-label" data-i18n="how.step4Label">Restauration auto</span>
+            <span class="step-progress" aria-hidden="true"></span>
+          </button>
+        </div>
+
+        <div class="card step-detail reveal" role="region" aria-live="polite">
+          <div class="step-detail-head">
+            <h3 class="step-detail-title" id="step-detail-title" data-i18n="how.step0Title">01 · Veille silencieuse dans les icônes cachées</h3>
+            <span class="badge badge--mono" id="step-detail-badge" data-i18n="how.step0Badge">2,7 Mo RAM · 0,1 % CPU</span>
+          </div>
+          <p class="step-detail-body" id="step-detail-body" data-i18n="how.step0Body">Lorsque vous fermez la fenêtre (×), DFWOptimizer détruit son moteur graphique et reste en veille dans la zone de notification Windows. Zéro VRAM utilisée, zéro pop-up, prêt à réagir dès le lancement d’un jeu.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Real Benchmark -->
+    <section class="section section--alt" id="benchmark">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-eyebrow" data-i18n="bench.eyebrow">Benchmarks</span>
+          <h2 class="section-title" data-i18n="bench.title">Performances en conditions réelles</h2>
+          <p class="section-desc" data-i18n="bench.desc">Machine de test : AMD Ryzen 5 5500 (6 cœurs / 12 threads) · NVIDIA GeForce RTX 4060 · 16 Go RAM (16 276 Mo) · Windows 11 Pro 26H1.</p>
+        </div>
+
+        <div class="kpi-strip reveal">
+          <div class="kpi-card">
+            <span class="kpi-value">10,13 Go</span>
+            <span class="kpi-label" data-i18n="bench.kpiDisk">Disque nettoyé</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-value">41,1 Go</span>
+            <span class="kpi-label" data-i18n="bench.kpiRam">RAM libérée</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-value">387</span>
+            <span class="kpi-label" data-i18n="bench.kpiApps">Applis mises en pause</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-value">0,93 s</span>
+            <span class="kpi-label" data-i18n="bench.kpiNet">Diagnostic réseau (100/100)</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-value">7,25 s</span>
+            <span class="kpi-label" data-i18n="bench.kpiScan">Scan disque (4 139 règles)</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-value">4,2 ms</span>
+            <span class="kpi-label" data-i18n="bench.kpiPing">Ping Ethernet mesuré</span>
+          </div>
+        </div>
+
+        <div class="bench-grid">
+          <div class="card reveal">
+            <h3 class="card-title" data-i18n="bench.sessionsTitle">RAM libérée par session</h3>
+            <p class="card-desc" data-i18n="bench.sessionsDesc">Relevés enregistrés sur de vraies parties.</p>
+
+            <div class="session-tabs" role="group" aria-label="Choisir une session de jeu" data-i18n-aria="bench.sessionsTabsAria">
+              <button type="button" class="btn-pill session-tab" data-session-index="0" aria-pressed="true" data-i18n="bench.tab0">VALORANT · Multi-apps</button>
+              <button type="button" class="btn-pill session-tab" data-session-index="1" aria-pressed="false" data-i18n="bench.tab1">VALORANT · 37 min</button>
+              <button type="button" class="btn-pill session-tab" data-session-index="2" aria-pressed="false" data-i18n="bench.tab2">League of Legends</button>
+            </div>
+
+            <div class="session-focus" aria-live="polite">
+              <div class="session-focus-item">
+                <span class="session-focus-label" data-i18n="bench.focusRam">RAM libérée</span>
+                <strong class="mono session-focus-val" id="session-focus-ram">+1 434 Mo</strong>
+              </div>
+              <div class="session-focus-item">
+                <span class="session-focus-label" data-i18n="bench.focusProcs">Processus fermés</span>
+                <strong class="mono session-focus-val" id="session-focus-procs">114</strong>
+              </div>
+              <div class="session-focus-item">
+                <span class="session-focus-label" data-i18n="bench.focusServices">Services en pause</span>
+                <strong class="mono session-focus-val" id="session-focus-services">31</strong>
+              </div>
+              <div class="session-focus-item">
+                <span class="session-focus-label" data-i18n="bench.focusRelaunch">Applis relancées</span>
+                <strong class="mono session-focus-val" id="session-focus-relaunch">8</strong>
+              </div>
+              <div class="session-focus-item">
+                <span class="session-focus-label" data-i18n="bench.focusStatus">Restauration</span>
+                <strong class="mono session-focus-val" id="session-focus-status" data-i18n="bench.focusStatus0">1 échec</strong>
+              </div>
+            </div>
+
+            <div class="bench-list">
+              <div class="bench-row">
+                <div class="bench-row-head">
+                  <strong>VALORANT <span class="muted" data-i18n="bench.s1Sub">(pic multi-apps)</span></strong>
+                  <span class="mono bench-val">+1 434 Mo</span>
+                </div>
+                <div class="bench-bar-track" aria-hidden="true">
+                  <div class="bench-bar-fill" data-fill-pct="100"></div>
+                </div>
+                <p class="bench-row-meta" data-i18n="bench.s1Meta">114 processus fermés · 31 services · 8 applis relancées · 1 échec</p>
+              </div>
+
+              <div class="bench-row">
+                <div class="bench-row-head">
+                  <strong>VALORANT <span class="muted" data-i18n="bench.s2Sub">(37 min)</span></strong>
+                  <span class="mono bench-val">+1 008 Mo</span>
+                </div>
+                <div class="bench-bar-track" aria-hidden="true">
+                  <div class="bench-bar-fill" data-fill-pct="70"></div>
+                </div>
+                <p class="bench-row-meta" data-i18n="bench.s2Meta">54 processus fermés · 33 services · 5 applis relancées · 0 échec</p>
+              </div>
+
+              <div class="bench-row">
+                <div class="bench-row-head">
+                  <strong>League of Legends</strong>
+                  <span class="mono bench-val">+870 Mo</span>
+                </div>
+                <div class="bench-bar-track" aria-hidden="true">
+                  <div class="bench-bar-fill" data-fill-pct="61"></div>
+                </div>
+                <p class="bench-row-meta" data-i18n="bench.s3Meta">103 processus fermés · 33 services · 10 applis relancées · 1 échec</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="card reveal">
+            <h3 class="card-title" data-i18n="bench.analyzeTitle">Ce qui tourne en fond avant de jouer</h3>
+            <p class="card-desc" data-i18n="bench.analyzeDesc">Applications détectées en arrière-plan sur la machine de test.</p>
+
+            <div class="bench-list">
+              <div class="bench-row">
+                <div class="bench-row-head">
+                  <strong>Wallpaper Engine</strong>
+                  <span class="mono bench-val">639 Mo RAM · 981 Mo VRAM · 32 % GPU</span>
+                </div>
+                <div class="bench-bar-track" aria-hidden="true">
+                  <div class="bench-bar-fill" data-fill-pct="100"></div>
+                </div>
+                <p class="bench-row-meta" data-i18n="bench.a1Action">Action : mis en pause puis relancé après le jeu</p>
+              </div>
+
+              <div class="bench-row">
+                <div class="bench-row-head">
+                  <strong>IDE &amp; WebView2</strong>
+                  <span class="mono bench-val">282 Mo RAM · 112 Mo VRAM</span>
+                </div>
+                <div class="bench-bar-track" aria-hidden="true">
+                  <div class="bench-bar-fill" data-fill-pct="44"></div>
+                </div>
+                <p class="bench-row-meta" data-i18n="bench.a2Action">Action : mis en pause (WebView2 géré à la demande)</p>
+              </div>
+
+              <div class="bench-row">
+                <div class="bench-row-head">
+                  <strong>Cloudflare WARP &amp; NordSec</strong>
+                  <span class="mono bench-val">182 Mo RAM · 94 Mo VRAM</span>
+                </div>
+                <div class="bench-bar-track" aria-hidden="true">
+                  <div class="bench-bar-fill" data-fill-pct="28"></div>
+                </div>
+                <p class="bench-row-meta" data-i18n="bench.a3Action">Action : configurable selon vos besoins</p>
+              </div>
+
+              <div class="bench-row">
+                <div class="bench-row-head">
+                  <strong>Medal.tv + Encoder</strong>
+                  <span class="mono bench-val">107 Mo RAM · 149 Mo VRAM</span>
+                </div>
+                <div class="bench-bar-track" aria-hidden="true">
+                  <div class="bench-bar-fill bench-bar-fill--protected" data-fill-pct="17"></div>
+                </div>
+                <p class="bench-row-meta bench-meta--protected" data-i18n="bench.aProtected">Protégé — reste ouvert en jeu</p>
+              </div>
+
+              <div class="bench-row">
+                <div class="bench-row-head">
+                  <strong>Logitech G HUB &amp; Overwolf</strong>
+                  <span class="mono bench-val">85 / 70 Mo RAM</span>
+                </div>
+                <div class="bench-bar-track" aria-hidden="true">
+                  <div class="bench-bar-fill bench-bar-fill--protected" data-fill-pct="13"></div>
+                </div>
+                <p class="bench-row-meta bench-meta--protected" data-i18n="bench.aProtected">Protégé — reste ouvert en jeu</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <aside class="notice-box reveal" role="note">
+          <strong data-i18n="bench.disclaimerTitle">Note :</strong>
+          <span data-i18n="bench.disclaimerBody">le gain en jeu dépend de votre matériel, du jeu lancé et des applications ouvertes avant la partie.</span>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Download Center -->
+    <section class="section" id="download">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-eyebrow" data-i18n="dl.eyebrow">Gratuit · Open source · Zéro publicité</span>
+          <h2 class="section-title" data-i18n="dl.title">Centre de téléchargement</h2>
+          <p class="section-desc" data-i18n="dl.desc">Téléchargez directement la dernière version officielle depuis GitHub Releases. Les liens fonctionnent en téléchargement direct et la somme SHA-256 est vérifiable.</p>
+        </div>
+
+        <div class="release-meta-bar reveal">
+          <div class="release-meta-item">
+            <span class="meta-label" data-i18n="dl.versionLabel">Version</span>
+            <strong class="mono" id="release-version">v0.1.0</strong>
+          </div>
+          <div class="release-meta-item">
+            <span class="meta-label" data-i18n="dl.dateLabel">Publication</span>
+            <strong id="release-date">—</strong>
+          </div>
+          <div class="release-meta-item">
+            <span class="meta-label" data-i18n="dl.downloadsLabel">Téléchargements</span>
+            <strong class="mono" id="release-downloads-total">—</strong>
+          </div>
+          <a class="release-notes-link" id="release-notes-link" href="https://github.com/DualsFWShield/DFWOptimiser/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="dl.notesLink">Voir les notes de version →</a>
+        </div>
+
+        <div class="download-grid">
+          <article class="card dl-card dl-card--featured reveal">
+            <div class="dl-card-head">
+              <span class="badge badge--accent" data-i18n="dl.recommended">Recommandé</span>
+              <span class="mono dl-size" id="dl-setup-size">setup.exe</span>
+            </div>
+            <h3 class="dl-title" data-i18n="dl.setupTitle">Installateur Windows 11</h3>
+            <p class="dl-file mono">DFWOptimizer-setup.exe</p>
+            <p class="dl-desc" data-i18n="dl.setupDesc">Configure automatiquement le lancement discret au démarrage sans fenêtre UAC à chaque allumage. Opti vous guide ensuite en 30 secondes.</p>
+            <a class="btn btn--primary dl-btn" id="dl-setup-link" href="https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/DFWOptimizer-setup.exe" download data-i18n="dl.setupBtn">Télécharger l’installateur</a>
+          </article>
+
+          <article class="card dl-card reveal">
+            <div class="dl-card-head">
+              <span class="badge" data-i18n="dl.portableBadge">Portable</span>
+              <span class="mono dl-size" id="dl-gui-size">7,71 Mio</span>
+            </div>
+            <h3 class="dl-title" data-i18n="dl.guiTitle">Application graphique seule</h3>
+            <p class="dl-file mono">DFWOptimizer.exe</p>
+            <p class="dl-desc" data-i18n="dl.guiDesc">Binaire natif autonome avec interface graphique et icône dans la zone de notification, sans installation requise.</p>
+            <a class="btn btn--outline dl-btn" id="dl-gui-link" href="https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/DFWOptimizer.exe" download data-i18n="dl.guiBtn">Télécharger la GUI</a>
+          </article>
+
+          <article class="card dl-card reveal">
+            <div class="dl-card-head">
+              <span class="badge" data-i18n="dl.cliBadge">Scriptable</span>
+              <span class="mono dl-size" id="dl-cli-size">1,34 Mio</span>
+            </div>
+            <h3 class="dl-title" data-i18n="dl.cliTitle">Ligne de commande (CLI)</h3>
+            <p class="dl-file mono">DFWOptimizer-cli.exe</p>
+            <p class="dl-desc" data-i18n="dl.cliDesc">Idéal pour automatiser les diagnostics (--analyze, --net-analyze, --scan-disk) et la purge mémoire depuis PowerShell.</p>
+            <a class="btn btn--outline dl-btn" id="dl-cli-link" href="https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/DFWOptimizer-cli.exe" download data-i18n="dl.cliBtn">Télécharger la CLI</a>
+          </article>
+        </div>
+
+        <div class="card sha-box reveal">
+          <div class="sha-head">
+            <div>
+              <h3 class="card-title" data-i18n="dl.shaTitle">Vérification d’intégrité SHA-256</h3>
+              <p class="card-desc" data-i18n="dl.shaDesc">Comparez l’empreinte du fichier téléchargé avec le fichier officiel SHA256SUMS.txt.</p>
+            </div>
+            <div class="sha-actions">
+              <a class="btn btn--ghost btn--sm" href="https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/SHA256SUMS.txt" download data-i18n="dl.shaDownload">SHA256SUMS.txt</a>
+              <button type="button" class="btn btn--outline btn--sm" id="btn-copy-sha-cmd" data-i18n="dl.shaCopy">Copier la commande PowerShell</button>
+              <span class="sha-feedback" id="sha-copy-feedback" role="status" aria-live="polite"></span>
+            </div>
+          </div>
+          <pre class="sha-pre"><code id="sha256-content">Get-FileHash -Algorithm SHA256 .\DFWOptimizer-setup.exe</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Security & FAQ -->
+    <section class="section section--alt" id="faq">
+      <div class="container faq-container">
+        <div class="section-head reveal">
+          <span class="section-eyebrow" data-i18n="faq.eyebrow">Sécurité &amp; réponses claires</span>
+          <h2 class="section-title" data-i18n="faq.title">Questions fréquentes</h2>
+          <p class="section-desc" data-i18n="faq.desc">Tout ce qu’il faut savoir avant d’installer DFWOptimizer sur votre PC de jeu.</p>
+        </div>
+
+        <div class="faq-list reveal">
+          <details class="faq-item" name="dfw-faq" open>
+            <summary class="faq-question" data-i18n="faq.q1">Est-ce sans risque pour les anti-cheats (Vanguard, EAC, BattlEye) ?</summary>
+            <p class="faq-answer" data-i18n="faq.a1">Oui. DFWOptimizer est 100 % passif : il lit uniquement les informations publiques de Windows (aucun OpenProcess, aucune injection, aucune modification de fichier de jeu) et ne touche ni à Vanguard, ni à EasyAntiCheat, ni à BattlEye.</p>
+          </details>
+
+          <details class="faq-item" name="dfw-faq">
+            <summary class="faq-question" data-i18n="faq.q2">Est-ce que Discord, Spotify ou mes overlays vont être fermés ?</summary>
+            <p class="faq-answer" data-i18n="faq.a2">Non. Le configurateur automatique d’Opti exclut d’office Discord, Spotify, Blitz.gg, Overwolf, Valorant Tracker, Medal.tv, OBS et vos outils de périphériques. Vous pouvez ajuster la liste à tout moment.</p>
+          </details>
+
+          <details class="faq-item" name="dfw-faq">
+            <summary class="faq-question" data-i18n="faq.q3">Que se passe-t-il si mon PC plante pendant une partie ?</summary>
+            <p class="faq-answer" data-i18n="faq.a3">Avant toute modification, DFWOptimizer enregistre un point de restauration dans state.json. Même après une coupure de courant ou un redémarrage brutal, vos services et votre plan d’alimentation sont remis en place automatiquement au lancement suivant.</p>
+          </details>
+
+          <details class="faq-item" name="dfw-faq">
+            <summary class="faq-question" data-i18n="faq.q4">Le nettoyeur disque peut-il supprimer mes mots de passe ou mes téléchargements ?</summary>
+            <p class="faq-answer" data-i18n="faq.a4">Non. Par défaut, le mode sûr ne coche ni vos mots de passe, ni vos cookies, ni la Corbeille, ni vos téléchargements, ni vos caches de shaders GPU.</p>
+          </details>
+
+          <details class="faq-item" name="dfw-faq">
+            <summary class="faq-question" data-i18n="faq.q5">L’application collecte-t-elle des données personnelles ou affiche-t-elle de la pub ?</summary>
+            <p class="faq-answer" data-i18n="faq.a5">Aucune publicité, aucun compte obligatoire et zéro télémétrie. Le seul appel réseau optionnel sert à vérifier les mises à jour sur GitHub Releases avec contrôle SHA-256 pure-Rust.</p>
+          </details>
+
+          <details class="faq-item" name="dfw-faq">
+            <summary class="faq-question" data-i18n="faq.q6">Windows peut-il empêcher DFWOptimizer de fermer des composants critiques ?</summary>
+            <p class="faq-answer" data-i18n="faq.a6">Une liste de blocage interne impossible à contourner protège Windows, l’antivirus Defender, les pilotes graphiques (NVIDIA, AMD, Intel) et DFWOptimizer lui-même.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="site-footer" role="contentinfo">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <div class="brand">
+          <img class="brand-logo" src="./assets/DFWOptimizer.svg" alt="Logo DFWOptimizer" width="28" height="28" />
+          <span class="brand-name">DFWOptimizer</span>
+        </div>
+        <p class="footer-tagline" data-i18n="footer.tagline">100 % Rust natif (iced 0.14 + wgpu DX12). Gratuit, local, sans publicité et respectueux des anti-cheats.</p>
+      </div>
+
+      <div class="footer-col">
+        <h3 class="footer-heading" data-i18n="footer.linksTitle">Liens</h3>
+        <ul class="footer-links">
+          <li><a href="https://github.com/DualsFWShield/DFWOptimiser" target="_blank" rel="noopener noreferrer" data-i18n="footer.repo">Dépôt GitHub</a></li>
+          <li><a href="https://github.com/DualsFWShield/DFWOptimiser/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="footer.releases">Dernière release</a></li>
+          <li><a href="https://github.com/DualsFWShield/DFWOptimiser/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer.issues">Signaler un bug</a></li>
+          <li><a href="https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/SHA256SUMS.txt" download>SHA256SUMS.txt</a></li>
+        </ul>
+      </div>
+
+      <div class="footer-col footer-col--wide">
+        <h3 class="footer-heading" data-i18n="footer.creditsTitle">Remerciements open source</h3>
+        <p class="footer-credits" data-i18n="footer.creditsBody">Écrit en Rust avec iced 0.14. Inspiré par WinMemoryCleaner (Igor Mundstein), FluentCleaner (builtbybel), AetherRoute (Lakshay-exec) et NGXSMK GameNet Optimizer (réécrits en Rust). Règles de nettoyage disque issues de Winapp2.ini sous licence CC-BY-SA-4.0.</p>
+        <div class="footer-credit-links">
+          <a href="https://github.com/iced-rs/iced" target="_blank" rel="noopener noreferrer">iced 0.14</a>
+          <a href="https://github.com/IgorMundstein/WinMemoryCleaner" target="_blank" rel="noopener noreferrer">WinMemoryCleaner</a>
+          <a href="https://github.com/builtbybel/FluentCleaner" target="_blank" rel="noopener noreferrer">FluentCleaner</a>
+          <a href="https://github.com/Lakshay-exec/AetherRoute" target="_blank" rel="noopener noreferrer">AetherRoute</a>
+          <a href="https://github.com/NGXSMK/ngxsmk-gamenet-optimizer" target="_blank" rel="noopener noreferrer">NGXSMK</a>
+          <a href="https://github.com/MoscaDotTo/Winapp2/blob/master/License.md" target="_blank" rel="noopener noreferrer">Winapp2 (CC-BY-SA-4.0)</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="container footer-bottom">
+      <p data-i18n="footer.copy">DFWOptimizer · DualsFWShield · Windows 11 x64</p>
+    </div>
+  </footer>
+
+  <!-- Lightbox Modal -->
+  <dialog id="image-lightbox" class="lightbox" aria-modal="true" aria-labelledby="lightbox-caption">
+    <div class="lightbox-inner">
+      <button type="button" id="lightbox-close" class="lightbox-close" aria-label="Fermer l’image" data-i18n-aria="ui.closeLightbox">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+      <img id="lightbox-img" class="lightbox-img" src="" alt="" />
+      <p id="lightbox-caption" class="lightbox-caption"></p>
+    </div>
+  </dialog>
+</body>
+</html>

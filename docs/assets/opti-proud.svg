@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
+  <defs>
+    <linearGradient id="optiBodyP" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="optiGlowP" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#22C55E"/>
+    </linearGradient>
+  </defs>
+  <line x1="48" y1="12" x2="48" y2="23" stroke="#22C55E" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="48" cy="10" r="6" fill="#4ADE80"/>
+  <path d="M77 12 L79 18 L85 20 L79 22 L77 28 L75 22 L69 20 L75 18 Z" fill="#4ADE80"/>
+  <rect x="8" y="40" width="11" height="22" rx="5.5" fill="#1E293B" stroke="#38BDF8" stroke-width="2.5"/>
+  <rect x="77" y="40" width="11" height="22" rx="5.5" fill="#1E293B" stroke="#22C55E" stroke-width="2.5"/>
+  <rect x="16" y="23" width="64" height="54" rx="20" fill="url(#optiBodyP)" stroke="url(#optiGlowP)" stroke-width="3.5"/>
+  <rect x="25" y="34" width="46" height="29" rx="12" fill="#060E14" stroke="#1E3A5F" stroke-width="1.5"/>
+  <path d="M31 49 Q37 40 43 49" fill="none" stroke="#4ADE80" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M53 49 Q59 40 65 49" fill="none" stroke="#4ADE80" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M40 54.5 Q48 63 56 54.5" fill="none" stroke="#38BDF8" stroke-width="2.8" stroke-linecap="round"/>
+  <rect x="34" y="79" width="28" height="7" rx="3.5" fill="#1E293B" stroke="#22C55E" stroke-width="2"/>
+</svg>

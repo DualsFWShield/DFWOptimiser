@@ -1,0 +1,350 @@
+{
+  "repo": "DualsFWShield/DFWOptimiser",
+  "releaseFallback": {
+    "version": "v0.1.0",
+    "baseUrl": "https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download",
+    "notesUrl": "https://github.com/DualsFWShield/DFWOptimiser/releases/latest",
+    "assets": {
+      "setup": {
+        "name": "DFWOptimizer-setup.exe",
+        "url": "https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/DFWOptimizer-setup.exe",
+        "sizeLabel": null,
+        "sizeBytes": null
+      },
+      "gui": {
+        "name": "DFWOptimizer.exe",
+        "url": "https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/DFWOptimizer.exe",
+        "sizeLabel": "7,71 Mio",
+        "sizeLabelEn": "7.71 MiB",
+        "sizeBytes": 8082432
+      },
+      "cli": {
+        "name": "DFWOptimizer-cli.exe",
+        "url": "https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/DFWOptimizer-cli.exe",
+        "sizeLabel": "1,34 Mio",
+        "sizeLabelEn": "1.34 MiB",
+        "sizeBytes": 1401856
+      },
+      "checksums": {
+        "name": "SHA256SUMS.txt",
+        "url": "https://github.com/DualsFWShield/DFWOptimiser/releases/latest/download/SHA256SUMS.txt"
+      }
+    }
+  },
+  "footprint": {
+    "pid": 17208,
+    "architecture": "x64",
+    "ramReductionPercent": 97.8,
+    "minimized": {
+      "ramMb": 2.7,
+      "cpuPercent": 0.1,
+      "vramMb": 0,
+      "contextSwitchesPerSec": 3,
+      "childProcesses": 0
+    },
+    "foreground": {
+      "ramMb": 120.6,
+      "cpuPercent": 0.1,
+      "contextSwitchesPerSec": 243,
+      "childProcesses": 0
+    }
+  },
+  "benchmarks": {
+    "testMachine": {
+      "cpu": "AMD Ryzen 5 5500 (6 cœurs / 12 threads)",
+      "gpu": "NVIDIA GeForce RTX 4060",
+      "ram": "16 Go (16 276 Mo)",
+      "os": "Windows 11 Pro 26H1"
+    },
+    "sessions": [
+      {
+        "game": "VALORANT",
+        "noteFr": "pic multi-apps",
+        "noteEn": "multi-app peak",
+        "ramFreedMb": 1434,
+        "processesClosed": 114,
+        "servicesPaused": 31,
+        "appsRelaunched": 8,
+        "restoreFailures": 1
+      },
+      {
+        "game": "VALORANT",
+        "noteFr": "37 min",
+        "noteEn": "37 min",
+        "ramFreedMb": 1008,
+        "processesClosed": 54,
+        "servicesPaused": 33,
+        "appsRelaunched": 5,
+        "restoreFailures": 0
+      },
+      {
+        "game": "League of Legends",
+        "noteFr": "",
+        "noteEn": "",
+        "ramFreedMb": 870,
+        "processesClosed": 103,
+        "servicesPaused": 33,
+        "appsRelaunched": 10,
+        "restoreFailures": 1
+      }
+    ],
+    "measuredBackground": [
+      {
+        "name": "Wallpaper Engine",
+        "ramMb": 639,
+        "vramMb": 981,
+        "gpuPercent": 32.0,
+        "defaultAction": "pause"
+      },
+      {
+        "name": "IDE, Helpers & WebView2",
+        "ramMb": 282,
+        "vramMb": 112,
+        "gpuPercent": null,
+        "defaultAction": "pause"
+      },
+      {
+        "name": "Cloudflare WARP & NordSec",
+        "ramMb": 182,
+        "vramMb": 94,
+        "gpuPercent": null,
+        "defaultAction": "configurable"
+      },
+      {
+        "name": "Medal.tv + Medal Encoder",
+        "ramMb": 107,
+        "vramMb": 149,
+        "gpuPercent": null,
+        "defaultAction": "protected"
+      },
+      {
+        "name": "Logitech G HUB (Agent + Tray)",
+        "ramMb": 85,
+        "vramMb": 25,
+        "gpuPercent": null,
+        "defaultAction": "protected"
+      },
+      {
+        "name": "Overwolf",
+        "ramMb": 70,
+        "vramMb": 5,
+        "gpuPercent": null,
+        "defaultAction": "protected"
+      }
+    ],
+    "cumulative": {
+      "diskCleanedGb": 10.13,
+      "diskCleanedBytes": 10881587964,
+      "ramFreedGb": 41.1,
+      "ramFreedMb": 42103,
+      "appsClosed": 387
+    },
+    "speeds": {
+      "diskScanSec": 7.25,
+      "diskScanRules": 4139,
+      "diskScanWinapp2Rules": 4128,
+      "diskScanWinsysRules": 11,
+      "diskScanRecoverableMb": 525.9,
+      "diskDbLoadSec": 0.17,
+      "networkDiagSec": 0.93,
+      "networkScore": 100,
+      "networkScoreMax": 100,
+      "networkLatencyMs": 4.2,
+      "networkPacketLossPercent": 0,
+      "networkMtuBytes": 1500,
+      "dnsCloudflareMs": 4.0,
+      "dnsGoogleMs": 10.0,
+      "cs2EuPingMs": 7.5
+    },
+    "tests": {
+      "passed": 157,
+      "total": 157,
+      "unit": 148,
+      "integration": 9,
+      "ignoredVisualGenerator": 1,
+      "warnings": 0
+    },
+    "transparencyNote": {
+      "fpsMeasured": false,
+      "fr": "Note : le gain en jeu dépend de votre matériel, du jeu lancé et des applications ouvertes avant la partie.",
+      "en": "Note: in-game gains depend on your hardware, the game, and what was running beforehand."
+    }
+  },
+  "whyDfw": {
+    "replacedApps": [
+      {
+        "id": "booster",
+        "replacedTools": ["Razer Cortex", "Game Boosters"],
+        "moduleFr": "Mode Jeu automatique",
+        "moduleEn": "Automatic Game Mode",
+        "benefitFr": "Met en pause les applis lourdes et rouvre tout à la fermeture du jeu.",
+        "benefitEn": "Pauses heavy background apps and reopens everything when your game exits.",
+        "tagFr": "Automatisé",
+        "tagEn": "Automated"
+      },
+      {
+        "id": "ram",
+        "replacedTools": ["WinMemoryCleaner", "ISLC"],
+        "moduleFr": "Nettoyeur RAM (8 zones)",
+        "moduleEn": "RAM Cleaner (8 areas)",
+        "benefitFr": "Purge mémoire native, mode anti-saccades en jeu et raccourci Ctrl+Shift+M.",
+        "benefitEn": "Native memory purge, in-game anti-stutter mode, and Ctrl+Shift+M hotkey.",
+        "tagFr": "2,7 Mo en veille",
+        "tagEn": "2.7 MB idle"
+      },
+      {
+        "id": "disk",
+        "replacedTools": ["CCleaner", "FluentCleaner", "BleachBit"],
+        "moduleFr": "Nettoyeur Disque (4 139 règles)",
+        "moduleEn": "Disk Cleaner (4,139 rules)",
+        "benefitFr": "Nettoyage prudent par défaut : zéro suppression de mots de passe, cookies ou shaders.",
+        "benefitEn": "Safe defaults: never wipes passwords, cookies, downloads, or GPU shader caches.",
+        "tagFr": "10,13 Go libérés",
+        "tagEn": "10.13 GB freed"
+      },
+      {
+        "id": "network",
+        "replacedTools": ["TCP Optimizer", "DNS Jumper", "AetherRoute"],
+        "moduleFr": "Réseau & Ping",
+        "moduleEn": "Network & Ping",
+        "benefitFr": "Diagnostic en 0,93 s, DNS rapide, QoS, Split Route et réglages réversibles.",
+        "benefitEn": "0.93 s diagnostics, fast DNS, QoS, Split Route, and reversible tweaks.",
+        "tagFr": "100 % réversible",
+        "tagEn": "100% reversible"
+      }
+    ],
+    "comparison": [
+      {
+        "id": "footprint",
+        "cat": "light",
+        "labelFr": "Empreinte en jeu",
+        "labelEn": "In-game footprint",
+        "dfwFr": "2,7 Mo RAM · 0 Mo VRAM",
+        "dfwEn": "2.7 MB RAM · 0 MB VRAM",
+        "boostersFr": "Souvent nettement supérieure",
+        "boostersEn": "Often much higher",
+        "cleanersFr": "Souvent nettement supérieure",
+        "cleanersEn": "Often much higher"
+      },
+      {
+        "id": "ads",
+        "cat": "comfort",
+        "labelFr": "Publicités & offres Pro",
+        "labelEn": "Ads & Pro upsells",
+        "dfwFr": "Aucune · sans compte",
+        "dfwEn": "None · no account",
+        "boostersFr": "Fréquentes",
+        "boostersEn": "Frequent",
+        "cleanersFr": "Fréquentes / offres « Pro »",
+        "cleanersEn": "Frequent / \"Pro\" upsells"
+      },
+      {
+        "id": "telemetry",
+        "cat": "comfort",
+        "labelFr": "Télémétrie",
+        "labelEn": "Telemetry",
+        "dfwFr": "Aucune · 100 % local",
+        "dfwEn": "None · 100% local",
+        "boostersFr": "Variable selon l'éditeur",
+        "boostersEn": "Varies by vendor",
+        "cleanersFr": "Variable selon l'éditeur",
+        "cleanersEn": "Varies by vendor"
+      },
+      {
+        "id": "anticheat",
+        "cat": "safety",
+        "labelFr": "Respect anti-cheat",
+        "labelEn": "Anti-cheat safety",
+        "dfwFr": "100 % passif · zéro injection",
+        "dfwEn": "100% passive · zero injection",
+        "boostersFr": "Variable",
+        "boostersEn": "Variable",
+        "cleanersFr": "Non pensé pour le jeu",
+        "cleanersEn": "Not built for gaming"
+      },
+      {
+        "id": "restore",
+        "cat": "safety",
+        "labelFr": "Restauration après crash",
+        "labelEn": "Crash recovery",
+        "dfwFr": "Automatique & atomique (state.json)",
+        "dfwEn": "Automatic & atomic (state.json)",
+        "boostersFr": "Variable",
+        "boostersEn": "Variable",
+        "cleanersFr": "Absente",
+        "cleanersEn": "None"
+      },
+      {
+        "id": "diskSafety",
+        "cat": "safety",
+        "labelFr": "Nettoyage disque par défaut",
+        "labelEn": "Default disk cleaning",
+        "dfwFr": "Strictement sûr (français clair)",
+        "dfwEn": "Strictly safe (plain explanations)",
+        "boostersFr": "Opaque",
+        "boostersEn": "Opaque",
+        "cleanersFr": "Parfois agressif",
+        "cleanersEn": "Sometimes aggressive"
+      }
+    ]
+  },
+  "optiSim": {
+    "apps": [
+      {
+        "id": "wallpaper-engine",
+        "name": "Wallpaper Engine",
+        "ramMb": 639,
+        "vramMb": 981,
+        "gpuPercent": 32.0,
+        "measured": true,
+        "defaultSelected": true
+      },
+      {
+        "id": "browsers",
+        "nameFr": "Navigateurs",
+        "nameEn": "Browsers",
+        "ramMb": 480,
+        "vramMb": 180,
+        "gpuPercent": null,
+        "measured": false,
+        "defaultSelected": true
+      },
+      {
+        "id": "ide-webview2",
+        "name": "IDE & WebView2",
+        "ramMb": 282,
+        "vramMb": 112,
+        "gpuPercent": null,
+        "measured": true,
+        "defaultSelected": true
+      },
+      {
+        "id": "widgets-win11",
+        "name": "Widgets Windows 11",
+        "ramMb": 110,
+        "vramMb": 45,
+        "gpuPercent": null,
+        "measured": false,
+        "defaultSelected": false
+      },
+      {
+        "id": "onedrive-updaters",
+        "nameFr": "OneDrive & Updaters",
+        "nameEn": "OneDrive & Updaters",
+        "ramMb": 145,
+        "vramMb": 0,
+        "gpuPercent": null,
+        "measured": false,
+        "defaultSelected": false
+      }
+    ],
+    "protectedCompanions": [
+      { "id": "discord", "name": "Discord" },
+      { "id": "spotify", "name": "Spotify" },
+      { "id": "blitz", "name": "Blitz.gg" },
+      { "id": "overwolf", "name": "Overwolf", "ramMb": 70, "vramMb": 5, "measured": true },
+      { "id": "valorant-tracker", "name": "Valorant Tracker" },
+      { "id": "medal", "name": "Medal.tv", "ramMb": 107, "vramMb": 149, "measured": true }
+    ]
+  }
+}

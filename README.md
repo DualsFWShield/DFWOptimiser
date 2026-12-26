@@ -44,6 +44,12 @@ Quand vous jouez sur Windows, plein de programmes invisibles continuent de tourn
 >
 > Dès le premier lancement, **Opti** vous accueille et vous fait visiter l'application en quelques étapes simples. Son **configurateur automatique** scanne votre PC et règle tout ce qui peut être mis en pause en jeu **sans jamais toucher à Discord, Blitz, Spotify, Overwolf, Valorant Tracker ni aux autres outils que vous utilisez en jeu** (Medal, OBS, trackers, audio, périphériques). Ensuite, Opti reste sur l'écran d'accueil pour vous donner des conseils — et vous pouvez relancer le tutoriel à tout moment depuis **Paramètres**.
 
+<p align="center">
+  <img src="./assets/readme/dashboard-opti.png" alt="Interface d'accueil DFWOptimizer avec l'assistant Opti" width="100%" />
+  <br />
+  <em>Interface réelle de DFWOptimizer : télémétrie en direct, assistant <strong>Opti</strong>, gains cumulés et historique des sessions.</em>
+</p>
+
 ---
 
 ## Ce que l'application consomme réellement (RAM & CPU)
