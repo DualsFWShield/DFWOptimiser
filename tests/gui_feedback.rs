@@ -489,3 +489,76 @@ fn start_with_windows_defaults_true_and_toggles_cleanly() {
     let (disk_cfg, _) = Config::load_from_path(&h.dir.join("config.json")).unwrap();
     assert!(disk_cfg.start_with_windows);
 }
+
+#[test]
+fn opti_preview_apply_auto_configure_and_onboarding_completed() {
+    let h = Harness::new("opti_auto_config", |_| {});
+    h.wait_ready();
+
+    assert!(!h.snapshot().config.onboarding_completed);
+
+    // 1. PreviewAutoConfigure
+    h.ctrl.send(WorkerCommand::PreviewAutoConfigure);
+    let snap = h.wait_until("opti preview ready", Duration::from_secs(20), |s| {
+        s.auto_config_plan.is_some()
+    });
+    let plan = snap.auto_config_plan.as_ref().unwrap();
+    for expected in ["Discord", "Spotify", "Blitz.gg", "Overwolf", "Valorant Tracker"] {
+        assert!(
+            plan.preserved_companions
+                .iter()
+                .any(|c| c.display_name == expected),
+            "Compagnon protégé attendu : {expected}"
+        );
+    }
+
+    // 2. ApplyAutoConfigure with injected companion apps -> double guard must protect them
+    let seq0 = snap.notification_seq;
+    h.ctrl.send(WorkerCommand::ApplyAutoConfigure(
+        dfw_optimizer::auto_config::AutoConfigureRequest {
+            selected_apps: vec![
+                "Discord.exe".to_string(),
+                "Spotify.exe".to_string(),
+                "Blitz.exe".to_string(),
+                "Overwolf.exe".to_string(),
+                "Valorant Tracker.exe".to_string(),
+                "RustDesk.exe".to_string(),
+            ],
+            selected_services: vec!["DiagTrack".to_string(), "UsoSvc".to_string()],
+            apply_recommended_settings: true,
+        },
+    ));
+    let snap = h.wait_until("opti apply finished", Duration::from_secs(20), |s| {
+        s.last_auto_config_summary.is_some()
+            && Harness::notices_since(s, seq0)
+                .iter()
+                .any(|n| n.title.starts_with("Opti —"))
+    });
+    for protected in ["discord", "spotify", "blitz", "overwolf", "valoranttracker"] {
+        assert!(
+            !snap.config.kill_processes.iter().any(|r| {
+                dfw_optimizer::safety::normalize_process_name(&r.name) == protected && r.enabled
+            }),
+            "{protected} ne doit jamais être armée par ApplyAutoConfigure"
+        );
+    }
+    assert!(snap
+        .config
+        .kill_processes
+        .iter()
+        .any(|r| r.name == "RustDesk.exe" && r.enabled));
+    assert!(snap
+        .config
+        .stop_services
+        .iter()
+        .any(|s| s.name == "UsoSvc" && s.enabled));
+    assert!(snap.config.minimize_to_tray_on_game_mode);
+
+    // 3. SetOnboardingCompleted(true) persists to disk
+    h.ctrl.send(WorkerCommand::SetOnboardingCompleted(true));
+    let _snap = h.wait_until("onboarding persisted", Duration::from_secs(10), |s| {
+        s.config.onboarding_completed
+    });
+    let (disk_cfg, _) = Config::load_from_path(&h.dir.join("config.json")).unwrap();
+    assert!(disk_cfg.onboarding_completed);
+}

@@ -1,4 +1,5 @@
 pub mod analyzer;
+pub mod auto_config;
 pub mod cli;
 pub mod config;
 pub mod detect;

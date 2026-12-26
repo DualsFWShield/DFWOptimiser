@@ -15,6 +15,7 @@ use crate::gui::controller::{
     GuiController, NoticeTone, UiNotice, UiSnapshot, UpdateStatus, WorkerCommand,
 };
 use crate::gui::icon;
+use crate::gui::opti::{self, OnboardingProps, OptiCardProps, OptiHandles, OptiMood};
 use crate::gui::theme::{self, Palette, Tone};
 use crate::gui::tray::{self, TrayEvent, TrayHandle};
 use crate::gui::view_model::{
@@ -222,6 +223,19 @@ enum Message {
     UpdateGameProfileDns(String, Option<DnsPreset>),
     UpdateGameProfileRouting(String, Option<NetworkRoutingMode>),
     ResetGameProfile(String),
+    // Opti & Onboarding
+    OpenOnboarding(usize),
+    OnboardingPrev,
+    OnboardingNext,
+    OnboardingSkip,
+    OnboardingFinish,
+    OnboardingRefineApps,
+    OnboardingRescan,
+    OnboardingToggleApp(String),
+    OnboardingToggleService(String),
+    OnboardingToggleDefaults(bool),
+    OnboardingApplyPlan,
+    OptiNextTip,
 }
 
 struct DfwApp {
@@ -238,6 +252,16 @@ struct DfwApp {
     logo_idle: svg::Handle,
     logo_active: svg::Handle,
     icons: IconHandles,
+    opti: OptiHandles,
+    onboarding_open: bool,
+    onboarding_dismissed_session: bool,
+    onboarding_step: usize,
+    onboarding_selected_apps: HashSet<String>,
+    onboarding_selected_services: HashSet<String>,
+    onboarding_apply_defaults: bool,
+    onboarding_applied_now: bool,
+    onboarding_plan_synced: bool,
+    opti_tip_index: usize,
     cached_games: Vec<GameEntry>,
     cached_protectable: Vec<ProtectableApp>,
     cached_kill_rules: Vec<KillRuleMeta>,
@@ -368,6 +392,41 @@ impl DfwApp {
         self.game_icons.clear();
         self.game_icons.shrink_to_fit();
         self.disk_requested = false;
+        if !self.onboarding_open {
+            self.onboarding_selected_apps.clear();
+            self.onboarding_selected_apps.shrink_to_fit();
+            self.onboarding_selected_services.clear();
+            self.onboarding_selected_services.shrink_to_fit();
+        }
+    }
+
+    fn sync_onboarding_selection_from_plan(&mut self) {
+        if self.onboarding_plan_synced {
+            return;
+        }
+        if let Some(plan) = self.snap.auto_config_plan.as_ref() {
+            self.onboarding_selected_apps = plan
+                .apps
+                .iter()
+                .filter(|a| a.recommended)
+                .map(|a| a.normalized_name.clone())
+                .collect();
+            self.onboarding_selected_services = plan
+                .services
+                .iter()
+                .filter(|s| s.recommended)
+                .map(|s| s.name.clone())
+                .collect();
+            self.onboarding_plan_synced = true;
+        }
+    }
+
+    fn open_onboarding_at(&mut self, step: usize) {
+        self.onboarding_open = true;
+        self.onboarding_step = step.min(opti::onboarding_step_count().saturating_sub(1));
+        self.onboarding_applied_now = false;
+        self.onboarding_plan_synced = false;
+        self.controller.send(WorkerCommand::PreviewAutoConfigure);
     }
 
     fn refresh_view_caches(&mut self) {
@@ -592,6 +651,16 @@ fn boot() -> (DfwApp, Task<Message>) {
         logo_idle,
         logo_active,
         icons: IconHandles::new(),
+        opti: OptiHandles::new(),
+        onboarding_open: false,
+        onboarding_dismissed_session: false,
+        onboarding_step: 0,
+        onboarding_selected_apps: HashSet::new(),
+        onboarding_selected_services: HashSet::new(),
+        onboarding_apply_defaults: true,
+        onboarding_applied_now: false,
+        onboarding_plan_synced: false,
+        opti_tip_index: 0,
         cached_games: Vec::new(),
         cached_protectable: Vec::new(),
         cached_kill_rules: Vec::new(),
@@ -647,6 +716,9 @@ fn boot() -> (DfwApp, Task<Message>) {
     let init_task = if app.opts.start_minimized {
         Task::none()
     } else {
+        if !app.snap.config.onboarding_completed && !app.onboarding_dismissed_session {
+            app.open_onboarding_at(0);
+        }
         app.open_or_focus_window()
     };
     (app, init_task)
@@ -727,6 +799,9 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             }
             app.refresh_view_caches();
             app.sync_pinned_order(false);
+            if app.onboarding_open {
+                app.sync_onboarding_selection_from_plan();
+            }
             if let Some(id) = app.window_id {
                 if app.last_active_icon != app.snap.active {
                     app.last_active_icon = app.snap.active;
@@ -766,6 +841,9 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.sync_tray();
             app.refresh_view_caches();
             app.sync_pinned_order(true);
+            if !app.snap.config.onboarding_completed && !app.onboarding_dismissed_session {
+                app.open_onboarding_at(0);
+            }
             window::raw_id::<u64>(id).map(move |raw| Message::RawWindowId(id, raw))
         }
         Message::RawWindowId(_id, raw) => {
@@ -1226,6 +1304,104 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.controller.send(WorkerCommand::RemoveGameProfile(game));
             Task::none()
         }
+        Message::OpenOnboarding(step) => {
+            app.open_onboarding_at(step);
+            Task::none()
+        }
+        Message::OnboardingPrev => {
+            app.onboarding_step = app.onboarding_step.saturating_sub(1);
+            Task::none()
+        }
+        Message::OnboardingNext => {
+            let max_step = opti::onboarding_step_count().saturating_sub(1);
+            app.onboarding_step = (app.onboarding_step + 1).min(max_step);
+            if app.onboarding_step == 2 && app.snap.auto_config_plan.is_none() {
+                app.controller.send(WorkerCommand::PreviewAutoConfigure);
+            }
+            Task::none()
+        }
+        Message::OnboardingSkip => {
+            app.onboarding_open = false;
+            app.onboarding_dismissed_session = true;
+            app.onboarding_selected_apps.clear();
+            app.onboarding_selected_apps.shrink_to_fit();
+            app.onboarding_selected_services.clear();
+            app.onboarding_selected_services.shrink_to_fit();
+            app.controller.send(WorkerCommand::SetOnboardingCompleted(true));
+            Task::none()
+        }
+        Message::OnboardingFinish => {
+            app.onboarding_open = false;
+            app.onboarding_dismissed_session = true;
+            app.onboarding_selected_apps.clear();
+            app.onboarding_selected_apps.shrink_to_fit();
+            app.onboarding_selected_services.clear();
+            app.onboarding_selected_services.shrink_to_fit();
+            app.controller.send(WorkerCommand::SetOnboardingCompleted(true));
+            Task::none()
+        }
+        Message::OnboardingRefineApps => {
+            app.onboarding_open = false;
+            app.onboarding_dismissed_session = true;
+            app.onboarding_selected_apps.clear();
+            app.onboarding_selected_apps.shrink_to_fit();
+            app.onboarding_selected_services.clear();
+            app.onboarding_selected_services.shrink_to_fit();
+            app.controller.send(WorkerCommand::SetOnboardingCompleted(true));
+            app.tab = NavTab::Apps;
+            app.sub_apps = AppsSubTab::Analyze;
+            Task::none()
+        }
+        Message::OnboardingRescan => {
+            app.onboarding_plan_synced = false;
+            app.onboarding_applied_now = false;
+            app.controller.send(WorkerCommand::PreviewAutoConfigure);
+            Task::none()
+        }
+        Message::OnboardingToggleApp(norm) => {
+            if !app.onboarding_selected_apps.remove(&norm) {
+                app.onboarding_selected_apps.insert(norm);
+            }
+            app.onboarding_applied_now = false;
+            Task::none()
+        }
+        Message::OnboardingToggleService(name) => {
+            if !app.onboarding_selected_services.remove(&name) {
+                app.onboarding_selected_services.insert(name);
+            }
+            app.onboarding_applied_now = false;
+            Task::none()
+        }
+        Message::OnboardingToggleDefaults(enabled) => {
+            app.onboarding_apply_defaults = enabled;
+            app.onboarding_applied_now = false;
+            Task::none()
+        }
+        Message::OnboardingApplyPlan => {
+            let selected_apps = if let Some(plan) = app.snap.auto_config_plan.as_ref() {
+                plan.apps
+                    .iter()
+                    .filter(|a| app.onboarding_selected_apps.contains(&a.normalized_name))
+                    .map(|a| a.exe_name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let selected_services: Vec<String> =
+                app.onboarding_selected_services.iter().cloned().collect();
+            let req = crate::auto_config::AutoConfigureRequest {
+                selected_apps,
+                selected_services,
+                apply_recommended_settings: app.onboarding_apply_defaults,
+            };
+            app.onboarding_applied_now = true;
+            app.controller.send(WorkerCommand::ApplyAutoConfigure(req));
+            Task::none()
+        }
+        Message::OptiNextTip => {
+            app.opti_tip_index = app.opti_tip_index.wrapping_add(1);
+            Task::none()
+        }
     }
 }
 
@@ -1239,8 +1415,8 @@ fn view<'a>(app: &'a DfwApp, _id: window::Id) -> Element<'a, Message> {
         .height(Length::Fill)
         .style(move |_| theme::app_bg(p));
 
-    if app.toasts.is_empty() {
-        base.into()
+    let toast_layer: Option<Element<'a, Message>> = if app.toasts.is_empty() {
+        None
     } else {
         let mut toast_col = column![].spacing(8).align_x(Alignment::End);
         for t in &app.toasts {
@@ -1252,18 +1428,73 @@ fn view<'a>(app: &'a DfwApp, _id: window::Id) -> Element<'a, Message> {
                     .style(move |_| theme::toast(p, tone)),
             );
         }
-        let overlay = container(toast_col)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Horizontal::Right)
-            .align_y(Vertical::Bottom)
-            .padding(iced::Padding {
-                top: 0.0,
-                right: 16.0,
-                bottom: 16.0,
-                left: 16.0,
-            });
-        stack![base, overlay].into()
+        Some(
+            container(toast_col)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Right)
+                .align_y(Vertical::Bottom)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 16.0,
+                    bottom: 16.0,
+                    left: 16.0,
+                })
+                .into(),
+        )
+    };
+
+    if app.onboarding_open {
+        let armed_apps = app.cached_armed_kill;
+        let armed_services = app
+            .snap
+            .config
+            .stop_services
+            .iter()
+            .filter(|s| s.enabled)
+            .count();
+        let modal = opti::view_onboarding_modal(
+            p,
+            OnboardingProps {
+                handles: &app.opti,
+                icons: &app.icons,
+                lang: app.lang(),
+                dark: app.dark,
+                step: app.onboarding_step,
+                elevated: app.snap.elevated,
+                plan: app.snap.auto_config_plan.as_deref(),
+                selected_apps: &app.onboarding_selected_apps,
+                selected_services: &app.onboarding_selected_services,
+                apply_defaults: app.onboarding_apply_defaults,
+                applied_now: app.onboarding_applied_now,
+                armed_apps_count: armed_apps,
+                armed_services_count: armed_services,
+                auto_mode: app.snap.config.auto_optimize_on_game_start,
+                on_set_lang: |l| Message::SendWorker(WorkerCommand::SetLanguage(l)),
+                on_set_dark: Message::SetTheme,
+                on_toggle_app: Message::OnboardingToggleApp,
+                on_toggle_service: Message::OnboardingToggleService,
+                on_toggle_defaults: Message::OnboardingToggleDefaults,
+                on_rescan: Message::OnboardingRescan,
+                on_apply_plan: Message::OnboardingApplyPlan,
+                on_relaunch_admin: Message::RelaunchAdmin,
+                on_prev: Message::OnboardingPrev,
+                on_next: Message::OnboardingNext,
+                on_skip: Message::OnboardingSkip,
+                on_finish: Message::OnboardingFinish,
+                on_refine_apps: Message::OnboardingRefineApps,
+            },
+        );
+        let modal_overlay = iced::widget::opaque(modal);
+        if let Some(toasts) = toast_layer {
+            stack![base, modal_overlay, toasts].into()
+        } else {
+            stack![base, modal_overlay].into()
+        }
+    } else if let Some(toasts) = toast_layer {
+        stack![base, toasts].into()
+    } else {
+        base.into()
     }
 }
 
@@ -2655,11 +2886,127 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         .into()
     });
 
+    let opti_mood = if app.snap.active {
+        OptiMood::Gaming
+    } else if busy {
+        OptiMood::Scanning
+    } else if kill_count > 0 && app.snap.metrics.ram_load_percent < 75 {
+        OptiMood::Proud
+    } else {
+        OptiMood::Happy
+    };
+    let (opti_title, opti_msg): (String, String) = if !app.snap.elevated {
+        (
+            tr(
+                lang,
+                "Mode standard actif",
+                "Standard mode active",
+            )
+            .to_string(),
+            tr(
+                lang,
+                "Relance DFWOptimizer en administrateur depuis Paramètres pour activer le nettoyeur RAM et les services Windows.",
+                "Relaunch DFWOptimizer as Administrator from Settings to enable RAM cleaning and Windows services.",
+            )
+            .to_string(),
+        )
+    } else if app.snap.active {
+        (
+            tr(
+                lang,
+                "Mode jeu actif — performances maximales !",
+                "Game Mode active — peak performance!",
+            )
+            .to_string(),
+            tr(
+                lang,
+                "Tes applis compagnon (Discord, Spotify, Blitz, Overwolf, Valorant Tracker) restent protégées. Je restaure tout dès que tu quittes.",
+                "Your in-game companions (Discord, Spotify, Blitz, Overwolf, Valorant Tracker) stay protected. Everything restores when you exit.",
+            )
+            .to_string(),
+        )
+    } else if kill_count <= 2 {
+        (
+            tr(
+                lang,
+                "Envie d'une configuration rapide ?",
+                "Want a quick automatic setup?",
+            )
+            .to_string(),
+            tr(
+                lang,
+                "Clique sur « Config auto » : je détecte tes applis gourmandes sûres à fermer tout en protégeant tes outils en jeu.",
+                "Click \"Auto config\": I'll detect safe background apps to close while protecting all your in-game tools.",
+            )
+            .to_string(),
+        )
+    } else if app.snap.metrics.ram_load_percent > 80 {
+        (
+            tr(
+                lang,
+                "Mémoire bien chargée !",
+                "Memory usage is high!",
+            )
+            .to_string(),
+            if lang == Lang::En {
+                format!(
+                    "RAM is at {}%. Try \"Clean RAM\" or press Ctrl+Shift+M to free memory right away.",
+                    app.snap.metrics.ram_load_percent
+                )
+            } else {
+                format!(
+                    "La RAM est à {} %. Lance « Nettoyer RAM » ou appuie sur Ctrl+Shift+M pour libérer de l'espace tout de suite.",
+                    app.snap.metrics.ram_load_percent
+                )
+            },
+        )
+    } else if app.snap.detected_game_process.is_some() {
+        (
+            tr(
+                lang,
+                "Jeu détecté !",
+                "Game detected!",
+            )
+            .to_string(),
+            if lang == Lang::En {
+                format!(
+                    "{} is running. Enable Game Mode or let auto mode handle it.",
+                    app.snap.detected_game
+                )
+            } else {
+                format!(
+                    "{} est ouvert. Active le mode jeu ou laisse le mode auto s'en occuper.",
+                    app.snap.detected_game
+                )
+            },
+        )
+    } else {
+        (
+            tr(lang, "Le saviez-vous ?", "Did you know?").to_string(),
+            opti::home_tip(lang, app.opti_tip_index).to_string(),
+        )
+    };
+    let opti_home_card = opti::view_home_card(
+        p,
+        OptiCardProps {
+            handles: &app.opti,
+            mood: opti_mood,
+            game_active: app.snap.active,
+            title: opti_title,
+            message: opti_msg,
+            lang,
+            inner_w,
+            on_next_tip: Message::OptiNextTip,
+            on_auto_config: Message::OpenOnboarding(2),
+            on_open_guide: Message::OpenOnboarding(0),
+        },
+    );
+
     let mut page = column![].spacing(14).width(Length::Fill);
     if let Some(banner) = view_update_banner(app, p) {
         page = page.push(banner);
     }
-    page = page.push(hero);
+    page = page.push(hero).push(opti_home_card);
     if let Some(warn) = partial_restore_banner {
         page = page.push(warn);
     }
@@ -6004,10 +6351,71 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
     .width(Length::Fill)
     .style(move |_| theme::card(p));
 
+    let opti_settings_card = container(
+        row![
+            opti::avatar(&app.opti, OptiMood::Happy, 40.0),
+            column![
+                text(tr(
+                    lang,
+                    "Assistant Opti & Configuration guidée",
+                    "Opti Assistant & Guided Setup",
+                ))
+                .size(14)
+                .color(p.text),
+                text(tr(
+                    lang,
+                    "Relance la visite guidée ou laisse Opti scanner ton PC pour armer les applis sûres tout en protégeant Discord, Spotify, Blitz.gg, Overwolf et Valorant Tracker.",
+                    "Relaunch the guided tour or let Opti scan your PC to arm safe apps while protecting Discord, Spotify, Blitz.gg, Overwolf, and Valorant Tracker.",
+                ))
+                .size(11.8)
+                .color(p.text_dim),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            row![
+                text_btn(
+                    p,
+                    tr(lang, "Relancer le tutoriel (Opti)", "Relaunch tutorial (Opti)"),
+                    None,
+                    BtnKind::Secondary,
+                    BtnSize::Regular,
+                    false,
+                    Some(Message::OpenOnboarding(0)),
+                    tr(
+                        lang,
+                        "Revoir le tutoriel de bienvenue étape par étape.",
+                        "Replay the step-by-step welcome tutorial.",
+                    ),
+                ),
+                text_btn(
+                    p,
+                    tr(lang, "Configurateur automatique", "Auto configurator"),
+                    Some(&app.icons.bolt),
+                    BtnKind::Restore,
+                    BtnSize::Regular,
+                    false,
+                    Some(Message::OpenOnboarding(2)),
+                    tr(
+                        lang,
+                        "Ouvrir directement le scan automatique d'Opti.",
+                        "Open Opti's automatic PC scan directly.",
+                    ),
+                ),
+            ]
+            .spacing(8)
+            .wrap(),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| theme::opti_card(p, app.snap.active));
+
     let updates_card = view_updates_card(app, p);
     let logs_card = view_logs_card(app, p);
 
-    column![header, top_grid, updates_card, relaunch_card, logs_card]
+    column![header, opti_settings_card, top_grid, updates_card, relaunch_card, logs_card]
         .spacing(14)
         .width(Length::Fill)
         .into()

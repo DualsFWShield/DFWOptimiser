@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 390" width="1100" height="390" role="img" aria-labelledby="title desc">
+  <title id="title">Libération automatique de la RAM de DFWOptimizer</title>
+  <desc id="desc">Quand la fenêtre est fermée, DFWOptimizer passe de 120,6 Mo à 2,7 Mo de RAM (-97,8 %) tout en restant à 0,1 % de CPU.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1100" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#090C12"/>
+    </linearGradient>
+    <linearGradient id="fgBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="bgBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#16A34A"/>
+      <stop offset="100%" stop-color="#4ADE80"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="1100" height="390" rx="20" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="42" y="50" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#22C55E" letter-spacing="1.6">EMPREINTE RÉELLE MESURÉE</text>
+  <text x="42" y="84" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="26" font-weight="700" fill="#F1F5F9">Elle libère automatiquement sa RAM dès que vous la fermez</text>
+  <text x="42" y="108" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13.5" fill="#94A3B8">Aucune fenêtre inutile ne reste en mémoire pendant vos parties : tout est rendu à Windows instantanément.</text>
+
+  <!-- Foreground bar card -->
+  <g transform="translate(42, 134)">
+    <rect width="1016" height="72" rx="14" fill="#121824" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="1.2"/>
+    <text x="24" y="31" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#F1F5F9">Fenêtre ouverte (au premier plan — maximum)</text>
+    <text x="24" y="52" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">Interface native fluide · 0,1 % CPU · 243 changements de contexte/s</text>
+
+    <!-- Bar track -->
+    <rect x="440" y="25" width="410" height="22" rx="11" fill="#1E293B"/>
+    <rect x="440" y="25" width="410" height="22" rx="11" fill="url(#fgBar)"/>
+
+    <text x="990" y="42" text-anchor="end" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="20" font-weight="800" fill="#38BDF8">120,6 Mo</text>
+  </g>
+
+  <!-- Transition strip: 3 automatic steps -->
+  <g transform="translate(42, 222)">
+    <text x="0" y="20" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="11.5" font-weight="700" fill="#64748B" letter-spacing="1">QUAND VOUS CLIQUEZ SUR « × » OU LANCEZ UN JEU :</text>
+
+    <g transform="translate(0, 32)">
+      <rect width="318" height="44" rx="10" fill="#0F172A" stroke="#1E293B"/>
+      <circle cx="24" cy="22" r="11" fill="#38BDF8" fill-opacity="0.18"/>
+      <text x="24" y="26.5" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#38BDF8">1</text>
+      <text x="46" y="26.5" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">Fenêtre détruite (0 Mo VRAM)</text>
+    </g>
+
+    <path d="M326 54 H342 M337 49 L342 54 L337 59" fill="none" stroke="#38BDF8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <g transform="translate(349, 32)">
+      <rect width="318" height="44" rx="10" fill="#0F172A" stroke="#1E293B"/>
+      <circle cx="24" cy="22" r="11" fill="#38BDF8" fill-opacity="0.18"/>
+      <text x="24" y="26.5" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#38BDF8">2</text>
+      <text x="46" y="26.5" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">Caches UI internes vidés</text>
+    </g>
+
+    <path d="M675 54 H691 M686 49 L691 54 L686 59" fill="none" stroke="#22C55E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <g transform="translate(698, 32)">
+      <rect width="318" height="44" rx="10" fill="#0F172A" stroke="#22C55E" stroke-opacity="0.4"/>
+      <circle cx="24" cy="22" r="11" fill="#22C55E" fill-opacity="0.18"/>
+      <text x="24" y="26.5" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#22C55E">3</text>
+      <text x="46" y="26.5" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">RAM rendue à Windows</text>
+    </g>
+  </g>
+
+  <!-- Minimized bar card -->
+  <g transform="translate(42, 308)">
+    <rect width="1016" height="62" rx="14" fill="#121824" stroke="#22C55E" stroke-opacity="0.55" stroke-width="1.4"/>
+    <text x="24" y="27" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#F1F5F9">En arrière-plan / en jeu (icônes cachées)</text>
+    <text x="24" y="46" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#86EFAC">0,1 % CPU · 0 Mo VRAM · 3 changements de contexte/s · 0 processus enfant</text>
+
+    <!-- Bar track (2.7 / 120.6 * 410 ≈ 9.2 px -> min visible 12 px) -->
+    <rect x="440" y="20" width="410" height="22" rx="11" fill="#1E293B"/>
+    <rect x="440" y="20" width="14" height="22" rx="7" fill="url(#bgBar)"/>
+    <rect x="464" y="20" width="100" height="22" rx="11" fill="#22C55E" fill-opacity="0.18" stroke="#22C55E" stroke-opacity="0.5"/>
+    <text x="514" y="35.5" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#4ADE80">-97,8 % RAM</text>
+
+    <text x="990" y="38" text-anchor="end" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="20" font-weight="800" fill="#22C55E">2,7 Mo</text>
+  </g>
+</svg>

@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 470" width="1100" height="470" role="img" aria-labelledby="title desc">
+  <title id="title">Vrai benchmark avant et après DFWOptimizer</title>
+  <desc id="desc">Mesures réelles relevées sur PC Ryzen 5 5500, RTX 4060, 16 Go RAM, Windows 11 Pro 26H1.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1100" y2="470" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#090C12"/>
+    </linearGradient>
+    <linearGradient id="barGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#16A34A"/>
+      <stop offset="100%" stop-color="#4ADE80"/>
+    </linearGradient>
+    <linearGradient id="barAmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="1100" height="470" rx="20" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="42" y="48" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#F59E0B" letter-spacing="1.6">VRAI BENCHMARK MESURÉ</text>
+  <text x="42" y="82" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="26" font-weight="700" fill="#F1F5F9">Gains réels Avant / Après sur PC de test</text>
+  <text x="42" y="106" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13" fill="#94A3B8">AMD Ryzen 5 5500 (6C/12T) · NVIDIA GeForce RTX 4060 · 16 Go RAM (16 276 Mo) · Windows 11 Pro 26H1</text>
+
+  <!-- Left panel: Real game sessions -->
+  <g transform="translate(42, 128)">
+    <rect width="500" height="222" rx="14" fill="#121824" stroke="#1E293B" stroke-width="1.2"/>
+    <text x="22" y="32" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#F1F5F9">RAM libérée sur de vraies sessions de jeu</text>
+    <text x="22" y="50" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="11.5" fill="#64748B">Source : session_history.json (mesures enregistrées par l'app)</text>
+
+    <!-- Row 1: VALORANT multi-apps (1434 MB) -->
+    <text x="22" y="82" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">VALORANT (pic multi-apps)</text>
+    <text x="478" y="82" text-anchor="end" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13" font-weight="800" fill="#4ADE80">+1 434 Mo</text>
+    <rect x="22" y="90" width="456" height="14" rx="7" fill="#1E293B"/>
+    <rect x="22" y="90" width="456" height="14" rx="7" fill="url(#barGreen)"/>
+    <text x="22" y="119" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="11" fill="#94A3B8">114 processus fermés · 31 services · 8 applis relancées</text>
+
+    <!-- Row 2: VALORANT 37 min (1008 MB -> 320px) -->
+    <text x="22" y="143" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">VALORANT (session 37 min)</text>
+    <text x="478" y="143" text-anchor="end" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13" font-weight="800" fill="#4ADE80">+1 008 Mo</text>
+    <rect x="22" y="151" width="456" height="14" rx="7" fill="#1E293B"/>
+    <rect x="22" y="151" width="320" height="14" rx="7" fill="url(#barGreen)"/>
+    <text x="22" y="180" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="11" fill="#94A3B8">54 processus fermés · 33 services · 5 relancées · 0 échec</text>
+
+    <!-- Row 3: League of Legends (870 MB -> 277px) -->
+    <text x="22" y="202" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">League of Legends</text>
+    <text x="478" y="202" text-anchor="end" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13" font-weight="800" fill="#4ADE80">+870 Mo</text>
+    <rect x="22" y="208" width="456" height="8" rx="4" fill="#1E293B"/>
+    <rect x="22" y="208" width="277" height="8" rx="4" fill="url(#barGreen)"/>
+  </g>
+
+  <!-- Right panel: Live background load example (analyze) -->
+  <g transform="translate(558, 128)">
+    <rect width="500" height="222" rx="14" fill="#121824" stroke="#1E293B" stroke-width="1.2"/>
+    <text x="22" y="32" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#F1F5F9">Ce qui tourne souvent avant de jouer</text>
+    <text x="22" y="50" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="11.5" fill="#64748B">Mesure en direct : DFWOptimizer-cli --analyze (sur 106 processus)</text>
+
+    <!-- Wallpaper Engine -->
+    <text x="22" y="82" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">Wallpaper Engine</text>
+    <text x="478" y="82" text-anchor="end" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FBBF24">639 Mo RAM · 981 Mo VRAM · 32 % GPU</text>
+    <rect x="22" y="90" width="456" height="12" rx="6" fill="#1E293B"/>
+    <rect x="22" y="90" width="420" height="12" rx="6" fill="url(#barAmber)"/>
+
+    <!-- IDE & WebView2 -->
+    <text x="22" y="126" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">IDE, Helpers &amp; WebView2</text>
+    <text x="478" y="126" text-anchor="end" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#38BDF8">282 Mo RAM · 112 Mo VRAM</text>
+    <rect x="22" y="134" width="456" height="12" rx="6" fill="#1E293B"/>
+    <rect x="22" y="134" width="186" height="12" rx="6" fill="#38BDF8"/>
+
+    <!-- Reassured protected bar -->
+    <rect x="22" y="160" width="456" height="46" rx="10" fill="#22C55E" fill-opacity="0.1" stroke="#22C55E" stroke-opacity="0.4"/>
+    <circle cx="40" cy="183" r="6" fill="#22C55E"/>
+    <text x="56" y="179" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#86EFAC">Restent ouverts et intacts pendant la partie</text>
+    <text x="56" y="196" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="11.5" fill="#CBD5E1">Discord · Spotify · Blitz · Overwolf · Valorant Tracker · Medal</text>
+  </g>
+
+  <!-- Bottom KPI strip: lifetime + tool speed -->
+  <g transform="translate(42, 368)">
+    <rect width="194" height="62" rx="12" fill="#0F172A" stroke="#1E293B"/>
+    <text x="16" y="24" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#64748B">DISQUE NETTOYÉ (CUMUL)</text>
+    <text x="16" y="49" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="20" font-weight="800" fill="#FBBF24">10,13 Go</text>
+
+    <rect x="206" y="0" width="194" height="62" rx="12" fill="#0F172A" stroke="#1E293B"/>
+    <text x="222" y="24" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#64748B">RAM LIBÉRÉE (CUMUL)</text>
+    <text x="222" y="49" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="20" font-weight="800" fill="#4ADE80">41,1 Go</text>
+
+    <rect x="412" y="0" width="194" height="62" rx="12" fill="#0F172A" stroke="#1E293B"/>
+    <text x="428" y="24" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#64748B">APPS MISES EN PAUSE</text>
+    <text x="428" y="49" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="20" font-weight="800" fill="#38BDF8">387</text>
+
+    <rect x="618" y="0" width="194" height="62" rx="12" fill="#0F172A" stroke="#1E293B"/>
+    <text x="634" y="24" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#64748B">TEST RÉSEAU COMPLET</text>
+    <text x="634" y="49" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="20" font-weight="800" fill="#C084FC">0,93 s (100/100)</text>
+
+    <rect x="824" y="0" width="192" height="62" rx="12" fill="#0F172A" stroke="#1E293B"/>
+    <text x="840" y="24" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#64748B">SCAN DISQUE (4 139 RÈGLES)</text>
+    <text x="840" y="49" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="20" font-weight="800" fill="#2DD4BF">7,25 s</text>
+  </g>
+
+  <text x="550" y="452" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="11" fill="#64748B">Note : mesures réelles relevées sur le PC de test (26/12/2026). FPS / 1% lows non mesurés par outil externe (CapFrameX / PresentMon).</text>
+</svg>

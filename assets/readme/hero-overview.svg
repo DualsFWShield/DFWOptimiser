@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 360" width="1100" height="360" role="img" aria-labelledby="title desc">
+  <title id="title">Vue d'ensemble de DFWOptimizer</title>
+  <desc id="desc">Les 4 piliers de DFWOptimizer : Mode Jeu Auto et Opti, Nettoyeur RAM, Nettoyeur Disque sûr, et Réseau et Ping.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1100" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#090C12"/>
+      <stop offset="100%" stop-color="#0D1526"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0" y1="0" x2="1100" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="35%" stop-color="#38BDF8"/>
+      <stop offset="70%" stop-color="#22C55E"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="glowCyan" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="1100" height="360" rx="20" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+  <rect x="36" y="0" width="1028" height="3" rx="1.5" fill="url(#accentBar)" opacity="0.85"/>
+  <circle cx="960" cy="40" r="140" fill="url(#glowCyan)"/>
+
+  <!-- Header -->
+  <text x="42" y="54" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#38BDF8" letter-spacing="1.6">EN UN COUP D'OEIL</text>
+  <text x="42" y="88" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="27" font-weight="700" fill="#F1F5F9">Tout ce qu'il faut pour jouer sereinement — sans rien casser</text>
+
+  <!-- Card 1: Mode Jeu Auto + Opti -->
+  <g transform="translate(42, 118)">
+    <rect width="238" height="170" rx="14" fill="#121824" stroke="#1E293B" stroke-width="1.2"/>
+    <rect width="238" height="4" rx="2" fill="#22C55E"/>
+    <rect x="18" y="20" width="42" height="42" rx="11" fill="#22C55E" fill-opacity="0.14" stroke="#22C55E" stroke-opacity="0.4"/>
+    <path d="M32 34 L32 48 L46 41 Z" fill="none" stroke="#22C55E" stroke-width="2.2" stroke-linejoin="round"/>
+    <text x="18" y="88" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">Mode Jeu Auto + Opti</text>
+    <text x="18" y="110" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#94A3B8">Détecte vos jeux et met en pause</text>
+    <text x="18" y="128" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#94A3B8">les applis lourdes. Garde Discord,</text>
+    <text x="18" y="146" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#86EFAC">Spotify, Blitz, Overwolf &amp; Tracker.</text>
+  </g>
+
+  <!-- Card 2: Nettoyeur RAM -->
+  <g transform="translate(298, 118)">
+    <rect width="238" height="170" rx="14" fill="#121824" stroke="#1E293B" stroke-width="1.2"/>
+    <rect width="238" height="4" rx="2" fill="#38BDF8"/>
+    <rect x="18" y="20" width="42" height="42" rx="11" fill="#38BDF8" fill-opacity="0.14" stroke="#38BDF8" stroke-opacity="0.4"/>
+    <path d="M41 29 L31 43 H39 L37 53 L47 39 H39 Z" fill="none" stroke="#38BDF8" stroke-width="2.2" stroke-linejoin="round"/>
+    <text x="18" y="88" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">Nettoyeur RAM</text>
+    <text x="18" y="110" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#94A3B8">Libère la mémoire bloquée avant</text>
+    <text x="18" y="128" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#94A3B8">et pendant la partie (anti-saccades).</text>
+    <text x="18" y="146" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#7DD3FC">Raccourci : Ctrl + Shift + M</text>
+  </g>
+
+  <!-- Card 3: Nettoyeur Disque -->
+  <g transform="translate(554, 118)">
+    <rect width="238" height="170" rx="14" fill="#121824" stroke="#1E293B" stroke-width="1.2"/>
+    <rect width="238" height="4" rx="2" fill="#F59E0B"/>
+    <rect x="18" y="20" width="42" height="42" rx="11" fill="#F59E0B" fill-opacity="0.14" stroke="#F59E0B" stroke-opacity="0.4"/>
+    <rect x="29" y="31" width="20" height="20" rx="4" fill="none" stroke="#F59E0B" stroke-width="2.2"/>
+    <path d="M29 43 H49 M39 36 H39.01" stroke="#F59E0B" stroke-width="2.2" stroke-linecap="round"/>
+    <text x="18" y="88" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">Nettoyeur Disque sûr</text>
+    <text x="18" y="110" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#94A3B8">Supprime les fichiers inutiles sans</text>
+    <text x="18" y="128" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#94A3B8">toucher à vos mots de passe,</text>
+    <text x="18" y="146" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#FCD34D">cookies ni shaders GPU par défaut.</text>
+  </g>
+
+  <!-- Card 4: Réseau & Diagnostic -->
+  <g transform="translate(810, 118)">
+    <rect width="248" height="170" rx="14" fill="#121824" stroke="#1E293B" stroke-width="1.2"/>
+    <rect width="248" height="4" rx="2" fill="#A855F7"/>
+    <rect x="18" y="20" width="42" height="42" rx="11" fill="#A855F7" fill-opacity="0.14" stroke="#A855F7" stroke-opacity="0.4"/>
+    <circle cx="39" cy="41" r="10" fill="none" stroke="#A855F7" stroke-width="2.2"/>
+    <path d="M32 41 H46 M39 31 C42 35 42 47 39 51 M39 31 C36 35 36 47 39 51" fill="none" stroke="#A855F7" stroke-width="1.6"/>
+    <text x="18" y="88" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">Réseau, Ping &amp; Santé PC</text>
+    <text x="18" y="110" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#94A3B8">Teste le ping, le DNS et le MTU</text>
+    <text x="18" y="128" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#94A3B8">en moins d'1 s. Tout est réversible</text>
+    <text x="18" y="146" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" fill="#D8B4FE">et restauré automatiquement.</text>
+  </g>
+
+  <!-- Trust ribbon -->
+  <g transform="translate(42, 308)">
+    <rect width="244" height="32" rx="16" fill="#0F172A" stroke="#22C55E" stroke-opacity="0.4"/>
+    <circle cx="20" cy="16" r="4.5" fill="#22C55E"/>
+    <text x="34" y="20.5" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">2,7 Mo de RAM en jeu</text>
+
+    <rect x="258" y="0" width="244" height="32" rx="16" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.4"/>
+    <circle cx="278" cy="16" r="4.5" fill="#38BDF8"/>
+    <text x="292" y="20.5" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">0 % risque anti-cheat</text>
+
+    <rect x="516" y="0" width="244" height="32" rx="16" fill="#0F172A" stroke="#F59E0B" stroke-opacity="0.4"/>
+    <circle cx="536" cy="16" r="4.5" fill="#F59E0B"/>
+    <text x="550" y="20.5" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">100 % gratuit &amp; sans pub</text>
+
+    <rect x="774" y="0" width="242" height="32" rx="16" fill="#0F172A" stroke="#A855F7" stroke-opacity="0.4"/>
+    <circle cx="794" cy="16" r="4.5" fill="#A855F7"/>
+    <text x="808" y="20.5" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">Zéro télémétrie (100 % local)</text>
+  </g>
+</svg>

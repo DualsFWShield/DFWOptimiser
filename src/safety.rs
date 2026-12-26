@@ -565,6 +565,11 @@ pub const FRIENDLY_APPS: &[(&str, &str, &str)] = &[
     ("overwolfhelper", "Overwolf Helper", "Overlay jeu"),
     ("overwolfhelper64", "Overwolf Helper", "Overlay jeu"),
     ("overwolflauncher", "Overwolf Launcher", "Overlay jeu"),
+    ("valoranttracker", "Valorant Tracker", "Overlay jeu"),
+    ("valorant tracker", "Valorant Tracker", "Overlay jeu"),
+    ("trackergg", "Tracker.gg", "Overlay jeu"),
+    ("wooting-bg-service", "Wooting Service", "Périphériques"),
+    ("wootility", "Wootility", "Périphériques"),
     ("curseforge", "CurseForge", "Mods"),
     ("blitz", "Blitz.gg", "Overlay jeu"),
     ("porofessor", "Porofessor", "Overlay jeu"),
@@ -837,32 +842,148 @@ pub fn is_known_stoppable_app(name: &str) -> bool {
     friendly_app_info(name).is_some()
 }
 
-/// Applications vocales, musique et overlays ignorées par défaut lors de l'armement en masse « STK ».
+/// Applications vocales, musique, overlays, trackers, clips et périphériques actifs en jeu
+/// ignorées par défaut lors de l'armement en masse « STK » et protégées inconditionnellement
+/// lors de la configuration automatique.
 pub const VOICE_OVERLAY_AND_MUSIC_APPS: &[&str] = &[
+    // Vocal / Audio / Chat en jeu
     "discord",
     "discordptb",
     "discordcanary",
+    "discordsystemhelper",
+    "discord helper (crash handler)",
+    "vesktop",
+    "vencord",
+    "guilded",
+    "teamspeak",
+    "ts3client_win64",
+    "ts5client",
+    "mumble",
+    "voicemeeter",
+    "voicemeeterpro",
+    "voicemeeter8",
+    "voicemod",
+    "voicemoddesktop",
+    "dfw-audio",
+    "dfwaudio",
+    "nvidia broadcast",
+    "streamdeck",
+    "steelseriesgg",
+    "steelseriesprism",
+    "steelseriesmoments",
+    // Musique
     "spotify",
+    "spotifylauncher",
+    "spotifyxboxgamebarwebview",
+    "applemusic",
+    "deezer",
+    "tidal",
+    "itunes",
+    "foobar2000",
+    "musicbee",
+    "ytmdesktop",
+    // Overlays, Trackers & Clips en jeu
+    "blitz",
+    "blitzupdater",
     "overwolf",
     "overwolfbrowser",
     "overwolfhelper",
     "overwolfhelper64",
+    "overwolflauncher",
+    "valoranttracker",
+    "valorant tracker",
+    "tracker",
+    "trackergg",
+    "tracker.gg",
+    "trn",
+    "trntracker",
+    "porofessor",
+    "mobalytics",
+    "u.gg",
+    "ugg",
+    "facecheck",
+    "opgg",
+    "op.gg",
+    "senpai",
+    "zar",
+    "lolwiz",
+    "curseforge",
     "medal",
     "medalencoder",
-    "blitz",
-    "porofessor",
+    "outplayed",
+    "insights-capture",
     "obs64",
     "obs32",
     "streamlabs obs",
-    "teamspeak",
-    "ts3client_win64",
-    "mumble",
+    "streamlabs",
+    "nvidia share",
+    "nvidia overlay",
+    "nvidiaapp",
+    "geforceexperience",
+    "rtss",
+    "msiafterburner",
+    "capframex",
+    "hwinfo64",
+    "losslessscaling",
+    "crosshairx",
+    "exitlag",
+    "wtfast",
+    "gearup",
+    // Périphériques / Ventilation actifs en jeu
+    "lghub",
+    "lghub_agent",
+    "lghub_system_tray",
+    "rzsynapse",
+    "razercentral",
+    "icue",
+    "fancontrol",
+    "wooting",
+    "wooting-bg-service",
+    "wootility",
 ];
+
+const IN_GAME_COMPANION_SUBSTRINGS: &[&str] = &[
+    "discord",
+    "spotify",
+    "overwolf",
+    "blitz",
+    "valorant tracker",
+    "valoranttracker",
+    "tracker.gg",
+    "trackergg",
+    "trntracker",
+    "porofessor",
+    "mobalytics",
+    "outplayed",
+    "medal",
+    "voicemeeter",
+    "voicemod",
+    "teamspeak",
+    "streamlabs",
+    "afterburner",
+    "rivatuner",
+    "wooting",
+    "exitlag",
+];
+
+/// Indique si le processus est une application compagnon utilisée en jeu (vocal, musique,
+/// overlay, tracker, clips ou périphériques) protégée inconditionnellement par la config auto.
+pub fn is_in_game_companion_app(name: &str) -> bool {
+    let norm = normalize_process_name(name);
+    if norm.is_empty() {
+        return false;
+    }
+    if VOICE_OVERLAY_AND_MUSIC_APPS.contains(&norm.as_str()) {
+        return true;
+    }
+    IN_GAME_COMPANION_SUBSTRINGS
+        .iter()
+        .any(|needle| norm.contains(needle))
+}
 
 /// Indique si l'application fait partie des outils vocal / musique / overlays courants.
 pub fn is_voice_overlay_or_music_app(name: &str) -> bool {
-    let norm = normalize_process_name(name);
-    VOICE_OVERLAY_AND_MUSIC_APPS.contains(&norm.as_str())
+    is_in_game_companion_app(name)
 }
 
 #[cfg(test)]
@@ -1170,6 +1291,74 @@ mod tests {
                     .all(|s| normalize_service_name(s.name) != proc_norm),
                 "Conflit STK processus/service pour '{}'",
                 entry.exe_name
+            );
+        }
+    }
+
+    #[test]
+    fn protects_in_game_companion_apps_and_allows_regular_background_apps() {
+        let protected = [
+            "Discord.exe",
+            "DiscordPTB.exe",
+            "DiscordCanary.exe",
+            "DiscordSystemHelper.exe",
+            "Discord Helper (Crash Handler).exe",
+            "Vesktop.exe",
+            "Blitz.exe",
+            "BlitzUpdater.exe",
+            "Spotify.exe",
+            "SpotifyLauncher.exe",
+            "SpotifyXboxGamebarWebView.exe",
+            "Overwolf.exe",
+            "OverwolfBrowser.exe",
+            "OverwolfHelper.exe",
+            "OverwolfHelper64.exe",
+            "Valorant Tracker.exe",
+            "ValorantTracker.exe",
+            "Tracker.gg.exe",
+            "TrackerGG.exe",
+            "TrnTracker.exe",
+            "Medal.exe",
+            "MedalEncoder.exe",
+            "Outplayed.exe",
+            "obs64.exe",
+            "Streamlabs OBS.exe",
+            "Porofessor.exe",
+            "Mobalytics.exe",
+            "Voicemeeter.exe",
+            "VoicemeeterPro.exe",
+            "VoicemodDesktop.exe",
+            "RTSS.exe",
+            "MSIAfterburner.exe",
+            "RivaTunerStatisticsServer.exe",
+            "Wooting-bg-service.exe",
+            "Wootility.exe",
+            "ExitLag.exe",
+            "dfw-audio.exe",
+        ];
+        for app in protected {
+            assert!(
+                is_in_game_companion_app(app),
+                "{app} doit être protégée comme compagnon en jeu"
+            );
+            assert!(
+                is_voice_overlay_or_music_app(app),
+                "{app} doit être couverte par is_voice_overlay_or_music_app"
+            );
+        }
+
+        let regular = [
+            "brave.exe",
+            "chrome.exe",
+            "Widgets.exe",
+            "OneDrive.exe",
+            "wallpaper64.exe",
+            "RustDesk.exe",
+        ];
+        for app in regular {
+            assert!(
+                !is_in_game_companion_app(app),
+                "{app} ne doit pas être protégée comme compagnon en jeu"
             );
         }
     }

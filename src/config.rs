@@ -131,6 +131,9 @@ pub struct Config {
     /// Langue d'affichage de l'interface (`fr` ou `en`).
     #[serde(default)]
     pub language: crate::i18n::Lang,
+    /// Indique si le tutoriel de démarrage (Opti) a été terminé ou ignoré.
+    #[serde(default)]
+    pub onboarding_completed: bool,
     /// Démarre automatiquement DFWOptimizer minimisé dans la zone de notification à l'ouverture de session Windows.
     #[serde(default = "default_true")]
     pub start_with_windows: bool,
@@ -208,6 +211,7 @@ impl Default for Config {
             auto_optimize_on_game_start: true,
             auto_check_updates: true,
             language: crate::i18n::Lang::Fr,
+            onboarding_completed: false,
             start_with_windows: true,
             minimize_to_tray_on_game_mode: false,
             manage_power_plan: true,
@@ -1310,6 +1314,19 @@ mod tests {
         let disabled: Config =
             serde_json::from_str(r#"{"start_with_windows": false}"#).unwrap();
         assert!(!disabled.start_with_windows);
+    }
+
+    #[test]
+    fn onboarding_completed_defaults_false_and_roundtrips() {
+        assert!(!Config::default().onboarding_completed);
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.onboarding_completed);
+
+        let mut cfg = Config::default();
+        cfg.onboarding_completed = true;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: Config = serde_json::from_str(&json).unwrap();
+        assert!(parsed.onboarding_completed);
     }
 
     #[test]

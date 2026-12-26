@@ -8,6 +8,8 @@ pub mod view_model;
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod opti;
+#[cfg(windows)]
 mod theme;
 #[cfg(windows)]
 mod tray;

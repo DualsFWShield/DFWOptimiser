@@ -790,3 +790,53 @@ pub fn scrollable_style(p: Palette) -> impl Fn(&Theme, scrollable::Status) -> sc
 pub fn svg_tint(color: Color) -> impl Fn(&Theme, svg::Status) -> svg::Style {
     move |_t, _s| svg::Style { color: Some(color) }
 }
+
+pub fn modal_backdrop(p: Palette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(if p.dark {
+            rgba(0x04070D, 0.78)
+        } else {
+            rgba(0x0F172A, 0.48)
+        })),
+        ..Default::default()
+    }
+}
+
+pub fn modal_card(p: Palette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(p.surface)),
+        border: Border {
+            color: p.border_strong,
+            width: 1.0,
+            radius: 18.0.into(),
+        },
+        shadow: Shadow {
+            color: rgba(0x000000, if p.dark { 0.55 } else { 0.22 }),
+            offset: iced::Vector::new(0.0, 12.0),
+            blur_radius: 32.0,
+        },
+        text_color: Some(p.text),
+        ..Default::default()
+    }
+}
+
+pub fn opti_card(p: Palette, game_active: bool) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(if game_active {
+            p.success_soft
+        } else {
+            p.accent_soft
+        })),
+        border: Border {
+            color: if game_active {
+                p.success_border
+            } else {
+                p.accent_border
+            },
+            width: 1.0,
+            radius: 14.0.into(),
+        },
+        text_color: Some(p.text),
+        ..Default::default()
+    }
+}

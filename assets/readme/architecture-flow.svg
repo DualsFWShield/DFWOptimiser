@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 340" width="1100" height="340" role="img" aria-labelledby="title desc">
+  <title id="title">Fonctionnement de DFWOptimizer</title>
+  <desc id="desc">Cycle en 5 étapes : Veille discrète, Détection passive du jeu, Snapshot et Boost, Pendant la partie, puis Restauration automatique.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1100" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#090C12"/>
+    </linearGradient>
+    <linearGradient id="loopLine" x1="130" y1="0" x2="970" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#22C55E"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="1100" height="340" rx="20" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <text x="42" y="48" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#38BDF8" letter-spacing="1.6">FONCTIONNEMENT AUTOMATIQUE</text>
+  <text x="42" y="82" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="25" font-weight="700" fill="#F1F5F9">Du lancement du jeu jusqu'au retour au bureau — sans rien faire</text>
+
+  <!-- Step 1 -->
+  <g transform="translate(42, 110)">
+    <rect width="184" height="160" rx="14" fill="#121824" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <circle cx="30" cy="30" r="14" fill="#38BDF8" fill-opacity="0.18"/>
+    <text x="30" y="35" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13" font-weight="800" fill="#38BDF8">1</text>
+    <text x="16" y="68" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#F1F5F9">Veille discrète</text>
+    <text x="16" y="92" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">Icône près de l'horloge.</text>
+    <text x="16" y="110" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">Attend que vous lanciez</text>
+    <text x="16" y="128" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">un jeu.</text>
+    <rect x="16" y="136" width="128" height="18" rx="9" fill="#38BDF8" fill-opacity="0.14"/>
+    <text x="80" y="149" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#7DD3FC">2,7 Mo · 0,1 % CPU</text>
+  </g>
+
+  <path d="M230 190 H245 M240 184 L246 190 L240 196" fill="none" stroke="#38BDF8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Step 2 -->
+  <g transform="translate(250, 110)">
+    <rect width="184" height="160" rx="14" fill="#121824" stroke="#3B82F6" stroke-opacity="0.45"/>
+    <circle cx="30" cy="30" r="14" fill="#3B82F6" fill-opacity="0.18"/>
+    <text x="30" y="35" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13" font-weight="800" fill="#60A5FA">2</text>
+    <text x="16" y="68" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#F1F5F9">Jeu détecté</text>
+    <text x="16" y="92" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">Steam, Riot, Epic, Xbox</text>
+    <text x="16" y="110" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">ou plein écran.</text>
+    <text x="16" y="128" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">Anti-cheats intacts.</text>
+    <rect x="16" y="136" width="128" height="18" rx="9" fill="#3B82F6" fill-opacity="0.14"/>
+    <text x="80" y="149" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#93C5FD">Lecture 100 % passive</text>
+  </g>
+
+  <path d="M438 190 H453 M448 184 L454 190 L448 196" fill="none" stroke="#F59E0B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Step 3 -->
+  <g transform="translate(458, 110)">
+    <rect width="184" height="160" rx="14" fill="#121824" stroke="#F59E0B" stroke-opacity="0.45"/>
+    <circle cx="30" cy="30" r="14" fill="#F59E0B" fill-opacity="0.18"/>
+    <text x="30" y="35" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13" font-weight="800" fill="#FBBF24">3</text>
+    <text x="16" y="68" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#F1F5F9">Photo &amp; Boost</text>
+    <text x="16" y="92" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">Sauvegarde l'état actuel,</text>
+    <text x="16" y="110" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">ferme les apps lourdes,</text>
+    <text x="16" y="128" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">purge la RAM &amp; booste.</text>
+    <rect x="16" y="136" width="152" height="18" rx="9" fill="#F59E0B" fill-opacity="0.14"/>
+    <text x="92" y="149" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#FCD34D">Garde Discord / Spotify…</text>
+  </g>
+
+  <path d="M646 190 H661 M656 184 L662 190 L656 196" fill="none" stroke="#22C55E" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Step 4 -->
+  <g transform="translate(666, 110)">
+    <rect width="184" height="160" rx="14" fill="#121824" stroke="#22C55E" stroke-opacity="0.6"/>
+    <circle cx="30" cy="30" r="14" fill="#22C55E" fill-opacity="0.22"/>
+    <text x="30" y="35" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13" font-weight="800" fill="#4ADE80">4</text>
+    <text x="16" y="68" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#F1F5F9">Pendant la partie</text>
+    <text x="16" y="92" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">Anti-stutter si la RAM</text>
+    <text x="16" y="110" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">libre passe sous 20 %.</text>
+    <text x="16" y="128" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">Réseau &amp; énergie optim.</text>
+    <rect x="16" y="136" width="136" height="18" rx="9" fill="#22C55E" fill-opacity="0.16"/>
+    <text x="84" y="149" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#86EFAC">0 Mo VRAM consommé</text>
+  </g>
+
+  <path d="M854 190 H869 M864 184 L870 190 L864 196" fill="none" stroke="#14B8A6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Step 5 -->
+  <g transform="translate(874, 110)">
+    <rect width="184" height="160" rx="14" fill="#121824" stroke="#14B8A6" stroke-opacity="0.5"/>
+    <circle cx="30" cy="30" r="14" fill="#14B8A6" fill-opacity="0.2"/>
+    <text x="30" y="35" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13" font-weight="800" fill="#2DD4BF">5</text>
+    <text x="16" y="68" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#F1F5F9">Retour à la normale</text>
+    <text x="16" y="92" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">Rouvre exactement vos</text>
+    <text x="16" y="110" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">applis, services Windows</text>
+    <text x="16" y="128" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="12" fill="#94A3B8">et mode d'alimentation.</text>
+    <rect x="16" y="136" width="144" height="18" rx="9" fill="#14B8A6" fill-opacity="0.14"/>
+    <text x="88" y="149" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#5EEAD4">Sûr même après un crash</text>
+  </g>
+
+  <!-- Return loop arrow -->
+  <path d="M966 270 V298 Q966 306 958 306 H142 Q134 306 134 298 V276" fill="none" stroke="url(#loopLine)" stroke-width="2" stroke-dasharray="6 5" opacity="0.8"/>
+  <path d="M129 282 L134 274 L139 282" fill="none" stroke="#38BDF8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="435" y="295" width="230" height="22" rx="11" fill="#0B1120" stroke="#1E293B"/>
+  <text x="550" y="310" text-anchor="middle" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="11.5" font-weight="600" fill="#94A3B8">Prêt pour la session suivante</text>
+</svg>

@@ -1017,6 +1017,8 @@ mod tests {
             config: cfg,
             blocked_warnings: Vec::new(),
             analyzed_apps: std::sync::Arc::new(analyzed_apps),
+            auto_config_plan: None,
+            last_auto_config_summary: None,
             last_memory_clean: None,
             memory_clean_in_progress: false,
             disk_entries: std::sync::Arc::new(Vec::new()),

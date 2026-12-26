@@ -68,6 +68,9 @@ pub enum WorkerCommand {
     ToggleAutoOptimizeOnGameStart,
     ToggleAutoCheckUpdates,
     SetLanguage(Lang),
+    SetOnboardingCompleted(bool),
+    PreviewAutoConfigure,
+    ApplyAutoConfigure(crate::auto_config::AutoConfigureRequest),
     ToggleStartWithWindows,
     ToggleMinimizeToTrayOnGameMode,
     CheckForUpdates {
@@ -233,6 +236,8 @@ pub struct UiSnapshot {
     pub config: Config,
     pub blocked_warnings: Vec<String>,
     pub analyzed_apps: Arc<Vec<AnalyzedApp>>,
+    pub auto_config_plan: Option<Arc<crate::auto_config::AutoConfigurePlan>>,
+    pub last_auto_config_summary: Option<crate::auto_config::AutoConfigureSummary>,
     pub last_memory_clean: Option<MemoryCleanReport>,
     pub memory_clean_in_progress: bool,
     pub disk_entries: Arc<Vec<DiskEntryView>>,
@@ -284,6 +289,8 @@ impl UiSnapshot {
             config,
             blocked_warnings: Vec::new(),
             analyzed_apps: Arc::new(Vec::new()),
+            auto_config_plan: None,
+            last_auto_config_summary: None,
             last_memory_clean: None,
             memory_clean_in_progress: false,
             disk_entries: Arc::new(Vec::new()),
@@ -1172,6 +1179,14 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             Ok(Some(match lang {
                 Lang::Fr => "Langue : Français.".to_string(),
                 Lang::En => "Language: English.".to_string(),
+            }))
+        }
+        WorkerCommand::SetOnboardingCompleted(done) => {
+            cfg.onboarding_completed = *done;
+            Ok(Some(if *done {
+                "Tutoriel Opti terminé.".to_string()
+            } else {
+                "Tutoriel Opti réinitialisé.".to_string()
             }))
         }
         WorkerCommand::ToggleStartWithWindows => {
@@ -3276,6 +3291,79 @@ fn worker_loop(
                         Arc::clone(&notify),
                     );
                 }
+                WorkerCommand::PreviewAutoConfigure => {
+                    let apps = analyzer.sample(&active_config);
+                    let svcs = optimizer::enumerate_windows_services();
+                    let plan = crate::auto_config::build_plan(&active_config, &apps, &svcs);
+                    let svcs_arc = Arc::new(svcs);
+                    last_services_tick = Instant::now();
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.analyzed_apps = Arc::new(apps);
+                        s.live_services = svcs_arc;
+                        s.auto_config_plan = Some(Arc::new(plan));
+                    });
+                }
+                WorkerCommand::ApplyAutoConfigure(req) => {
+                    let summary = crate::auto_config::apply_plan(&mut active_config, &req);
+                    match active_config.save_to_path(&opts.config_path) {
+                        Ok(()) => {
+                            let warnings = active_config
+                                .validate()
+                                .map(|r| warnings_from_report(&r))
+                                .unwrap_or_default();
+                            let apps = analyzer.sample(&active_config);
+                            let svcs = optimizer::enumerate_windows_services();
+                            let plan = crate::auto_config::build_plan(&active_config, &apps, &svcs);
+                            let svcs_arc = Arc::new(svcs);
+                            last_services_tick = Instant::now();
+                            let is_en = active_config.language == Lang::En;
+                            let msg = if is_en {
+                                format!(
+                                    "{} added, {} re-enabled, {} service(s) armed, {} companion(s) preserved.",
+                                    summary.apps_added,
+                                    summary.apps_reenabled,
+                                    summary.services_enabled,
+                                    summary.companions_preserved
+                                )
+                            } else {
+                                format!(
+                                    "{} ajoutée(s), {} réactivée(s), {} service(s) armé(s), {} compagnon(s) protégé(s).",
+                                    summary.apps_added,
+                                    summary.apps_reenabled,
+                                    summary.services_enabled,
+                                    summary.companions_preserved
+                                )
+                            };
+                            let title = tr(
+                                active_config.language,
+                                "Opti — Configuration automatique appliquée",
+                                "Opti — Auto configuration applied",
+                            )
+                            .to_string();
+                            update_and_notify(&shared, notify.as_ref(), |s| {
+                                s.config = active_config.clone();
+                                s.blocked_warnings = warnings;
+                                s.analyzed_apps = Arc::new(apps);
+                                s.live_services = svcs_arc;
+                                s.auto_config_plan = Some(Arc::new(plan));
+                                s.last_auto_config_summary = Some(summary);
+                                s.push_log(format!("[OPTI] {msg}"));
+                                notify_user(s, NoticeTone::Success, title, msg);
+                            });
+                        }
+                        Err(err) => {
+                            update_and_notify(&shared, notify.as_ref(), |s| {
+                                s.push_log(format!("[ERREUR] Sauvegarde auto-config : {err}"));
+                                notify_user(
+                                    s,
+                                    NoticeTone::Error,
+                                    "Opti — Erreur",
+                                    format!("Sauvegarde impossible : {err}"),
+                                );
+                            });
+                        }
+                    }
+                }
                 WorkerCommand::ReleaseUiMemory => {
                     let released_disk = {
                         let s = shared.lock().unwrap();
@@ -3291,6 +3379,7 @@ fn worker_loop(
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.analyzed_apps = Arc::new(Vec::new());
                         s.live_services = Arc::new(Vec::new());
+                        s.auto_config_plan = None;
                         if released_disk {
                             s.disk_entries = Arc::new(Vec::new());
                             s.disk_loaded = false;
@@ -3408,6 +3497,7 @@ fn worker_loop(
                 WorkerCommand::ToggleAutoOptimizeOnGameStart
                 | WorkerCommand::ToggleAutoCheckUpdates
                 | WorkerCommand::SetLanguage(_)
+                | WorkerCommand::SetOnboardingCompleted(_)
                 | WorkerCommand::ToggleStartWithWindows
                 | WorkerCommand::ToggleMinimizeToTrayOnGameMode
                 | WorkerCommand::ToggleProcess(_)
@@ -5056,5 +5146,19 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn onboarding_completed_command_toggles_config_flag() {
+        let mut cfg = Config::default();
+        assert!(!cfg.onboarding_completed);
+        apply_config_command(&mut cfg, &WorkerCommand::SetOnboardingCompleted(true))
+            .unwrap()
+            .unwrap();
+        assert!(cfg.onboarding_completed);
+        apply_config_command(&mut cfg, &WorkerCommand::SetOnboardingCompleted(false))
+            .unwrap()
+            .unwrap();
+        assert!(!cfg.onboarding_completed);
     }
 }
