@@ -18,6 +18,7 @@ fn parse_args() -> Result<LaunchAction, String> {
         config_path: cli::default_config_path(),
         state_path: cli::default_state_path(),
         start_minimized: false,
+        sync_os_startup: true,
         updated_to: None,
     };
     let mut cleanup_update: Option<PathBuf> = None;

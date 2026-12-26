@@ -121,6 +121,43 @@ impl DryRunReport {
     }
 }
 
+/// Rassemble le PID courant, tout processus correspondant à DFWOptimizer/ses variantes,
+/// ainsi que l'ensemble de leurs descendants.
+fn collect_all_self_pids(running: &[RunningProcess]) -> HashSet<u32> {
+    let mut roots: Vec<u32> = vec![std::process::id()];
+    for p in running {
+        if safety::is_self_process(&p.name) && !roots.contains(&p.pid) {
+            roots.push(p.pid);
+        }
+    }
+    let mut tree = detect::collect_descendant_pids(running, &roots);
+    for pid in roots {
+        tree.insert(pid);
+    }
+    tree
+}
+
+/// Défense en profondeur : identifie DFWOptimizer par PID, arbre de descendants, nom ou chemin d'exécutable.
+fn is_self_pid_or_exe(
+    pid: u32,
+    proc_name: Option<&str>,
+    self_tree: Option<&HashSet<u32>>,
+) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    if self_tree.map(|t| t.contains(&pid)).unwrap_or(false) {
+        return true;
+    }
+    if proc_name.map(safety::is_self_process).unwrap_or(false) {
+        return true;
+    }
+    query_process_image_path(pid)
+        .as_deref()
+        .map(safety::is_self_executable_path)
+        .unwrap_or(false)
+}
+
 /// Retourne la règle active correspondant au processus si et seulement s'il n'est pas
 /// bloqué par la denylist ni par `watch_processes` ni par `whitelist_processes` ni égal au processus courant.
 fn match_allowed_rule<'a>(
@@ -128,7 +165,7 @@ fn match_allowed_rule<'a>(
     pid: u32,
     config: &'a Config,
 ) -> Option<&'a ProcessRule> {
-    if pid == std::process::id() {
+    if pid == std::process::id() || safety::is_self_process(proc_name) {
         return None;
     }
     if safety::is_process_denied(proc_name) {
@@ -881,7 +918,8 @@ unsafe extern "system" fn enum_top_level_visible_cb(
     };
     if matched {
         ctx.pids.insert(resolved_pid);
-        if ctx.send_close {
+        let self_pid = std::process::id();
+        if ctx.send_close && win_pid != self_pid && resolved_pid != self_pid {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             ctx.sent_count += 1;
         }
@@ -926,15 +964,24 @@ fn send_wm_close_to_main_windows(target_pids: &HashSet<u32>) -> usize {
     if target_pids.is_empty() {
         return 0;
     }
-    let uwp_host_pids: HashSet<u32> = detect::enumerate_processes()
-        .unwrap_or_default()
+    let running = detect::enumerate_processes().unwrap_or_default();
+    let self_tree = collect_all_self_pids(&running);
+    let filtered_targets: HashSet<u32> = target_pids
+        .iter()
+        .copied()
+        .filter(|&pid| pid > 4 && !is_self_pid_or_exe(pid, None, Some(&self_tree)))
+        .collect();
+    if filtered_targets.is_empty() {
+        return 0;
+    }
+    let uwp_host_pids: HashSet<u32> = running
         .into_iter()
         .filter(|p| safety::normalize_process_name(&p.name) == "applicationframehost")
         .map(|p| p.pid)
         .collect();
     let mut ctx = VisibleWindowCtx {
         pids: HashSet::new(),
-        target_filter: Some(target_pids.clone()),
+        target_filter: Some(filtered_targets),
         uwp_host_pids,
         send_close: true,
         sent_count: 0,
@@ -960,6 +1007,9 @@ fn terminate_pid(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
+    if pid <= 4 || is_self_pid_or_exe(pid, None, None) {
+        return false;
+    }
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
         if handle.is_null() {
@@ -1079,19 +1129,24 @@ fn close_target_groups(
     use std::thread;
     use std::time::{Duration, Instant};
 
-    let self_pid = std::process::id();
+    let initial_running = detect::enumerate_processes().unwrap_or_default();
+    let self_tree = collect_all_self_pids(&initial_running);
     let mut safe_groups: Vec<(&TargetGroup<'_>, Vec<u32>)> = Vec::new();
     let mut all_target_pids = HashSet::new();
 
     for group in groups {
-        if safety::is_process_denied(&group.display_name) {
+        if safety::is_self_process(&group.display_name)
+            || safety::is_process_denied(&group.display_name)
+        {
             continue;
         }
         let pids: Vec<u32> = group
             .pids
             .iter()
             .copied()
-            .filter(|&pid| pid != self_pid && pid > 4)
+            .filter(|&pid| {
+                pid > 4 && !is_self_pid_or_exe(pid, Some(&group.display_name), Some(&self_tree))
+            })
             .collect();
         if pids.is_empty() {
             continue;
@@ -1107,7 +1162,6 @@ fn close_target_groups(
     }
 
     // Phase 1 : WM_CLOSE uniquement sur les fenêtres principales visibles
-    let initial_running = detect::enumerate_processes().unwrap_or_default();
     let initial_visible = collect_visible_main_window_pids(&initial_running, Some(&all_target_pids));
     let sent = send_wm_close_to_main_windows(&all_target_pids);
     if verbose {
@@ -1563,9 +1617,13 @@ pub fn simulate_dry_run(config: &Config, verbose: bool) -> DryRunReport {
     }
 
     if let Ok(processes) = detect::enumerate_processes() {
+        let self_tree = collect_all_self_pids(&processes);
         let mut seen_wl = HashSet::new();
         let (_game_wl_name, game_wl_processes) = active_game_whitelist(config, &processes);
         for proc_info in processes {
+            if self_tree.contains(&proc_info.pid) || safety::is_self_process(&proc_info.name) {
+                continue;
+            }
             let norm = safety::normalize_process_name(&proc_info.name);
             if game_wl_processes.contains(&norm) {
                 let has_enabled_rule = config.kill_processes.iter().any(|r| {
@@ -1680,11 +1738,9 @@ fn run_close_phase(
     matched_services: &mut Vec<String>,
 ) -> Result<(), String> {
     // 1. Snapshot AVANT fermeture : énumère tous les processus et protège l'arbre propre
-    //    de DFWOptimizer (y compris ses propres processus enfants WebView2).
+    //    de DFWOptimizer (y compris ses variantes, binaires renommés et descendants).
     let running = detect::enumerate_processes().unwrap_or_default();
-    let self_pid = std::process::id();
-    let mut self_tree = detect::collect_descendant_pids(&running, &[self_pid]);
-    self_tree.insert(self_pid);
+    let self_tree = collect_all_self_pids(&running);
 
     let service_pid_map = map_own_process_service_pids();
     let mut grouped_procs: HashMap<String, Vec<&RunningProcess>> = HashMap::new();
@@ -1708,7 +1764,7 @@ fn run_close_phase(
     let mut game_wl_preserved: HashSet<String> = HashSet::new();
 
     for proc_info in &running {
-        if self_tree.contains(&proc_info.pid) {
+        if self_tree.contains(&proc_info.pid) || safety::is_self_process(&proc_info.name) {
             continue;
         }
         let norm = safety::normalize_process_name(&proc_info.name);
@@ -2664,5 +2720,34 @@ mod tests {
             classify_service_start_poll(1, 0, 5, 400),
             ServiceStartPoll::Failed(0, 5)
         );
+    }
+
+    #[test]
+    fn self_protection_never_matches_current_pid_or_dfwoptimizer_variants() {
+        let mut cfg = Config::default();
+        let current_exe = safety::current_exe_normalized_name()
+            .expect("current exe name")
+            .to_string();
+        for candidate in [
+            "DFWOptimizer.exe".to_string(),
+            "DFWOptimiser.exe".to_string(),
+            "DFWOptimizer-cli.exe".to_string(),
+            current_exe.clone(),
+        ] {
+            cfg.kill_processes.push(ProcessRule {
+                name: candidate,
+                category: ResourceCategory::Ram,
+                enabled: true,
+                force_kill: true,
+                relaunch_on_exit: false,
+                note: String::new(),
+            });
+        }
+        let self_pid = std::process::id();
+        assert!(match_allowed_rule("chrome.exe", self_pid, &cfg).is_none());
+        assert!(match_allowed_rule("DFWOptimizer.exe", 99_999, &cfg).is_none());
+        assert!(match_allowed_rule("DFWOptimiser.exe", 99_999, &cfg).is_none());
+        assert!(match_allowed_rule("DFWOptimizer-cli.exe", 99_999, &cfg).is_none());
+        assert!(match_allowed_rule(&current_exe, 99_999, &cfg).is_none());
     }
 }

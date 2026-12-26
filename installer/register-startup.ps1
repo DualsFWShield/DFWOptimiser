@@ -15,6 +15,7 @@ $LegacyTaskName = 'gamemode-rs'
 if ($Action -eq 'Uninstall') {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'DFWOptimizer' -ErrorAction SilentlyContinue
     exit 0
 }
 
@@ -27,9 +28,11 @@ $WorkDir = Split-Path -Parent $ExePath
 # Remplace proprement une tâche existante lors d'une mise à jour / migration
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'DFWOptimizer' -ErrorAction SilentlyContinue
 
 $TaskAction = New-ScheduledTaskAction -Execute $ExePath -Argument $Arguments -WorkingDirectory $WorkDir
 $TaskTrigger = New-ScheduledTaskTrigger -AtLogOn
+$TaskTrigger.Delay = 'PT0S'
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $TaskPrincipal = New-ScheduledTaskPrincipal -UserId $CurrentUser -LogonType Interactive -RunLevel Highest
 $TaskSettings = New-ScheduledTaskSettingsSet `
@@ -39,6 +42,7 @@ $TaskSettings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -MultipleInstances IgnoreNew `
     -Hidden
+$TaskSettings.Priority = 4
 
 Register-ScheduledTask `
     -TaskName $TaskName `

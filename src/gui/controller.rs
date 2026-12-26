@@ -68,6 +68,7 @@ pub enum WorkerCommand {
     ToggleAutoOptimizeOnGameStart,
     ToggleAutoCheckUpdates,
     SetLanguage(Lang),
+    ToggleStartWithWindows,
     ToggleMinimizeToTrayOnGameMode,
     CheckForUpdates {
         manual: bool,
@@ -355,8 +356,10 @@ impl GuiController {
     pub fn spawn(opts: GuiOptions, notify: Box<dyn Fn() + Send + Sync + 'static>) -> Self {
         let (tx, rx) = mpsc::channel();
         let elevated = win_utils::is_elevated();
-        let initial_config = ensure_and_load_config(&opts.config_path)
-            .map(|(cfg, _)| cfg)
+        let initial_load = ensure_and_load_config(&opts.config_path);
+        let initial_config = initial_load
+            .as_ref()
+            .map(|(cfg, _)| cfg.clone())
             .unwrap_or_default();
         let shared = Arc::new(Mutex::new(UiSnapshot::new(initial_config, elevated)));
         let worker_shared = Arc::clone(&shared);
@@ -365,7 +368,7 @@ impl GuiController {
         let handle = thread::Builder::new()
             .name("dfw-optimizer-worker".to_string())
             .spawn(move || {
-                worker_loop(opts, rx, worker_shared, notify_arc);
+                worker_loop(opts, initial_load, rx, worker_shared, notify_arc);
             })
             .expect("Impossible de démarrer le thread de fond DFWOptimizer");
 
@@ -594,6 +597,11 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             if trimmed.is_empty() {
                 return Err("Nom de processus vide.".to_string());
             }
+            if safety::is_self_process(trimmed) {
+                return Err(format!(
+                    "'{trimmed}' est déjà protégé automatiquement par DFWOptimizer."
+                ));
+            }
             let norm = safety::normalize_process_name(trimmed);
             if !cfg
                 .relaunch_exclusions
@@ -784,9 +792,18 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             }
             let mut normalized = profile.clone();
             normalized.game = game_trimmed.to_string();
-            normalized
-                .extra_kill_processes
-                .retain(|p| !p.trim().is_empty());
+            let before_extra = normalized.extra_kill_processes.len();
+            normalized.extra_kill_processes.retain(|p| {
+                let t = p.trim();
+                !t.is_empty() && !safety::is_self_process(t) && !safety::is_process_denied(t)
+            });
+            if before_extra > 0
+                && normalized.extra_kill_processes.is_empty()
+                && profile.extra_kill_processes.iter().any(|p| safety::is_self_process(p))
+                && normalized.is_empty()
+            {
+                return Err("DFWOptimizer ne peut pas être fermé par un profil de jeu.".to_string());
+            }
             if let Some(existing) = cfg
                 .game_profiles
                 .iter_mut()
@@ -822,6 +839,11 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             }
             if proc_trimmed.is_empty() {
                 return Err("Nom d'application vide.".to_string());
+            }
+            if safety::is_self_process(proc_trimmed) {
+                return Err(format!(
+                    "'{proc_trimmed}' est déjà protégé automatiquement par DFWOptimizer."
+                ));
             }
             if detect::is_game_launcher_or_non_game(game_trimmed) {
                 return Err(format!(
@@ -874,6 +896,11 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             }
             if proc_trimmed.is_empty() {
                 return Err("Nom d'application vide.".to_string());
+            }
+            if safety::is_self_process(proc_trimmed) {
+                return Err(format!(
+                    "'{proc_trimmed}' est déjà protégé automatiquement par DFWOptimizer."
+                ));
             }
             if detect::is_game_launcher_or_non_game(game_trimmed) {
                 return Err(format!(
@@ -995,6 +1022,11 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 return Err("Nom de processus vide.".to_string());
+            }
+            if safety::is_self_process(trimmed) {
+                return Err(format!(
+                    "'{trimmed}' est déjà protégé automatiquement par DFWOptimizer."
+                ));
             }
             let target_norm = safety::normalize_process_name(trimmed);
             if !cfg
@@ -1142,6 +1174,17 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
                 Lang::En => "Language: English.".to_string(),
             }))
         }
+        WorkerCommand::ToggleStartWithWindows => {
+            cfg.start_with_windows = !cfg.start_with_windows;
+            Ok(Some(format!(
+                "Démarrer minimisé avec Windows : {}",
+                if cfg.start_with_windows {
+                    "activé"
+                } else {
+                    "désactivé"
+                }
+            )))
+        }
         WorkerCommand::ToggleMinimizeToTrayOnGameMode => {
             cfg.minimize_to_tray_on_game_mode = !cfg.minimize_to_tray_on_game_mode;
             Ok(Some(format!(
@@ -1263,6 +1306,11 @@ pub fn apply_config_command(cfg: &mut Config, cmd: &WorkerCommand) -> Result<Opt
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 return Err("Nom de processus vide.".to_string());
+            }
+            if safety::is_self_process(trimmed) {
+                return Err(format!(
+                    "'{trimmed}' est déjà protégé automatiquement par DFWOptimizer."
+                ));
             }
             let norm = safety::normalize_process_name(trimmed);
             if !cfg
@@ -2665,6 +2713,7 @@ pub fn is_window_open_and_foreground(hwnd: u64, focused_hint: bool) -> bool {
 
 fn worker_loop(
     opts: GuiOptions,
+    initial_load: Result<(Config, ValidationReport), String>,
     rx: Receiver<WorkerCommand>,
     shared: Arc<Mutex<UiSnapshot>>,
     notify: Arc<dyn Fn() + Send + Sync + 'static>,
@@ -2684,7 +2733,13 @@ fn worker_loop(
     let update_busy = Arc::new(AtomicBool::new(false));
     let update_cancel = Arc::new(AtomicBool::new(false));
     let startup_at = Instant::now();
+    let auto_update_delay = if opts.start_minimized {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(4)
+    };
     let mut auto_update_checked = false;
+    let mut startup_os_synced = false;
     let net_runtime = Arc::new(Mutex::new(NetworkRuntime::default()));
     let mut live_sampler = metrics::LiveMetricsSampler::new();
     let mut ui_hwnd: u64 = 0;
@@ -2696,9 +2751,12 @@ fn worker_loop(
     let mut last_bg_poll = Instant::now();
     let mut last_observed_game: Option<String> = None;
     let mut analyzer = ProcessAnalyzer::new();
-    let mut active_config = match ensure_and_load_config(&opts.config_path) {
+    let mut active_config = match initial_load {
         Ok((mut cfg, report)) => {
-            if cfg.sanitize_detected_games() | cfg.sanitize_system_vs_app_separation() {
+            if cfg.sanitize_detected_games()
+                | cfg.sanitize_system_vs_app_separation()
+                | cfg.sanitize_self_protection()
+            {
                 let _ = cfg.save_to_path(&opts.config_path);
             }
             let warnings = warnings_from_report(&report);
@@ -2751,6 +2809,7 @@ fn worker_loop(
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.push_log("Démarrage en zone de notification (télémétrie en pause).");
         });
+        win_utils::trim_current_process_working_set();
     } else {
         let initial_metrics = live_sampler.sample_live();
         let initial_apps = analyzer.sample(&active_config);
@@ -3172,7 +3231,7 @@ fn worker_loop(
                         spawn_update_install(
                             rel,
                             opts.config_path.clone(),
-                            opts.start_minimized,
+                            ui_hwnd == 0,
                             Arc::clone(&update_busy),
                             Arc::clone(&update_cancel),
                             Arc::clone(&shared),
@@ -3294,6 +3353,7 @@ fn worker_loop(
                     Ok((mut imported, report)) => {
                         imported.sanitize_detected_games();
                         imported.sanitize_system_vs_app_separation();
+                        imported.sanitize_self_protection();
                         match imported.save_to_path(&opts.config_path) {
                             Ok(()) => {
                                 active_config = imported;
@@ -3348,6 +3408,7 @@ fn worker_loop(
                 WorkerCommand::ToggleAutoOptimizeOnGameStart
                 | WorkerCommand::ToggleAutoCheckUpdates
                 | WorkerCommand::SetLanguage(_)
+                | WorkerCommand::ToggleStartWithWindows
                 | WorkerCommand::ToggleMinimizeToTrayOnGameMode
                 | WorkerCommand::ToggleProcess(_)
                 | WorkerCommand::ToggleForceKill(_)
@@ -3403,6 +3464,8 @@ fn worker_loop(
                                     .unwrap_or_default();
                                 let refreshed = analyzer.sample(&active_config);
                                 let is_arm_stk = matches!(cmd, WorkerCommand::ArmAllStk { .. });
+                                let is_toggle_startup =
+                                    matches!(cmd, WorkerCommand::ToggleStartWithWindows);
                                 let should_refresh_gamer = matches!(cmd, WorkerCommand::SetLanguage(_))
                                     && {
                                         let s = shared.lock().unwrap();
@@ -3422,6 +3485,14 @@ fn worker_loop(
                                         );
                                     }
                                 });
+                                if is_toggle_startup && opts.sync_os_startup {
+                                    spawn_startup_sync(
+                                        active_config.start_with_windows,
+                                        false,
+                                        Arc::clone(&shared),
+                                        Arc::clone(&notify),
+                                    );
+                                }
                                 if should_refresh_gamer {
                                     spawn_gamer_diagnostics(
                                         active_config.language,
@@ -3445,7 +3516,13 @@ fn worker_loop(
                     }
                 }
                 WorkerCommand::ReloadConfig => match Config::load_from_path(&opts.config_path) {
-                    Ok((cfg, report)) => {
+                    Ok((mut cfg, report)) => {
+                        if cfg.sanitize_detected_games()
+                            | cfg.sanitize_system_vs_app_separation()
+                            | cfg.sanitize_self_protection()
+                        {
+                            let _ = cfg.save_to_path(&opts.config_path);
+                        }
                         active_config = cfg;
                         debounce = DebounceMachine::new(
                             active_config.start_delay_secs,
@@ -3473,9 +3550,23 @@ fn worker_loop(
             Err(RecvTimeoutError::Timeout) => {
                 if last_bg_poll.elapsed() >= bg_interval {
                     last_bg_poll = Instant::now();
+                    if !startup_os_synced
+                        && opts.sync_os_startup
+                        && startup_at.elapsed() >= Duration::from_secs(2)
+                    {
+                        startup_os_synced = true;
+                        if active_config.start_with_windows {
+                            spawn_startup_sync(
+                                true,
+                                true,
+                                Arc::clone(&shared),
+                                Arc::clone(&notify),
+                            );
+                        }
+                    }
                     if !auto_update_checked
                         && active_config.auto_check_updates
-                        && startup_at.elapsed() >= Duration::from_secs(4)
+                        && startup_at.elapsed() >= auto_update_delay
                     {
                         auto_update_checked = true;
                         spawn_update_check(
@@ -3815,6 +3906,63 @@ pub fn decide_auto_ram_clean(
     } else {
         AutoRamCleanDecision::None
     }
+}
+
+fn spawn_startup_sync(
+    enabled: bool,
+    only_if_missing: bool,
+    shared: Arc<Mutex<UiSnapshot>>,
+    notify: Arc<dyn Fn() + Send + Sync + 'static>,
+) {
+    let _ = thread::Builder::new()
+        .name("dfw-optimizer-startup-sync".to_string())
+        .spawn(move || {
+            let Ok(exe) = std::env::current_exe() else {
+                if !only_if_missing {
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.push_log("[DÉMARRAGE] Impossible de localiser l'exécutable courant.");
+                        notify_user(
+                            s,
+                            NoticeTone::Error,
+                            "DFWOptimizer — Démarrage",
+                            "Impossible de localiser l'exécutable courant.",
+                        );
+                    });
+                }
+                return;
+            };
+            if only_if_missing && win_utils::is_windows_startup_registered_for(&exe) {
+                return;
+            }
+            match win_utils::sync_windows_startup(enabled, &exe) {
+                Ok(msg) => {
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.push_log(format!("[DÉMARRAGE] {msg}"));
+                        if !only_if_missing {
+                            notify_user(
+                                s,
+                                NoticeTone::Success,
+                                "DFWOptimizer — Démarrage",
+                                msg,
+                            );
+                        }
+                    });
+                }
+                Err(err) => {
+                    update_and_notify(&shared, notify.as_ref(), |s| {
+                        s.push_log(format!("[DÉMARRAGE ERR] {err}"));
+                        if !only_if_missing {
+                            notify_user(
+                                s,
+                                NoticeTone::Warning,
+                                "DFWOptimizer — Démarrage",
+                                err,
+                            );
+                        }
+                    });
+                }
+            }
+        });
 }
 
 fn spawn_installed_games_scan(
@@ -4796,6 +4944,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(cfg.minimize_to_tray_on_game_mode);
+
+        assert!(cfg.start_with_windows);
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleStartWithWindows)
+            .unwrap()
+            .unwrap();
+        assert!(!cfg.start_with_windows);
+        apply_config_command(&mut cfg, &WorkerCommand::ToggleStartWithWindows)
+            .unwrap()
+            .unwrap();
+        assert!(cfg.start_with_windows);
     }
 
     #[test]
@@ -4855,5 +5013,48 @@ mod tests {
 
         drop(after);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_protection_blocks_kill_whitelist_and_profile_commands() {
+        let mut cfg = Config::default();
+        for self_name in ["DFWOptimizer.exe", "DFWOptimiser.exe", "DFWOptimizer-cli.exe"] {
+            assert!(apply_config_command(
+                &mut cfg,
+                &WorkerCommand::ToggleKillByName {
+                    name: self_name.to_string(),
+                    category: ResourceCategory::Ram,
+                },
+            )
+            .is_err());
+            assert!(apply_config_command(
+                &mut cfg,
+                &WorkerCommand::AddGameKill {
+                    game: "cs2.exe".to_string(),
+                    process: self_name.to_string(),
+                },
+            )
+            .is_err());
+            assert!(apply_config_command(
+                &mut cfg,
+                &WorkerCommand::AddToWhitelist {
+                    name: self_name.to_string(),
+                },
+            )
+            .is_err());
+            assert!(apply_config_command(
+                &mut cfg,
+                &WorkerCommand::UpsertGameProfile(config::GameProfile {
+                    game: "cs2.exe".to_string(),
+                    manage_power_plan: None,
+                    clean_ram_on_start: None,
+                    optimize_network: None,
+                    dns_preset: None,
+                    routing_mode: None,
+                    extra_kill_processes: vec![self_name.to_string()],
+                }),
+            )
+            .is_err());
+        }
     }
 }

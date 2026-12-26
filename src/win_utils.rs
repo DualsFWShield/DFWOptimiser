@@ -1169,6 +1169,394 @@ pub fn trim_current_process_working_set() {
 #[cfg(not(windows))]
 pub fn trim_current_process_working_set() {}
 
+const STARTUP_TASK_NAME: &str = "DFWOptimizer";
+#[cfg(windows)]
+const LEGACY_STARTUP_TASK_NAME: &str = "gamemode-rs";
+#[cfg(windows)]
+const RUN_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const RUN_REG_VALUE_NAME: &str = "DFWOptimizer";
+
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Formate la valeur enregistrée dans `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn format_startup_run_value(exe_path: &std::path::Path) -> String {
+    format!("\"{}\" --minimized", exe_path.display())
+}
+
+/// Construit un XML Task Scheduler 1.2 optimisé pour un démarrage immédiat (`PT0S`, priorité 4, minimisé).
+pub fn build_startup_task_xml(exe_path: &str, args: &str, user_id: &str) -> String {
+    let exe_esc = escape_xml(exe_path);
+    let args_esc = escape_xml(args);
+    let work_dir = std::path::Path::new(exe_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| escape_xml(&p.to_string_lossy()))
+        .unwrap_or_default();
+    let user_block = if user_id.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n      <UserId>{}</UserId>", escape_xml(user_id.trim()))
+    };
+    let work_dir_block = if work_dir.is_empty() {
+        String::new()
+    } else {
+        format!("\n      <WorkingDirectory>{work_dir}</WorkingDirectory>")
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>Surveillance passive {STARTUP_TASK_NAME} (libère RAM/CPU/VRAM en jeu et restaure automatiquement).</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      <Delay>PT0S</Delay>{user_block}\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">{user_block}\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <IdleSettings>\r\n\
+      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n\
+      <RestartOnIdle>false</RestartOnIdle>\r\n\
+    </IdleSettings>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>true</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <WakeToRun>false</WakeToRun>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>4</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{exe_esc}</Command>\r\n\
+      <Arguments>{args_esc}</Arguments>{work_dir_block}\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+    )
+}
+
+#[cfg(windows)]
+fn current_windows_user_id() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    if user.trim().is_empty() {
+        String::new()
+    } else if domain.trim().is_empty() {
+        user
+    } else {
+        format!("{domain}\\{user}")
+    }
+}
+
+#[cfg(windows)]
+fn read_hkcu_run_value() -> Option<String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let subkey_w = to_wide_null(RUN_REG_SUBKEY);
+    let val_w = to_wide_null(RUN_REG_VALUE_NAME);
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey)
+            != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let mut kind: u32 = 0;
+        let mut size: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null(),
+            &mut kind,
+            null_mut(),
+            &mut size,
+        );
+        let mut result = None;
+        if rc == ERROR_SUCCESS && size > 0 && (kind == REG_SZ || kind == REG_EXPAND_SZ) {
+            let mut buf = vec![0u16; (size as usize / 2) + 2];
+            let mut real_size = (buf.len() * 2) as u32;
+            let rc2 = RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                null(),
+                &mut kind,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut real_size,
+            );
+            if rc2 == ERROR_SUCCESS {
+                let s = from_wide_null(&buf);
+                if !s.trim().is_empty() {
+                    result = Some(s);
+                }
+            }
+        }
+        RegCloseKey(hkey);
+        result
+    }
+}
+
+#[cfg(windows)]
+fn write_hkcu_run_value(value: &str) -> Result<(), String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    let subkey_w = to_wide_null(RUN_REG_SUBKEY);
+    let val_w = to_wide_null(RUN_REG_VALUE_NAME);
+    let data_w = to_wide_null(value);
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        let mut disposition: u32 = 0;
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            null(),
+            &mut hkey,
+            &mut disposition,
+        );
+        if rc != ERROR_SUCCESS {
+            return Err(format!("Impossible d'ouvrir la clé Run HKCU (code {rc})."));
+        }
+        let byte_len = (data_w.len() * 2) as u32;
+        let rc_set = RegSetValueExW(
+            hkey,
+            val_w.as_ptr(),
+            0,
+            REG_SZ,
+            data_w.as_ptr().cast::<u8>(),
+            byte_len,
+        );
+        RegCloseKey(hkey);
+        if rc_set != ERROR_SUCCESS {
+            return Err(format!(
+                "Impossible d'écrire la valeur Run HKCU (code {rc_set})."
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_hkcu_run_value() -> Result<(), String> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+    };
+
+    let subkey_w = to_wide_null(RUN_REG_SUBKEY);
+    let val_w = to_wide_null(RUN_REG_VALUE_NAME);
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        );
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(format!("Impossible d'ouvrir la clé Run HKCU (code {rc})."));
+        }
+        let rc_del = RegDeleteValueW(hkey, val_w.as_ptr());
+        RegCloseKey(hkey);
+        if rc_del != ERROR_SUCCESS && rc_del != ERROR_FILE_NOT_FOUND {
+            return Err(format!(
+                "Impossible de supprimer la valeur Run HKCU (code {rc_del})."
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn query_startup_task_xml() -> Option<String> {
+    let out = run_hidden_command("schtasks.exe", &["/Query", "/TN", STARTUP_TASK_NAME, "/XML"])
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(windows)]
+fn startup_task_exists(task_name: &str) -> bool {
+    run_hidden_command("schtasks.exe", &["/Query", "/TN", task_name])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn create_startup_task(exe_path: &std::path::Path) -> Result<(), String> {
+    let exe_str = exe_path.to_string_lossy();
+    let user_id = current_windows_user_id();
+    let xml = build_startup_task_xml(&exe_str, "--minimized", &user_id);
+
+    let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "dfw_opt_startup_{}_{nanos}.xml",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, &bytes)
+        .map_err(|e| format!("Impossible d'écrire le XML temporaire : {e}"))?;
+
+    let tmp_str = tmp_path.to_string_lossy().into_owned();
+    let out = run_hidden_command(
+        "schtasks.exe",
+        &["/Create", "/F", "/TN", STARTUP_TASK_NAME, "/XML", &tmp_str],
+    );
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let out = out?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        Err(format!("schtasks /Create a échoué : {msg}"))
+    }
+}
+
+#[cfg(windows)]
+fn delete_startup_task(task_name: &str) -> Result<bool, String> {
+    if !startup_task_exists(task_name) {
+        return Ok(false);
+    }
+    let out = run_hidden_command("schtasks.exe", &["/Delete", "/F", "/TN", task_name])?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let combined = format!("{stderr} {stdout}").to_ascii_lowercase();
+    if combined.contains("cannot find") || combined.contains("introuvable") {
+        return Ok(false);
+    }
+    Err(if !stderr.is_empty() { stderr } else { stdout })
+}
+
+/// Vérifie si le démarrage automatique Windows correspond déjà à cet exécutable (`--minimized`, sans doublon).
+#[cfg(windows)]
+pub fn is_windows_startup_registered_for(exe_path: &std::path::Path) -> bool {
+    if is_elevated() {
+        let Some(xml) = query_startup_task_xml() else {
+            return false;
+        };
+        let xml_lower = xml.to_ascii_lowercase();
+        let exe_lower = escape_xml(&exe_path.to_string_lossy()).to_ascii_lowercase();
+        let raw_exe_lower = exe_path.to_string_lossy().to_ascii_lowercase();
+        (xml_lower.contains(&exe_lower) || xml_lower.contains(&raw_exe_lower))
+            && xml_lower.contains("--minimized")
+            && xml_lower.contains("<priority>4</priority>")
+            && read_hkcu_run_value().is_none()
+    } else {
+        let expected = format_startup_run_value(exe_path);
+        read_hkcu_run_value()
+            .map(|v| v.trim().eq_ignore_ascii_case(expected.trim()))
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_windows_startup_registered_for(_exe_path: &std::path::Path) -> bool {
+    false
+}
+
+/// Synchronise l'enregistrement du démarrage automatique avec Windows (Tâche planifiée si admin,
+/// clé `HKCU\...\Run` sinon, sans doublon).
+#[cfg(windows)]
+pub fn sync_windows_startup(enabled: bool, exe_path: &std::path::Path) -> Result<String, String> {
+    if enabled {
+        if is_elevated() {
+            match create_startup_task(exe_path) {
+                Ok(()) => {
+                    let _ = delete_startup_task(LEGACY_STARTUP_TASK_NAME);
+                    let _ = delete_hkcu_run_value();
+                    Ok("Démarrage automatique Windows activé (tâche administrateur rapide, minimisé).".to_string())
+                }
+                Err(_) => {
+                    write_hkcu_run_value(&format_startup_run_value(exe_path))?;
+                    Ok("Démarrage automatique Windows activé (session utilisateur, minimisé).".to_string())
+                }
+            }
+        } else {
+            write_hkcu_run_value(&format_startup_run_value(exe_path))?;
+            Ok("Démarrage automatique Windows activé (session utilisateur, minimisé).".to_string())
+        }
+    } else {
+        let _ = delete_hkcu_run_value();
+        let _ = delete_startup_task(LEGACY_STARTUP_TASK_NAME);
+        match delete_startup_task(STARTUP_TASK_NAME) {
+            Ok(_) => Ok("Démarrage automatique avec Windows désactivé.".to_string()),
+            Err(_) => Err(
+                "La tâche planifiée administrateur nécessite de lancer DFWOptimizer en administrateur pour être désactivée."
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn sync_windows_startup(
+    _enabled: bool,
+    _exe_path: &std::path::Path,
+) -> Result<String, String> {
+    Ok("Démarrage automatique ignoré hors Windows.".to_string())
+}
+
 /// Exécute une commande utilitaire (ex. `powercfg`, `nvidia-smi`) sans fenêtre flash sous Windows.
 pub fn run_hidden_command(program: &str, args: &[&str]) -> Result<Output, String> {
     let mut cmd = Command::new(program);
@@ -1352,5 +1740,27 @@ Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)
         assert_eq!(resolved.1, vec!["--processStart", "Discord.exe"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builds_valid_startup_task_xml_with_minimized_and_zero_delay() {
+        let xml = build_startup_task_xml(
+            r"C:\Program Files\A & B <Apps>\DFWOptimizer.exe",
+            "--minimized",
+            r"PC\User&1",
+        );
+        assert!(xml.contains("encoding=\"UTF-16\""));
+        assert!(xml.contains("<Delay>PT0S</Delay>"));
+        assert!(xml.contains("<Priority>4</Priority>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(xml.contains("<Arguments>--minimized</Arguments>"));
+        assert!(xml.contains(r"C:\Program Files\A &amp; B &lt;Apps&gt;\DFWOptimizer.exe"));
+        assert!(xml.contains(r"<WorkingDirectory>C:\Program Files\A &amp; B &lt;Apps&gt;</WorkingDirectory>"));
+        assert!(xml.contains(r"<UserId>PC\User&amp;1</UserId>"));
+        assert_eq!(
+            format_startup_run_value(std::path::Path::new(r"C:\Apps\DFWOptimizer.exe")),
+            r#""C:\Apps\DFWOptimizer.exe" --minimized"#
+        );
     }
 }

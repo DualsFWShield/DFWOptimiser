@@ -156,7 +156,6 @@ pub fn aggregate_and_classify(
         has_visible_window: bool,
         best_title: Option<String>,
         best_title_visible: bool,
-        contains_self: bool,
     }
 
     let current_pid = std::process::id();
@@ -164,8 +163,11 @@ pub fn aggregate_and_classify(
     let mut map: HashMap<String, Acc> = HashMap::new();
 
     for proc_info in processes {
-        // Ne pas attribuer la mémoire de nos propres enfants (ex: WebView2) à un processus externe
-        if self_descendants.contains(&proc_info.pid) {
+        // Ne jamais afficher DFWOptimizer lui-même, ses variantes ni ses descendants.
+        if proc_info.pid == current_pid
+            || self_descendants.contains(&proc_info.pid)
+            || safety::is_self_process(&proc_info.name)
+        {
             continue;
         }
         // Les processus propres aux services Windows sont gérés exclusivement dans Système → Services
@@ -188,12 +190,8 @@ pub fn aggregate_and_classify(
             has_visible_window: false,
             best_title: None,
             best_title_visible: false,
-            contains_self: false,
         });
         entry.instance_count += 1;
-        if proc_info.pid == current_pid {
-            entry.contains_self = true;
-        }
         if let Some(win) = w {
             if win.has_visible_window {
                 entry.has_visible_window = true;
@@ -241,9 +239,7 @@ pub fn aggregate_and_classify(
             let is_win_internal = safety::is_windows_internal_process(&acc.name);
             let is_stk = safety::is_safe_to_kill_process(&acc.name);
 
-            let status = if acc.contains_self {
-                AppStopStatus::Protected("processus DFWOptimizer courant")
-            } else if normalized_name == "idle" {
+            let status = if normalized_name == "idle" {
                 AppStopStatus::Protected("processus système inactif")
             } else if let Some(reason) = safety::denylist_reason_process(&acc.name) {
                 AppStopStatus::Protected(reason)
@@ -1294,5 +1290,68 @@ mod tests {
             view4.iter().map(|a| a.normalized_name.as_str()).collect::<Vec<_>>(),
             vec!["discord", "chrome"]
         );
+    }
+
+    #[test]
+    fn hides_self_pid_descendants_and_dfwoptimizer_variants_from_all_filters() {
+        let cfg = Config::default();
+        let self_pid = std::process::id();
+        let processes = vec![
+            RunningProcess {
+                pid: self_pid,
+                parent_pid: 1,
+                name: "renamed-host.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 99_991,
+                parent_pid: self_pid,
+                name: "child-helper.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 99_992,
+                parent_pid: 1,
+                name: "DFWOptimizer.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 99_993,
+                parent_pid: 1,
+                name: "DFWOptimiser.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 99_994,
+                parent_pid: 1,
+                name: "DFWOptimizer-cli.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 99_995,
+                parent_pid: 1,
+                name: "gamemode-gui.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 99_996,
+                parent_pid: 1,
+                name: "chrome.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 99_997,
+                parent_pid: 1,
+                name: "DFWAudio.exe".to_string(),
+            },
+        ];
+        let apps = aggregate_and_classify(&processes, &HashMap::new(), &HashMap::new(), &cfg);
+        let all = filter_apps(&apps, FilterMode::All);
+        let names: Vec<&str> = all.iter().map(|a| a.normalized_name.as_str()).collect();
+        for forbidden in [
+            "renamed-host",
+            "child-helper",
+            "dfwoptimizer",
+            "dfwoptimiser",
+            "dfwoptimizer-cli",
+            "gamemode-gui",
+        ] {
+            assert!(!names.contains(&forbidden), "{forbidden} must be hidden");
+        }
+        assert!(names.contains(&"chrome"));
+        assert!(names.contains(&"dfwaudio"));
     }
 }

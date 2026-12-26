@@ -131,6 +131,9 @@ pub struct Config {
     /// Langue d'affichage de l'interface (`fr` ou `en`).
     #[serde(default)]
     pub language: crate::i18n::Lang,
+    /// Démarre automatiquement DFWOptimizer minimisé dans la zone de notification à l'ouverture de session Windows.
+    #[serde(default = "default_true")]
+    pub start_with_windows: bool,
     /// Réduit automatiquement la fenêtre dans la zone de notification à l'activation du mode jeu.
     #[serde(default)]
     pub minimize_to_tray_on_game_mode: bool,
@@ -205,6 +208,7 @@ impl Default for Config {
             auto_optimize_on_game_start: true,
             auto_check_updates: true,
             language: crate::i18n::Lang::Fr,
+            start_with_windows: true,
             minimize_to_tray_on_game_mode: false,
             manage_power_plan: true,
             game_power_plan_guid: default_power_plan_guid(),
@@ -433,6 +437,55 @@ impl Config {
         self.kill_processes.len() != before_procs || self.stop_services.len() != before_svcs
     }
 
+    /// Purge toute référence à DFWOptimizer lui-même (ou ses variantes / anciens noms)
+    /// dans les listes de fermeture, surveillance ou observation. Retourne `true` si modifié.
+    pub fn sanitize_self_protection(&mut self) -> bool {
+        let mut changed = false;
+
+        let before = self.kill_processes.len();
+        self.kill_processes
+            .retain(|r| !safety::is_self_process(&r.name));
+        changed |= self.kill_processes.len() != before;
+
+        let before = self.watch_processes.len();
+        self.watch_processes
+            .retain(|w| !safety::is_self_process(w));
+        changed |= self.watch_processes.len() != before;
+
+        let before = self.detected_games.len();
+        self.detected_games
+            .retain(|g| !safety::is_self_process(g));
+        changed |= self.detected_games.len() != before;
+
+        let before_profiles = self.game_profiles.len();
+        self.game_profiles.retain_mut(|prof| {
+            let b = prof.extra_kill_processes.len();
+            prof.extra_kill_processes
+                .retain(|p| !safety::is_self_process(p));
+            if prof.extra_kill_processes.len() != b {
+                changed = true;
+            }
+            !prof.is_empty()
+        });
+        changed |= self.game_profiles.len() != before_profiles;
+
+        let before_obs = self.observed_game_apps.len();
+        self.observed_game_apps.retain_mut(|entry| {
+            if safety::is_self_process(&entry.game) {
+                return false;
+            }
+            let b = entry.processes.len();
+            entry.processes.retain(|p| !safety::is_self_process(p));
+            if entry.processes.len() != b {
+                changed = true;
+            }
+            !entry.processes.is_empty()
+        });
+        changed |= self.observed_game_apps.len() != before_obs;
+
+        changed
+    }
+
     /// Retourne le profil configuré pour un jeu donné, s'il existe.
     pub fn find_game_profile(&self, game: &str) -> Option<&GameProfile> {
         let norm = safety::normalize_process_name(game);
@@ -559,6 +612,8 @@ impl Config {
             let norm = safety::normalize_process_name(name_trimmed);
             if norm.is_empty()
                 || norm == game_norm
+                || safety::is_self_process(name_trimmed)
+                || safety::is_process_denied(name_trimmed)
                 || safety::is_windows_internal_process(name_trimmed)
                 || entry.processes.len() >= MAX_APPS_PER_GAME
             {
@@ -1189,5 +1244,72 @@ mod tests {
             .kill_processes
             .iter()
             .any(|r| r.name == "dfw-audio.exe"));
+    }
+
+    #[test]
+    fn start_with_windows_defaults_to_true_including_legacy_json() {
+        assert!(Config::default().start_with_windows);
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert!(legacy.start_with_windows);
+        let disabled: Config =
+            serde_json::from_str(r#"{"start_with_windows": false}"#).unwrap();
+        assert!(!disabled.start_with_windows);
+    }
+
+    #[test]
+    fn sanitizes_self_protection_without_touching_normal_apps() {
+        let mut cfg = Config::default();
+        cfg.kill_processes.push(ProcessRule {
+            name: "DFWOptimizer.exe".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: true,
+            force_kill: true,
+            relaunch_on_exit: false,
+            note: String::new(),
+        });
+        cfg.kill_processes.push(ProcessRule {
+            name: "DFWAudio.exe".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: true,
+            force_kill: false,
+            relaunch_on_exit: true,
+            note: String::new(),
+        });
+        cfg.watch_processes.push("DFWOptimiser.exe".to_string());
+        cfg.detected_games.push("gamemode-gui.exe".to_string());
+        cfg.game_profiles.push(GameProfile {
+            game: "cs2.exe".to_string(),
+            manage_power_plan: None,
+            clean_ram_on_start: None,
+            optimize_network: None,
+            dns_preset: None,
+            routing_mode: None,
+            extra_kill_processes: vec!["DFWOptimizer-cli.exe".to_string()],
+        });
+        cfg.observed_game_apps.push(GameWhitelist {
+            game: "cs2.exe".to_string(),
+            processes: vec!["DFWOptimizer.exe".to_string(), "DFWAudio.exe".to_string()],
+        });
+
+        assert!(cfg.sanitize_self_protection());
+        assert!(cfg
+            .kill_processes
+            .iter()
+            .all(|r| !safety::is_self_process(&r.name)));
+        assert!(cfg
+            .kill_processes
+            .iter()
+            .any(|r| r.name == "DFWAudio.exe"));
+        assert!(!cfg
+            .watch_processes
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case("DFWOptimiser.exe")));
+        assert!(cfg.detected_games.is_empty());
+        assert!(cfg.game_profiles.is_empty());
+        assert_eq!(
+            cfg.observed_game_apps[0].processes,
+            vec!["DFWAudio.exe".to_string()]
+        );
+        assert!(!cfg.sanitize_self_protection());
     }
 }

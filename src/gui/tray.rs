@@ -396,10 +396,11 @@ pub struct TrayHandle {
 
 impl TrayHandle {
     /// Initialise le processus (DPI, AppUserModelID, instance unique) et démarre le thread tray.
-    /// Retourne `Ok(None)` si une autre instance est déjà active (elle a été réveillée).
+    /// Retourne `Ok(None)` si une autre instance est déjà active (elle est réveillée si `wake_existing` vaut `true`).
     pub fn spawn(
         config_path: PathBuf,
         initial_hotkey: bool,
+        wake_existing: bool,
         callback: impl Fn(TrayEvent) + Send + Sync + 'static,
     ) -> Result<Option<Self>, String> {
         unsafe {
@@ -410,10 +411,12 @@ impl TrayHandle {
             let mutex_name = to_wide_null(SINGLE_INSTANCE_MUTEX);
             let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
             if GetLastError() == ERROR_ALREADY_EXISTS {
-                let cls = to_wide_null(TRAY_WINDOW_CLASS);
-                let existing = FindWindowW(cls.as_ptr(), null());
-                if !existing.is_null() {
-                    PostMessageW(existing, WM_APP_WAKE_EXISTING, 0, 0);
+                if wake_existing {
+                    let cls = to_wide_null(TRAY_WINDOW_CLASS);
+                    let existing = FindWindowW(cls.as_ptr(), null());
+                    if !existing.is_null() {
+                        PostMessageW(existing, WM_APP_WAKE_EXISTING, 0, 0);
+                    }
                 }
                 if !mutex.is_null() {
                     CloseHandle(mutex);

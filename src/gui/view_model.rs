@@ -481,6 +481,8 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
         let trimmed = raw_name.trim();
         let norm = safety::normalize_process_name(trimmed);
         if norm.is_empty()
+            || safety::is_self_process(trimmed)
+            || safety::is_process_denied(trimmed)
             || win_svc_exes.contains(&norm)
             || safety::is_windows_internal_process(trimmed)
             || detect::is_known_game_process(trimmed)
@@ -613,6 +615,7 @@ pub fn build_kill_rules_meta(snap: &UiSnapshot) -> Vec<KillRuleMeta> {
         .kill_processes
         .iter()
         .enumerate()
+        .filter(|(_, rule)| !safety::is_self_process(&rule.name))
         .map(|(idx, rule)| {
             let norm = safety::normalize_process_name(&rule.name);
             let denied_reason = safety::denylist_reason_process(&rule.name);
@@ -673,7 +676,7 @@ pub fn build_analyzer_catalog(
 
     // 1. Live
     for app in snap.analyzed_apps.iter() {
-        if win_svc_exes.contains(&app.normalized_name) {
+        if win_svc_exes.contains(&app.normalized_name) || safety::is_self_process(&app.name) {
             continue;
         }
         let mut cloned = app.clone();
@@ -684,7 +687,10 @@ pub fn build_analyzer_catalog(
 
     // 2. Déjà observés dans la session mais plus en cours
     for (norm, prev) in seen_apps {
-        if win_svc_exes.contains(norm) || map.contains_key(norm) {
+        if win_svc_exes.contains(norm)
+            || safety::is_self_process(&prev.name)
+            || map.contains_key(norm)
+        {
             continue;
         }
         let mut inactive = prev.clone();
@@ -703,7 +709,11 @@ pub fn build_analyzer_catalog(
     // 3. Règles kill_processes absentes du live
     for rule in &snap.config.kill_processes {
         let norm = safety::normalize_process_name(&rule.name);
-        if norm.is_empty() || win_svc_exes.contains(&norm) || map.contains_key(&norm) {
+        if norm.is_empty()
+            || safety::is_self_process(&rule.name)
+            || win_svc_exes.contains(&norm)
+            || map.contains_key(&norm)
+        {
             continue;
         }
         let (display_name, app_role) = match safety::friendly_app_info(&rule.name) {
@@ -739,7 +749,11 @@ pub fn build_analyzer_catalog(
     // 4. Entrées whitelist globale absentes du live
     for name in &snap.config.whitelist_processes {
         let norm = safety::normalize_process_name(name);
-        if norm.is_empty() || win_svc_exes.contains(&norm) || map.contains_key(&norm) {
+        if norm.is_empty()
+            || safety::is_self_process(name)
+            || win_svc_exes.contains(&norm)
+            || map.contains_key(&norm)
+        {
             continue;
         }
         let (display_name, app_role) = match safety::friendly_app_info(name) {
@@ -1212,5 +1226,87 @@ mod tests {
                 .all(|s| s.name != "nordsec-threatprotection-service"),
             "Les services tiers ne doivent jamais apparaître dans Système → Services"
         );
+    }
+
+    #[test]
+    fn self_process_never_appears_in_analyzer_kill_or_protectable_lists() {
+        let mut cfg = Config::default();
+        cfg.kill_processes.push(crate::config::ProcessRule {
+            name: "DFWOptimizer.exe".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: true,
+            force_kill: true,
+            relaunch_on_exit: false,
+            note: String::new(),
+        });
+        cfg.kill_processes.push(crate::config::ProcessRule {
+            name: "DFWAudio.exe".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: false,
+            force_kill: false,
+            relaunch_on_exit: true,
+            note: String::new(),
+        });
+        cfg.whitelist_processes.push("DFWOptimiser.exe".to_string());
+        cfg.observed_game_apps.push(crate::config::GameWhitelist {
+            game: "cs2.exe".to_string(),
+            processes: vec!["DFWOptimizer.exe".to_string(), "DFWAudio.exe".to_string()],
+        });
+
+        let live = vec![
+            AnalyzedApp {
+                name: "DFWOptimizer.exe".to_string(),
+                normalized_name: "dfwoptimizer".to_string(),
+                display_name: "DFWOptimizer".to_string(),
+                app_role: "Protégé".to_string(),
+                window_title: None,
+                instance_count: 1,
+                ram_mb: 20,
+                cpu_percent: 0.1,
+                gpu_percent: 0.0,
+                vram_mb: 0,
+                has_visible_window: true,
+                is_windows_internal: false,
+                running: true,
+                safe_to_kill: false,
+                suggested_category: ResourceCategory::Ram,
+                status: AppStopStatus::Protected("self"),
+                stoppable: false,
+                impact_score: 20.0,
+            },
+            AnalyzedApp {
+                name: "DFWAudio.exe".to_string(),
+                normalized_name: "dfwaudio".to_string(),
+                display_name: "DFWAudio".to_string(),
+                app_role: "Audio".to_string(),
+                window_title: None,
+                instance_count: 1,
+                ram_mb: 40,
+                cpu_percent: 0.2,
+                gpu_percent: 0.0,
+                vram_mb: 0,
+                has_visible_window: true,
+                is_windows_internal: false,
+                running: true,
+                safe_to_kill: false,
+                suggested_category: ResourceCategory::Ram,
+                status: AppStopStatus::KillDisabled,
+                stoppable: true,
+                impact_score: 40.0,
+            },
+        ];
+
+        let snap = sample_snapshot(cfg, live);
+        let catalog = build_analyzer_catalog(&snap, &HashMap::new());
+        assert!(catalog.iter().all(|a| !safety::is_self_process(&a.name)));
+        assert!(catalog.iter().any(|a| a.normalized_name == "dfwaudio"));
+
+        let kill_rules = build_kill_rules_meta(&snap);
+        assert!(kill_rules.iter().all(|r| !safety::is_self_process(&r.name)));
+        assert!(kill_rules.iter().any(|r| r.name == "DFWAudio.exe"));
+
+        let protectable = build_protectable_apps(&snap);
+        assert!(protectable.iter().all(|a| !safety::is_self_process(&a.name)));
+        assert!(protectable.iter().any(|a| a.normalized_name == "dfwaudio"));
     }
 }

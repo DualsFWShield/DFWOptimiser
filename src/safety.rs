@@ -3,6 +3,8 @@
 //! Toutes les comparaisons sont insensibles à la casse et normalisent les noms de processus
 //! (nom de fichier sans chemin, sans suffixe `.exe`).
 
+use std::sync::OnceLock;
+
 /// Module dédié aux processus de pilotes GPU (NVIDIA, AMD, Intel).
 pub mod gpu_drivers {
     /// Noms normalisés (minuscules, sans `.exe`) des processus de pilotes GPU protégés.
@@ -140,11 +142,87 @@ pub fn normalize_service_name(name: &str) -> String {
     name.trim().to_ascii_lowercase()
 }
 
+/// Nom normalisé (minuscules, sans `.exe`) du binaire courant, mis en cache.
+pub fn current_exe_normalized_name() -> Option<&'static str> {
+    static CURRENT_EXE_NAME: OnceLock<Option<String>> = OnceLock::new();
+    CURRENT_EXE_NAME
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let file_name = exe.file_name()?.to_string_lossy();
+            let norm = normalize_process_name(&file_name);
+            (!norm.is_empty()).then_some(norm)
+        })
+        .as_deref()
+}
+
+fn normalize_exe_path_for_compare(raw: &str) -> String {
+    let normalized = raw
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&normalized)
+        .to_string()
+}
+
+/// Chemin complet normalisé du binaire courant, mis en cache.
+pub fn current_exe_canonical_path() -> Option<&'static str> {
+    static CURRENT_EXE_PATH: OnceLock<Option<String>> = OnceLock::new();
+    CURRENT_EXE_PATH
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+            let s = normalize_exe_path_for_compare(&resolved.to_string_lossy());
+            (!s.is_empty()).then_some(s)
+        })
+        .as_deref()
+}
+
+/// Détecte DFWOptimizer / DFWOptimiser (y compris variantes `-cli`, `-updater`, `-setup`,
+/// binaires renommés et anciens noms `gamemode-rs` / `gamemode-gui`).
+/// Ne bloque pas `DFWAudio.exe` / `dfw-audio.exe`.
+pub fn is_self_process(name: &str) -> bool {
+    let norm = normalize_process_name(name);
+    if norm.is_empty() {
+        return false;
+    }
+    let compact: String = norm
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_' | '.'))
+        .collect();
+    if compact.starts_with("dfwoptimizer")
+        || compact.starts_with("dfwoptimiser")
+        || matches!(compact.as_str(), "gamemoders" | "gamemodegui")
+    {
+        return true;
+    }
+    current_exe_normalized_name()
+        .map(|cur| cur == norm)
+        .unwrap_or(false)
+}
+
+/// Indique si un chemin d'exécutable pointe vers DFWOptimizer lui-même.
+pub fn is_self_executable_path(path: &str) -> bool {
+    if is_self_process(path) {
+        return true;
+    }
+    let Some(cur) = current_exe_canonical_path() else {
+        return false;
+    };
+    let candidate = normalize_exe_path_for_compare(path);
+    !candidate.is_empty() && candidate == cur
+}
+
 /// Retourne la raison du blocage si le processus fait partie de la denylist codée en dur.
 pub fn denylist_reason_process(name: &str) -> Option<&'static str> {
     let normalized = normalize_process_name(name);
     if normalized.is_empty() {
         return Some("nom de processus vide");
+    }
+    if is_self_process(name) {
+        return Some("DFWOptimizer lui-même (auto-protection)");
     }
     if DENIED_SYSTEM_PROCESSES.contains(&normalized.as_str()) {
         return Some("processus système Windows ou sécurité protégé");
@@ -956,6 +1034,32 @@ mod tests {
         assert!(is_whitelisted_process("discord", &wl));
         assert!(is_whitelisted_process(r"C:\Apps\SPOTIFY.EXE", &wl));
         assert!(!is_whitelisted_process("chrome.exe", &wl));
+    }
+
+    #[test]
+    fn self_protection_covers_variants_and_current_exe_without_blocking_dfw_audio() {
+        for self_name in [
+            "DFWOptimizer.exe",
+            "DFWOptimiser.exe",
+            "dfw-optimizer.exe",
+            "DFWOptimizer-cli.exe",
+            "DFWOptimizer-updater.exe",
+            "DFWOptimizer-setup.exe",
+            "DFWOptimizer_portable.exe",
+            "gamemode-gui.exe",
+            "gamemode-rs.exe",
+        ] {
+            assert!(is_self_process(self_name), "{self_name} must be self-protected");
+            assert!(is_process_denied(self_name), "{self_name} must be denied");
+        }
+        let current = current_exe_normalized_name().expect("current exe name");
+        assert!(is_self_process(current));
+        assert!(is_process_denied(current));
+
+        for external in ["DFWAudio.exe", "dfw-audio.exe", "chrome.exe"] {
+            assert!(!is_self_process(external), "{external} must not match self");
+            assert!(!is_process_denied(external), "{external} must not be denied");
+        }
     }
 
     #[test]

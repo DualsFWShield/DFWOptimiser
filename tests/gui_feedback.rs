@@ -29,6 +29,7 @@ impl Harness {
             config_path,
             state_path: dir.join("state.json"),
             start_minimized: true,
+            sync_os_startup: false,
             updated_to: None,
         };
         let ctrl = GuiController::spawn(opts, Box::new(|| {}));
@@ -465,4 +466,26 @@ fn partial_restore_deactivates_ui_and_dismiss_clears_state() {
     });
     assert!(!snap.active);
     assert!(!state_path.exists(), "DismissPendingRestore must remove state.json");
+}
+
+#[test]
+fn start_with_windows_defaults_true_and_toggles_cleanly() {
+    let h = Harness::new("start_with_windows", |_| {});
+    h.wait_ready();
+
+    assert!(h.snapshot().config.start_with_windows);
+
+    h.ctrl.send(WorkerCommand::ToggleStartWithWindows);
+    let _snap = h.wait_until("start_with_windows disabled", Duration::from_secs(10), |s| {
+        !s.config.start_with_windows
+    });
+    let (disk_cfg, _) = Config::load_from_path(&h.dir.join("config.json")).unwrap();
+    assert!(!disk_cfg.start_with_windows);
+
+    h.ctrl.send(WorkerCommand::ToggleStartWithWindows);
+    let _snap = h.wait_until("start_with_windows re-enabled", Duration::from_secs(10), |s| {
+        s.config.start_with_windows
+    });
+    let (disk_cfg, _) = Config::load_from_path(&h.dir.join("config.json")).unwrap();
+    assert!(disk_cfg.start_with_windows);
 }

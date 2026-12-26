@@ -42,7 +42,7 @@ use iced::{window, Alignment, Element, Font, Length, Size, Subscription, Task, T
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MIN_WINDOW_SIZE: Size = Size::new(480.0, 520.0);
@@ -66,6 +66,25 @@ struct BootPayload {
     controller: GuiController,
     tray: TrayHandle,
     event_tx: UnboundedSender<AppEvent>,
+    initial_notif_seq: u64,
+}
+
+enum EventSink {
+    Headless(std::sync::mpsc::Sender<AppEvent>),
+    Iced(UnboundedSender<AppEvent>),
+}
+
+fn push_event(sink: &Arc<Mutex<EventSink>>, ev: AppEvent) {
+    if let Ok(guard) = sink.lock() {
+        match &*guard {
+            EventSink::Headless(tx) => {
+                let _ = tx.send(ev);
+            }
+            EventSink::Iced(tx) => {
+                let _ = tx.unbounded_send(ev);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -569,7 +588,7 @@ fn boot() -> (DfwApp, Task<Message>) {
         window_raw_hwnd: 0,
         window_focused: false,
         last_active_icon: false,
-        last_notif_seq: initial_notif_seq,
+        last_notif_seq: payload.initial_notif_seq.max(initial_notif_seq),
         logo_idle,
         logo_active,
         icons: IconHandles::new(),
@@ -5840,6 +5859,17 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
             text(tr(lang, "Automatisation & Jeux", "Automation & Games")).size(14).color(p.text),
             widgets::setting_row(
                 p,
+                tr(lang, "Démarrer minimisé avec Windows", "Start minimized with Windows").to_string(),
+                Some(tr(
+                    lang,
+                    "Lance DFWOptimizer en arrière-plan dès l'ouverture de session, sans fenêtre ni surcharge GPU/RAM.",
+                    "Launches DFWOptimizer in the background at Windows logon with no window or GPU/RAM overhead.",
+                ).to_string()),
+                app.snap.config.start_with_windows,
+                Some(|_| Message::SendWorker(WorkerCommand::ToggleStartWithWindows)),
+            ),
+            widgets::setting_row(
+                p,
                 tr(lang, "Surveillance passive", "Passive monitoring").to_string(),
                 Some(tr(lang, "Détecte automatiquement vos jeux lancés.", "Automatically detects running games.").to_string()),
                 app.snap.watching,
@@ -6330,33 +6360,156 @@ fn view_logs_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     .into()
 }
 
-pub fn run(opts: GuiOptions) -> Result<(), String> {
-    let (event_tx, event_rx) = mpsc::unbounded();
-    let _ = EVENT_RX.set(Mutex::new(Some(event_rx)));
+pub fn run(mut opts: GuiOptions) -> Result<(), String> {
+    let (sink, headless_rx, initial_iced): (
+        Arc<Mutex<EventSink>>,
+        Option<std::sync::mpsc::Receiver<AppEvent>>,
+        Option<(UnboundedSender<AppEvent>, UnboundedReceiver<AppEvent>)>,
+    ) = if opts.start_minimized {
+        let (h_tx, h_rx) = std::sync::mpsc::channel();
+        (Arc::new(Mutex::new(EventSink::Headless(h_tx))), Some(h_rx), None)
+    } else {
+        let (i_tx, i_rx) = mpsc::unbounded();
+        (
+            Arc::new(Mutex::new(EventSink::Iced(i_tx.clone()))),
+            None,
+            Some((i_tx, i_rx)),
+        )
+    };
 
-    let notify_tx = event_tx.clone();
-    let controller = GuiController::spawn(
-        opts.clone(),
-        Box::new(move || {
-            let _ = notify_tx.unbounded_send(AppEvent::StateUpdated);
-        }),
-    );
-
-    let initial_hotkey = controller.snapshot().config.memory_cleaner.enable_hotkey;
-    let tray_tx = event_tx.clone();
-    let Some(tray) = TrayHandle::spawn(opts.config_path.clone(), initial_hotkey, move |ev| {
-        let _ = tray_tx.unbounded_send(AppEvent::Tray(ev));
+    // Vérifie l'instance unique et affiche l'icône systray AVANT de charger config.json ou iced.
+    let tray_sink = Arc::clone(&sink);
+    let wake_existing = !opts.start_minimized;
+    let Some(tray) = TrayHandle::spawn(opts.config_path.clone(), true, wake_existing, move |ev| {
+        push_event(&tray_sink, AppEvent::Tray(ev));
     })?
     else {
-        // Une autre instance est déjà lancée et vient d'être réveillée.
         return Ok(());
     };
 
+    let notify_sink = Arc::clone(&sink);
+    let mut controller = GuiController::spawn(
+        opts.clone(),
+        Box::new(move || {
+            push_event(&notify_sink, AppEvent::StateUpdated);
+        }),
+    );
+
+    let init_snap = controller.snapshot();
+    tray.update(
+        init_snap.active,
+        init_snap.watching,
+        &init_snap.detected_game,
+        init_snap.config.memory_cleaner.enable_hotkey,
+        init_snap.config.language,
+    );
+
+    let mut initial_notif_seq: u64 = 0;
+    let (event_tx, event_rx) = if let Some(h_rx) = headless_rx {
+        let mut tray = tray;
+        let drain_notices = |snap: &UiSnapshot, last_seq: &mut u64| {
+            let min_seq = *last_seq;
+            for notice in snap.notices.iter().filter(|n| n.seq > min_seq) {
+                *last_seq = notice.seq;
+                tray.show_balloon(&notice.title, &notice.body);
+            }
+        };
+        drain_notices(&init_snap, &mut initial_notif_seq);
+        win_utils::trim_current_process_working_set();
+
+        let mut launch_gui = false;
+        while let Ok(ev) = h_rx.recv() {
+            match ev {
+                AppEvent::StateUpdated => {
+                    let snap = controller.snapshot();
+                    tray.update(
+                        snap.active,
+                        snap.watching,
+                        &snap.detected_game,
+                        snap.config.memory_cleaner.enable_hotkey,
+                        snap.config.language,
+                    );
+                    drain_notices(&snap, &mut initial_notif_seq);
+                    if snap.update_restart_pending {
+                        controller.shutdown();
+                        tray.shutdown();
+                        return Ok(());
+                    }
+                }
+                AppEvent::Tray(TrayEvent::ShowWindow) => {
+                    launch_gui = true;
+                    break;
+                }
+                AppEvent::Tray(TrayEvent::ActivateNow) => {
+                    controller.send(WorkerCommand::ActivateNow);
+                }
+                AppEvent::Tray(TrayEvent::RestoreNow) => {
+                    controller.send(WorkerCommand::RestoreNow);
+                }
+                AppEvent::Tray(TrayEvent::CleanMemory(reason)) => {
+                    controller.send(WorkerCommand::CleanMemoryNow(reason));
+                }
+                AppEvent::Tray(TrayEvent::ToggleWatching) => {
+                    let watching = controller.snapshot().watching;
+                    controller.send(WorkerCommand::SetWatching(!watching));
+                }
+                AppEvent::Tray(TrayEvent::OpenConfig) => {}
+                AppEvent::Tray(TrayEvent::Quit) => {
+                    controller.shutdown();
+                    tray.shutdown();
+                    return Ok(());
+                }
+                AppEvent::ExpireToasts
+                | AppEvent::ExportPathPicked(_)
+                | AppEvent::ImportPathPicked(_) => {}
+            }
+        }
+
+        if !launch_gui {
+            controller.shutdown();
+            tray.shutdown();
+            return Ok(());
+        }
+
+        let (i_tx, i_rx) = mpsc::unbounded();
+        if let Ok(mut guard) = sink.lock() {
+            *guard = EventSink::Iced(i_tx.clone());
+        }
+        while let Ok(pending) = h_rx.try_recv() {
+            if !matches!(pending, AppEvent::Tray(TrayEvent::ShowWindow)) {
+                let _ = i_tx.unbounded_send(pending);
+            }
+        }
+        opts.start_minimized = false;
+
+        let _ = EVENT_RX.set(Mutex::new(Some(i_rx)));
+        let _ = BOOT_CONFIG.set(Mutex::new(Some(BootPayload {
+            opts,
+            controller,
+            tray,
+            event_tx: i_tx,
+            initial_notif_seq,
+        })));
+
+        return iced::daemon(boot, update, view)
+            .title(title)
+            .theme(theme)
+            .subscription(subscription)
+            .default_font(Font::with_name("Segoe UI"))
+            .antialiasing(true)
+            .run()
+            .map_err(|e| format!("Échec d'exécution iced : {e}"));
+    } else {
+        initial_iced.expect("canal iced initial manquant")
+    };
+
+    let _ = EVENT_RX.set(Mutex::new(Some(event_rx)));
     let _ = BOOT_CONFIG.set(Mutex::new(Some(BootPayload {
         opts,
         controller,
         tray,
         event_tx,
+        initial_notif_seq,
     })));
 
     iced::daemon(boot, update, view)
