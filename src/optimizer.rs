@@ -486,16 +486,22 @@ pub fn active_game_whitelist(
 
     for proc_info in running {
         let norm = safety::normalize_process_name(&proc_info.name);
-        if norm.is_empty() || seen_games.contains(&norm) {
+        if norm.is_empty() {
             continue;
         }
-        if let Some(entry) = config
-            .game_whitelists
-            .iter()
-            .find(|e| safety::normalize_process_name(&e.game) == norm)
-        {
-            seen_games.insert(norm);
-            matched_games.push(proc_info.name.clone());
+        // Le launcher League of Legends est assimilé au jeu : il active la whitelist du jeu
+        // comme le vrai processus `League of Legends.exe`.
+        let game_name = detect::canonical_game_name(&proc_info.name);
+        let game_norm = safety::normalize_process_name(&game_name);
+        if game_norm.is_empty() || seen_games.contains(&game_norm) {
+            continue;
+        }
+        if let Some(entry) = config.game_whitelists.iter().find(|e| {
+            let entry_norm = safety::normalize_process_name(&e.game);
+            entry_norm == game_norm || entry_norm == norm
+        }) {
+            seen_games.insert(game_norm);
+            matched_games.push(game_name);
             for p in &entry.processes {
                 let pnorm = safety::normalize_process_name(p);
                 if !pnorm.is_empty() {
@@ -2484,6 +2490,44 @@ mod tests {
         assert!(procs.contains("overwolf"));
         assert!(!procs.contains("blitz"));
         assert!(!procs.contains("spotify"));
+    }
+
+    #[test]
+    fn active_game_whitelist_applies_when_league_launcher_runs() {
+        let mut cfg = Config::default();
+        cfg.game_whitelists.push(crate::config::GameWhitelist {
+            game: "League of Legends.exe".to_string(),
+            processes: vec!["Blitz.exe".to_string(), "Spotify.exe".to_string()],
+        });
+        // Le launcher LoL seul active la whitelist du jeu League of Legends.
+        let launcher_running = vec![
+            RunningProcess {
+                pid: 40,
+                parent_pid: 1,
+                name: "LeagueClientUx.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 41,
+                parent_pid: 1,
+                name: "Blitz.exe".to_string(),
+            },
+        ];
+        let (game, procs) = active_game_whitelist(&cfg, &launcher_running);
+        assert_eq!(game.as_deref(), Some("League of Legends.exe"));
+        assert!(procs.contains("blitz"));
+        assert!(procs.contains("spotify"));
+
+        // Une entrée déjà enregistrée au nom du launcher fonctionne aussi.
+        let mut cfg_launcher_key = Config::default();
+        cfg_launcher_key
+            .game_whitelists
+            .push(crate::config::GameWhitelist {
+                game: "LeagueClientUx.exe".to_string(),
+                processes: vec!["Blitz.exe".to_string()],
+            });
+        let (game, procs) = active_game_whitelist(&cfg_launcher_key, &launcher_running);
+        assert_eq!(game.as_deref(), Some("League of Legends.exe"));
+        assert!(procs.contains("blitz"));
     }
 
     #[test]

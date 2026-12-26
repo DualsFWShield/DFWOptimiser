@@ -74,6 +74,33 @@ pub const KNOWN_GAME_PROCESSES: &[&str] = &[
     "osu!",
 ];
 
+/// Processus du launcher League of Legends (client LoL) : ils sont assimilés au jeu
+/// lui-même et déclenchent donc la détection « League of Legends » comme le vrai jeu.
+const LEAGUE_LAUNCHER_GAME_PROCESSES: &[&str] = &[
+    "leagueclient",
+    "leagueclientux",
+    "leagueclientuxrender",
+];
+
+/// Nom canonique du jeu League of Legends (processus réel et launcher confondus).
+pub const LEAGUE_OF_LEGENDS_GAME: &str = "League of Legends.exe";
+
+/// Indique si le processus appartient au launcher League of Legends, considéré comme le jeu.
+pub fn is_league_launcher_game(name: &str) -> bool {
+    let norm = safety::normalize_process_name(name);
+    !norm.is_empty() && LEAGUE_LAUNCHER_GAME_PROCESSES.contains(&norm.as_str())
+}
+
+/// Nom de jeu canonique d'un processus : le launcher League of Legends est assimilé à
+/// `League of Legends.exe` ; tout autre processus conserve son nom.
+pub fn canonical_game_name(name: &str) -> String {
+    if is_league_launcher_game(name) {
+        LEAGUE_OF_LEGENDS_GAME.to_string()
+    } else {
+        name.trim().to_string()
+    }
+}
+
 /// Launchers dont les processus enfants sont protégés contre `OpenProcess` pendant le jeu.
 const LAUNCHER_PARENT_PROCESSES: &[&str] = &[
     "steam",
@@ -510,20 +537,34 @@ pub fn find_watched_process(
     })
 }
 
-/// Indique si le processus correspond à un jeu PC connu intégré.
+/// Indique si le processus correspond à un jeu PC connu intégré (le launcher
+/// League of Legends est assimilé au jeu).
 pub fn is_known_game_process(name: &str) -> bool {
     let norm = safety::normalize_process_name(name);
-    !norm.is_empty() && KNOWN_GAME_PROCESSES.contains(&norm.as_str())
+    !norm.is_empty()
+        && (KNOWN_GAME_PROCESSES.contains(&norm.as_str()) || is_league_launcher_game(name))
 }
 
 /// Recherche le premier jeu PC connu actif dans un snapshot.
+/// Priorité au vrai processus de jeu ; à défaut, le launcher League of Legends est
+/// retourné sous son nom canonique `League of Legends.exe`.
 pub fn find_known_game_process(processes: &[RunningProcess]) -> Option<String> {
-    processes.iter().find_map(|p| {
-        if is_known_game_process(&p.name) {
+    let real_game = processes.iter().find_map(|p| {
+        let norm = safety::normalize_process_name(&p.name);
+        if !norm.is_empty() && KNOWN_GAME_PROCESSES.contains(&norm.as_str()) {
             Some(p.name.clone())
         } else {
             None
         }
+    });
+    real_game.or_else(|| {
+        processes.iter().find_map(|p| {
+            if is_league_launcher_game(&p.name) {
+                Some(LEAGUE_OF_LEGENDS_GAME.to_string())
+            } else {
+                None
+            }
+        })
     })
 }
 
@@ -689,7 +730,7 @@ pub fn find_launcher_game_process_with_visible(
         {
             return None;
         }
-        Some(child.name.clone())
+        Some(canonical_game_name(&child.name))
     })
 }
 
@@ -763,7 +804,7 @@ pub fn detect_fullscreen_d3d_game(processes: &[RunningProcess]) -> Option<String
     if is_game_launcher_or_non_game(&proc_info.name) {
         return None;
     }
-    Some(proc_info.name.clone())
+    Some(canonical_game_name(&proc_info.name))
 }
 
 #[cfg(not(windows))]
@@ -1100,9 +1141,6 @@ mod tests {
             "RiotClientServices.exe",
             "RiotClientElectron.exe",
             "RiotClientUxRender.exe",
-            "LeagueClient.exe",
-            "LeagueClientUx.exe",
-            "LeagueClientUxRender.exe",
             "VALORANT.exe",
             "steam.exe",
             "steamwebhelper.exe",
@@ -1159,12 +1197,11 @@ mod tests {
             mk(1, 0, "RiotClientServices.exe"),
             mk(2, 1, "RiotClientUx.exe"),
             mk(3, 1, "RiotClientElectron.exe"),
-            mk(4, 1, "LeagueClientUx.exe"),
             mk(5, 0, "steam.exe"),
             mk(6, 5, "wallpaper64.exe"),
             mk(7, 5, "Overwolf.exe"),
         ];
-        let all_visible = HashSet::from([1, 2, 3, 4, 5, 6, 7]);
+        let all_visible = HashSet::from([1, 2, 3, 5, 6, 7]);
         assert_eq!(find_launcher_game_process_with_visible(&procs, &all_visible), None);
 
         // Enfant réel avec fenêtre visible : détecté.
@@ -1178,6 +1215,80 @@ mod tests {
         // watch_processes ignore aussi les launchers.
         let watch = vec!["RiotClientUx.exe".to_string(), "steam.exe".to_string()];
         assert_eq!(find_watched_process(&procs_with_game, &watch), None);
+    }
+
+    #[test]
+    fn league_launcher_is_treated_as_the_game() {
+        let mk = |pid, parent_pid, name: &str| RunningProcess {
+            pid,
+            parent_pid,
+            name: name.to_string(),
+        };
+
+        // Les processus du client LoL sont le jeu League of Legends.
+        for name in [
+            "LeagueClient.exe",
+            "LeagueClientUx.exe",
+            "LeagueClientUxRender.exe",
+            "leagueclientux.exe",
+        ] {
+            assert!(is_league_launcher_game(name), "{name} doit être assimilé au jeu");
+            assert!(is_known_game_process(name), "{name} doit être un jeu connu");
+            assert!(
+                !is_game_launcher_or_non_game(name),
+                "{name} doit être accepté comme jeu"
+            );
+            assert_eq!(canonical_game_name(name), "League of Legends.exe");
+        }
+
+        // Le Riot Client (commun à plusieurs jeux) reste un launcher non-jeu.
+        for name in [
+            "RiotClientServices.exe",
+            "RiotClientUx.exe",
+            "RiotClientElectron.exe",
+            "Riot Client.exe",
+        ] {
+            assert!(!is_league_launcher_game(name));
+            assert!(is_game_launcher_or_non_game(name), "{name} reste un launcher");
+        }
+
+        // Launcher seul : le jeu League of Legends est détecté.
+        let launcher_only = vec![
+            mk(10, 1, "RiotClientServices.exe"),
+            mk(11, 10, "LeagueClient.exe"),
+            mk(12, 11, "LeagueClientUx.exe"),
+            mk(13, 1, "explorer.exe"),
+        ];
+        assert_eq!(
+            find_known_game_process(&launcher_only),
+            Some("League of Legends.exe".to_string())
+        );
+
+        // Launcher + vrai processus de jeu : le vrai jeu garde la priorité.
+        let mut with_real = launcher_only.clone();
+        with_real.push(mk(14, 11, "VALORANT-Win64-Shipping.exe"));
+        assert_eq!(
+            find_known_game_process(&with_real),
+            Some("VALORANT-Win64-Shipping.exe".to_string())
+        );
+        let mut with_lol = launcher_only.clone();
+        with_lol.push(mk(15, 11, "League of Legends.exe"));
+        assert_eq!(
+            find_known_game_process(&with_lol),
+            Some("League of Legends.exe".to_string())
+        );
+
+        // Détection dynamique par launcher : le client LoL visible est assimilé au jeu.
+        assert_eq!(
+            find_launcher_game_process_with_visible(&launcher_only, &HashSet::from([12])),
+            Some("League of Legends.exe".to_string())
+        );
+
+        // watch_processes accepte le launcher LoL (considéré comme le jeu).
+        assert_eq!(
+            find_watched_process(&launcher_only, &["LeagueClientUx.exe".to_string()]),
+            Some("LeagueClientUx.exe".to_string())
+        );
     }
 
     #[test]

@@ -396,7 +396,9 @@ impl Config {
     /// Enregistre un jeu détecté dynamiquement par la surveillance.
     /// Retourne `true` si la liste a changé.
     pub fn record_detected_game(&mut self, game: &str) -> bool {
-        let trimmed = game.trim();
+        // Le launcher League of Legends est enregistré sous le nom canonique du jeu.
+        let canonical = crate::detect::canonical_game_name(game);
+        let trimmed = canonical.trim();
         let norm = safety::normalize_process_name(trimmed);
         if norm.is_empty()
             || crate::detect::is_game_launcher_or_non_game(trimmed)
@@ -412,15 +414,45 @@ impl Config {
     }
 
     /// Purge les launchers et outils non-jeux présents par erreur dans `detected_games`
-    /// et `observed_game_apps`. Retourne `true` si la configuration a changé.
+    /// et `observed_game_apps`, et ramène les processus du launcher League of Legends au
+    /// nom canonique du jeu. Retourne `true` si la configuration a changé.
     pub fn sanitize_detected_games(&mut self) -> bool {
-        let before_games = self.detected_games.len();
-        self.detected_games
-            .retain(|g| !crate::detect::is_game_launcher_or_non_game(g));
-        let before_obs = self.observed_game_apps.len();
-        self.observed_game_apps
-            .retain(|e| !crate::detect::is_game_launcher_or_non_game(&e.game));
-        self.detected_games.len() != before_games || self.observed_game_apps.len() != before_obs
+        let before_games = self.detected_games.clone();
+        let mut seen_games = std::collections::HashSet::new();
+        let mut games = Vec::with_capacity(self.detected_games.len());
+        for g in &self.detected_games {
+            let canonical = crate::detect::canonical_game_name(g);
+            if crate::detect::is_game_launcher_or_non_game(&canonical) {
+                continue;
+            }
+            let norm = safety::normalize_process_name(&canonical);
+            if norm.is_empty() || !seen_games.insert(norm) {
+                continue;
+            }
+            games.push(canonical);
+        }
+        self.detected_games = games;
+
+        let before_obs = self.observed_game_apps.clone();
+        let mut seen_obs = std::collections::HashSet::new();
+        let mut observed = Vec::with_capacity(self.observed_game_apps.len());
+        for entry in &self.observed_game_apps {
+            let canonical = crate::detect::canonical_game_name(&entry.game);
+            if crate::detect::is_game_launcher_or_non_game(&canonical) {
+                continue;
+            }
+            let norm = safety::normalize_process_name(&canonical);
+            if norm.is_empty() || !seen_obs.insert(norm) {
+                continue;
+            }
+            observed.push(GameWhitelist {
+                game: canonical,
+                processes: entry.processes.clone(),
+            });
+        }
+        self.observed_game_apps = observed;
+
+        self.detected_games != before_games || self.observed_game_apps != before_obs
     }
 
     /// Assure la séparation stricte entre `Applications` (`kill_processes`) et
@@ -584,7 +616,9 @@ impl Config {
     /// Retourne `true` si la liste a changé.
     pub fn record_observed_apps(&mut self, game: &str, app_names: &[String]) -> bool {
         const MAX_APPS_PER_GAME: usize = 64;
-        let game_trimmed = game.trim();
+        // Le launcher League of Legends est enregistré sous le nom canonique du jeu.
+        let canonical = crate::detect::canonical_game_name(game);
+        let game_trimmed = canonical.trim();
         let game_norm = safety::normalize_process_name(game_trimmed);
         if game_norm.is_empty()
             || app_names.is_empty()
@@ -1110,6 +1144,28 @@ mod tests {
         assert_eq!(cfg.detected_games, vec!["League of Legends.exe".to_string()]);
         assert_eq!(cfg.observed_game_apps.len(), 1);
         assert_eq!(cfg.observed_game_apps[0].game, "League of Legends.exe");
+        assert!(!cfg.sanitize_detected_games());
+    }
+
+    #[test]
+    fn league_launcher_is_recorded_under_canonical_game_name() {
+        let mut cfg = Config::default();
+        assert!(cfg.record_detected_game("LeagueClientUx.exe"));
+        assert_eq!(cfg.detected_games, vec!["League of Legends.exe".to_string()]);
+        assert!(!cfg.record_detected_game("League of Legends.exe"));
+        assert!(!cfg.record_detected_game("LeagueClient.exe"));
+
+        assert!(cfg.record_observed_apps("LeagueClientUx.exe", &["Spotify.exe".to_string()]));
+        assert_eq!(cfg.observed_game_apps.len(), 1);
+        assert_eq!(cfg.observed_game_apps[0].game, "League of Legends.exe");
+        assert_eq!(cfg.observed_game_apps[0].processes, vec!["Spotify.exe".to_string()]);
+        assert!(!cfg.record_observed_apps("League of Legends.exe", &["Spotify.exe".to_string()]));
+
+        // Une entrée héritée nommée d'après le launcher LoL est ramenée au jeu canonique
+        // (et dédupliquée avec l'entrée existante).
+        cfg.detected_games.push("LeagueClientUx.exe".to_string());
+        assert!(cfg.sanitize_detected_games());
+        assert_eq!(cfg.detected_games, vec!["League of Legends.exe".to_string()]);
         assert!(!cfg.sanitize_detected_games());
     }
 
