@@ -11,6 +11,7 @@ use crate::state::{self, RelaunchEntry, SessionSnapshot, SessionState, SnapshotA
 use crate::win_utils;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 /// Résumé d'une activation réelle.
 #[derive(Debug, Default)]
@@ -338,6 +339,11 @@ pub fn is_windows_service_by_name(service_name: &str) -> bool {
     }
 }
 
+fn service_metadata_cache() -> &'static Mutex<HashMap<String, (bool, Option<String>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (bool, Option<String>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 #[cfg(windows)]
 pub fn enumerate_windows_services() -> Vec<LiveWindowsService> {
     use windows_sys::Win32::System::Services::{
@@ -347,6 +353,7 @@ pub fn enumerate_windows_services() -> Vec<LiveWindowsService> {
     };
 
     let mut out = Vec::new();
+    let mut raw_entries: Vec<(String, String, bool)> = Vec::new();
     unsafe {
         let scm = OpenSCManagerW(
             std::ptr::null(),
@@ -394,6 +401,7 @@ pub fn enumerate_windows_services() -> Vec<LiveWindowsService> {
                 buffer.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
                 count as usize,
             );
+            raw_entries.reserve(count as usize);
             for svc in entries {
                 if svc.lpServiceName.is_null() {
                     continue;
@@ -427,25 +435,61 @@ pub fn enumerate_windows_services() -> Vec<LiveWindowsService> {
                     name.clone()
                 };
                 let running = svc.ServiceStatusProcess.dwCurrentState == SERVICE_RUNNING;
-                let image_path = read_service_image_path(&name);
-                let is_windows_service = image_path
-                    .as_deref()
-                    .map(is_windows_os_service_image_path)
-                    .unwrap_or_else(|| safety::is_safe_to_kill_service(&name));
-                let binary_exe_name = image_path
-                    .as_deref()
-                    .and_then(extract_exe_name_from_image_path);
-                out.push(LiveWindowsService {
-                    name,
-                    display_name,
-                    running,
-                    is_windows_service,
-                    binary_exe_name,
-                });
+                raw_entries.push((name, display_name, running));
             }
         }
         CloseServiceHandle(scm);
     }
+
+    let cache = service_metadata_cache();
+    let mut new_entries: Vec<(String, (bool, Option<String>))> = Vec::new();
+    let cached_snapshot: HashMap<String, (bool, Option<String>)> = cache
+        .lock()
+        .map(|g| {
+            raw_entries
+                .iter()
+                .filter_map(|(name, _, _)| {
+                    let key = safety::normalize_service_name(name);
+                    g.get(&key).cloned().map(|val| (key, val))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    out.reserve(raw_entries.len());
+    for (name, display_name, running) in raw_entries {
+        let key = safety::normalize_service_name(&name);
+        let (is_windows_service, binary_exe_name) = if let Some(hit) = cached_snapshot.get(&key) {
+            hit.clone()
+        } else {
+            let image_path = read_service_image_path(&name);
+            let is_win = image_path
+                .as_deref()
+                .map(is_windows_os_service_image_path)
+                .unwrap_or_else(|| safety::is_safe_to_kill_service(&name));
+            let exe = image_path
+                .as_deref()
+                .and_then(extract_exe_name_from_image_path);
+            new_entries.push((key, (is_win, exe.clone())));
+            (is_win, exe)
+        };
+        out.push(LiveWindowsService {
+            name,
+            display_name,
+            running,
+            is_windows_service,
+            binary_exe_name,
+        });
+    }
+
+    if !new_entries.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            for (k, v) in new_entries {
+                guard.entry(k).or_insert(v);
+            }
+        }
+    }
+
     out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     out
 }
@@ -737,8 +781,185 @@ pub fn find_group_root_pids(
     roots
 }
 
-/// Lit le GUID du plan d'alimentation actuellement actif via `powercfg /getactivescheme`.
+/// Structure GUID compatible ABI Win32 (`powrprof.dll`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PowerGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+fn parse_guid_struct(s: &str) -> Option<PowerGuid> {
+    let t = s.trim();
+    if !win_utils::is_valid_guid(t) {
+        return None;
+    }
+    let data1 = u32::from_str_radix(&t[0..8], 16).ok()?;
+    let data2 = u16::from_str_radix(&t[9..13], 16).ok()?;
+    let data3 = u16::from_str_radix(&t[14..18], 16).ok()?;
+    let mut data4 = [0u8; 8];
+    data4[0] = u8::from_str_radix(&t[19..21], 16).ok()?;
+    data4[1] = u8::from_str_radix(&t[21..23], 16).ok()?;
+    for i in 0..6 {
+        let start = 24 + i * 2;
+        data4[2 + i] = u8::from_str_radix(&t[start..start + 2], 16).ok()?;
+    }
+    Some(PowerGuid {
+        data1,
+        data2,
+        data3,
+        data4,
+    })
+}
+
+fn format_guid_struct(g: &PowerGuid) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    )
+}
+
+#[cfg(windows)]
+mod powrprof_native {
+    use super::{format_guid_struct, parse_guid_struct, PowerGuid};
+    use crate::win_utils;
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    const ACCESS_SCHEME: u32 = 16;
+    const ERROR_NO_MORE_ITEMS_U32: u32 = 259;
+
+    type FnPowerGetActiveScheme =
+        unsafe extern "system" fn(*const c_void, *mut *mut PowerGuid) -> u32;
+    type FnPowerEnumerate = unsafe extern "system" fn(
+        *const c_void,
+        *const PowerGuid,
+        *const PowerGuid,
+        u32,
+        u32,
+        *mut u8,
+        *mut u32,
+    ) -> u32;
+    type FnPowerSetActiveScheme =
+        unsafe extern "system" fn(*const c_void, *const PowerGuid) -> u32;
+
+    struct PowrProfApi {
+        get_active: FnPowerGetActiveScheme,
+        enumerate: FnPowerEnumerate,
+        set_active: FnPowerSetActiveScheme,
+    }
+
+    // Les pointeurs de fonction Win32 sont immuables et sûrs à partager entre threads.
+    unsafe impl Send for PowrProfApi {}
+    unsafe impl Sync for PowrProfApi {}
+
+    fn api() -> Option<&'static PowrProfApi> {
+        static API: OnceLock<Option<PowrProfApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let dll = win_utils::to_wide_null("powrprof.dll");
+            let module = LoadLibraryW(dll.as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let get_active_p = GetProcAddress(module, b"PowerGetActiveScheme\0".as_ptr())?;
+            let enumerate_p = GetProcAddress(module, b"PowerEnumerate\0".as_ptr())?;
+            let set_active_p = GetProcAddress(module, b"PowerSetActiveScheme\0".as_ptr())?;
+            Some(PowrProfApi {
+                get_active: std::mem::transmute::<_, FnPowerGetActiveScheme>(get_active_p),
+                enumerate: std::mem::transmute::<_, FnPowerEnumerate>(enumerate_p),
+                set_active: std::mem::transmute::<_, FnPowerSetActiveScheme>(set_active_p),
+            })
+        })
+        .as_ref()
+    }
+
+    pub fn get_active_scheme() -> Option<Result<String, String>> {
+        let a = api()?;
+        let mut ptr: *mut PowerGuid = null_mut();
+        let rc = unsafe { (a.get_active)(null(), &mut ptr) };
+        if rc != ERROR_SUCCESS || ptr.is_null() {
+            if !ptr.is_null() {
+                unsafe { LocalFree(ptr.cast()) };
+            }
+            return Some(Err(format!("PowerGetActiveScheme code {rc}")));
+        }
+        let guid = unsafe { *ptr };
+        unsafe { LocalFree(ptr.cast()) };
+        Some(Ok(format_guid_struct(&guid)))
+    }
+
+    pub fn list_schemes() -> Option<Result<Vec<String>, String>> {
+        let a = api()?;
+        let mut out = Vec::new();
+        let mut idx = 0u32;
+        loop {
+            let mut guid = PowerGuid {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0; 8],
+            };
+            let mut size = std::mem::size_of::<PowerGuid>() as u32;
+            let rc = unsafe {
+                (a.enumerate)(
+                    null(),
+                    null(),
+                    null(),
+                    ACCESS_SCHEME,
+                    idx,
+                    (&mut guid as *mut PowerGuid).cast::<u8>(),
+                    &mut size,
+                )
+            };
+            if rc == ERROR_NO_MORE_ITEMS_U32 {
+                break;
+            }
+            if rc != ERROR_SUCCESS {
+                return Some(Err(format!("PowerEnumerate code {rc}")));
+            }
+            out.push(format_guid_struct(&guid));
+            idx += 1;
+            if idx > 1024 {
+                break;
+            }
+        }
+        Some(Ok(out))
+    }
+
+    pub fn set_active_scheme(guid_str: &str) -> Option<Result<(), String>> {
+        let a = api()?;
+        let guid = parse_guid_struct(guid_str)?;
+        let rc = unsafe { (a.set_active)(null(), &guid) };
+        if rc == ERROR_SUCCESS {
+            Some(Ok(()))
+        } else {
+            Some(Err(format!("PowerSetActiveScheme code {rc}")))
+        }
+    }
+}
+
+/// Lit le GUID du plan d'alimentation actuellement actif via `powrprof.dll` (fallback `powercfg`).
 pub fn get_active_power_plan_guid() -> Result<String, String> {
+    #[cfg(windows)]
+    if let Some(Ok(guid)) = powrprof_native::get_active_scheme() {
+        return Ok(guid);
+    }
+
     let output = win_utils::run_hidden_command("powercfg", &["/getactivescheme"])?;
     if !output.status.success() {
         return Err(format!(
@@ -753,8 +974,13 @@ pub fn get_active_power_plan_guid() -> Result<String, String> {
         .ok_or_else(|| "Aucun GUID trouvé dans la sortie de powercfg /getactivescheme".to_string())
 }
 
-/// Liste tous les GUIDs de plans d'alimentation disponibles via `powercfg /list`.
+/// Liste tous les GUIDs de plans d'alimentation disponibles via `powrprof.dll` (fallback `powercfg`).
 pub fn list_power_plan_guids() -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    if let Some(Ok(list)) = powrprof_native::list_schemes() {
+        return Ok(list);
+    }
+
     let output = win_utils::run_hidden_command("powercfg", &["/list"])?;
     if !output.status.success() {
         return Err(format!(
@@ -766,12 +992,17 @@ pub fn list_power_plan_guids() -> Result<Vec<String>, String> {
     Ok(win_utils::extract_guids(&text))
 }
 
-/// Active un plan d'alimentation par GUID via `powercfg /setactive <guid>`.
+/// Active un plan d'alimentation par GUID via `powrprof.dll` (fallback `powercfg`).
 pub fn set_power_plan_guid(guid: &str) -> Result<(), String> {
     if !win_utils::is_valid_guid(guid) {
         return Err(format!("GUID de plan d'alimentation invalide : '{guid}'"));
     }
     let normalized = guid.trim().to_ascii_lowercase();
+    #[cfg(windows)]
+    if let Some(Ok(())) = powrprof_native::set_active_scheme(&normalized) {
+        return Ok(());
+    }
+
     let output = win_utils::run_hidden_command("powercfg", &["/setactive", &normalized])?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -788,7 +1019,7 @@ pub fn set_power_plan_guid(guid: &str) -> Result<(), String> {
 
 #[cfg(windows)]
 fn query_process_image_path(pid: u32) -> Option<String> {
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -798,15 +1029,33 @@ fn query_process_image_path(pid: u32) -> Option<String> {
         if handle.is_null() {
             return None;
         }
-        let mut buffer = vec![0u16; 32768];
-        let mut size = buffer.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
-        CloseHandle(handle);
-        if ok != 0 && size > 0 {
-            Some(String::from_utf16_lossy(&buffer[..size as usize]))
-        } else {
-            None
+        let mut stack_buf = [0u16; 512];
+        let mut size = stack_buf.len() as u32;
+        if QueryFullProcessImageNameW(handle, 0, stack_buf.as_mut_ptr(), &mut size) != 0 && size > 0
+        {
+            CloseHandle(handle);
+            return Some(String::from_utf16_lossy(&stack_buf[..size as usize]));
         }
+        if GetLastError() != ERROR_INSUFFICIENT_BUFFER {
+            CloseHandle(handle);
+            return None;
+        }
+        let mut result = None;
+        for cap in [4096usize, 32768usize] {
+            let mut heap_buf = vec![0u16; cap];
+            let mut hsize = heap_buf.len() as u32;
+            if QueryFullProcessImageNameW(handle, 0, heap_buf.as_mut_ptr(), &mut hsize) != 0
+                && hsize > 0
+            {
+                result = Some(String::from_utf16_lossy(&heap_buf[..hsize as usize]));
+                break;
+            }
+            if GetLastError() != ERROR_INSUFFICIENT_BUFFER {
+                break;
+            }
+        }
+        CloseHandle(handle);
+        result
     }
 }
 
@@ -963,32 +1212,20 @@ fn collect_visible_main_window_pids(
 }
 
 #[cfg(windows)]
-fn send_wm_close_to_main_windows(target_pids: &HashSet<u32>) -> usize {
+fn send_wm_close_to_main_windows_fast(
+    filtered_targets: &HashSet<u32>,
+    uwp_host_pids: &HashSet<u32>,
+) -> usize {
     use windows_sys::Win32::Foundation::LPARAM;
     use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
 
-    if target_pids.is_empty() {
-        return 0;
-    }
-    let running = detect::enumerate_processes().unwrap_or_default();
-    let self_tree = collect_all_self_pids(&running);
-    let filtered_targets: HashSet<u32> = target_pids
-        .iter()
-        .copied()
-        .filter(|&pid| pid > 4 && !is_self_pid_or_exe(pid, None, Some(&self_tree)))
-        .collect();
     if filtered_targets.is_empty() {
         return 0;
     }
-    let uwp_host_pids: HashSet<u32> = running
-        .into_iter()
-        .filter(|p| safety::normalize_process_name(&p.name) == "applicationframehost")
-        .map(|p| p.pid)
-        .collect();
     let mut ctx = VisibleWindowCtx {
         pids: HashSet::new(),
-        target_filter: Some(filtered_targets),
-        uwp_host_pids,
+        target_filter: Some(filtered_targets.clone()),
+        uwp_host_pids: uwp_host_pids.clone(),
         send_close: true,
         sent_count: 0,
     };
@@ -1009,11 +1246,11 @@ fn running_pid_set() -> HashSet<u32> {
 }
 
 #[cfg(windows)]
-fn terminate_pid(pid: u32) -> bool {
+fn terminate_pid_checked(pid: u32, self_tree: &HashSet<u32>) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
-    if pid <= 4 || is_self_pid_or_exe(pid, None, None) {
+    if pid <= 4 || pid == std::process::id() || self_tree.contains(&pid) {
         return false;
     }
     unsafe {
@@ -1025,6 +1262,98 @@ fn terminate_pid(pid: u32) -> bool {
         CloseHandle(handle);
         ok != 0
     }
+}
+
+/// Attend la sortie d'un ensemble de PIDs via `WaitForMultipleObjects` sur handles `SYNCHRONIZE`
+/// (blocs <= 64) avec repli adaptatif (25ms -> 50ms -> 100ms) plafonné à `timeout`.
+#[cfg(windows)]
+fn wait_for_pids_exit(pids: &HashSet<u32>, timeout: std::time::Duration) -> HashSet<u32> {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForMultipleObjects, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    if pids.is_empty() || timeout.is_zero() {
+        return running_pid_set();
+    }
+
+    let mut handles: Vec<(u32, HANDLE)> = Vec::with_capacity(pids.len());
+    let mut unmonitored: Vec<u32> = Vec::new();
+    for &pid in pids {
+        if pid <= 4 {
+            continue;
+        }
+        let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if !h.is_null() {
+            handles.push((pid, h));
+        } else {
+            unmonitored.push(pid);
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut step_ms: u64 = 25;
+
+    while (!handles.is_empty() || !unmonitored.is_empty()) && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+
+        if unmonitored.is_empty() && !handles.is_empty() && handles.len() <= 64 {
+            let raw: Vec<HANDLE> = handles.iter().map(|&(_, h)| h).collect();
+            let wait_ms = remaining.as_millis().min(u32::MAX as u128) as u32;
+            let rc = unsafe { WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 1, wait_ms) };
+            if rc.wrapping_sub(WAIT_OBJECT_0) < raw.len() as u32 {
+                // Tous les handles sont signalés : tous les processus ont quitté.
+                break;
+            }
+            // Délai expiré ou erreur : sort et vérifie via running_pid_set().
+            break;
+        }
+
+        // > 64 handles ou PIDs non ouverts : attente en chunks / polling adaptatif.
+        let mut still_alive = Vec::with_capacity(handles.len());
+        for (pid, h) in handles {
+            let rc = unsafe { WaitForSingleObject(h, 0) };
+            if rc == WAIT_OBJECT_0 {
+                unsafe { CloseHandle(h) };
+            } else {
+                still_alive.push((pid, h));
+            }
+        }
+        handles = still_alive;
+
+        if !unmonitored.is_empty() {
+            let snap = running_pid_set();
+            unmonitored.retain(|pid| snap.contains(pid));
+        }
+        if handles.is_empty() && unmonitored.is_empty() {
+            break;
+        }
+
+        let sleep_dur = Duration::from_millis(step_ms).min(remaining);
+        if !handles.is_empty() && handles.len() <= 64 && unmonitored.is_empty() {
+            continue;
+        }
+        let chunk_len = handles.len().min(64);
+        if chunk_len > 0 && unmonitored.is_empty() {
+            let raw: Vec<HANDLE> = handles[..chunk_len].iter().map(|&(_, h)| h).collect();
+            let wait_ms = sleep_dur.as_millis().min(u32::MAX as u128) as u32;
+            unsafe {
+                let _ = WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 0, wait_ms);
+            }
+        } else {
+            std::thread::sleep(sleep_dur);
+        }
+        step_ms = (step_ms * 2).min(100);
+    }
+
+    for (_, h) in handles {
+        unsafe { CloseHandle(h) };
+    }
+    running_pid_set()
 }
 
 struct TargetGroup<'a> {
@@ -1122,21 +1451,20 @@ fn map_own_process_service_pids() -> HashMap<u32, String> {
 
 /// Ferme des groupes d'applications proprement sans laisser de processus enfants orphelins :
 /// 1. Envoie `WM_CLOSE` uniquement aux fenêtres principales top-level visibles.
-/// 2. Attend `graceful_timeout_secs` (plus une courte grâce si la fenêtre visible vient de disparaître).
+/// 2. Attend `graceful_timeout_secs` (uniquement si `sent > 0`, via `WaitForMultipleObjects`).
 /// 3. Si un groupe a `force_kill == true` OU n'a plus aucune fenêtre visible (ex. Spotify réduit en tray,
 ///    ou helper orphelin après fermeture de la fenêtre), termine **tous** les PIDs restants du groupe.
-/// 4. Ne marque un groupe comme fermé que si **zéro** PID de ce groupe ne tourne encore.
+/// 4. Ne marque un groupe comme fermé que si **zéro** PID racine ne tourne encore.
 #[cfg(windows)]
 fn close_target_groups(
     groups: &[TargetGroup<'_>],
+    initial_running: &[RunningProcess],
+    self_tree: &HashSet<u32>,
     graceful_timeout_secs: u64,
     verbose: bool,
 ) -> (HashSet<String>, HashSet<u32>, Vec<String>) {
-    use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    let initial_running = detect::enumerate_processes().unwrap_or_default();
-    let self_tree = collect_all_self_pids(&initial_running);
     let mut safe_groups: Vec<(&TargetGroup<'_>, Vec<u32>)> = Vec::new();
     let mut all_target_pids = HashSet::new();
 
@@ -1151,7 +1479,7 @@ fn close_target_groups(
             .iter()
             .copied()
             .filter(|&pid| {
-                pid > 4 && !is_self_pid_or_exe(pid, Some(&group.display_name), Some(&self_tree))
+                pid > 4 && !is_self_pid_or_exe(pid, Some(&group.display_name), Some(self_tree))
             })
             .collect();
         if pids.is_empty() {
@@ -1167,22 +1495,25 @@ fn close_target_groups(
         return (HashSet::new(), HashSet::new(), Vec::new());
     }
 
-    // Phase 1 : WM_CLOSE uniquement sur les fenêtres principales visibles
-    let initial_visible = collect_visible_main_window_pids(&initial_running, Some(&all_target_pids));
-    let sent = send_wm_close_to_main_windows(&all_target_pids);
+    let uwp_host_pids: HashSet<u32> = initial_running
+        .iter()
+        .filter(|p| safety::normalize_process_name(&p.name) == "applicationframehost")
+        .map(|p| p.pid)
+        .collect();
+
+    // Phase 1 : WM_CLOSE uniquement sur les fenêtres principales visibles (réutilise snapshot & self_tree).
+    let initial_visible = collect_visible_main_window_pids(initial_running, Some(&all_target_pids));
+    let sent = send_wm_close_to_main_windows_fast(&all_target_pids, &uwp_host_pids);
     if verbose {
         println!("[VERBOSE] WM_CLOSE envoyé à {sent} fenêtre(s) principale(s) visible(s).");
     }
 
-    let deadline = Instant::now() + Duration::from_secs(graceful_timeout_secs);
-    let mut alive = running_pid_set();
-    while Instant::now() < deadline {
-        if all_target_pids.iter().all(|pid| !alive.contains(pid)) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(200));
-        alive = running_pid_set();
-    }
+    // Si aucune fenêtre visible n'a reçu WM_CLOSE, saute l'attente gracieuse vers Phase 2.
+    let mut alive = if sent > 0 && graceful_timeout_secs > 0 {
+        wait_for_pids_exit(&all_target_pids, Duration::from_secs(graceful_timeout_secs))
+    } else {
+        running_pid_set()
+    };
 
     // Courte grâce supplémentaire si une fenêtre visible vient juste de se fermer (ex. flush disque)
     let remaining_pids: HashSet<u32> = all_target_pids
@@ -1190,21 +1521,22 @@ fn close_target_groups(
         .copied()
         .filter(|pid| alive.contains(pid))
         .collect();
-    let visible_after_wait = if !remaining_pids.is_empty() {
+    let (visible_after_wait, now_running_opt) = if sent > 0 && !remaining_pids.is_empty() {
         let now_running = detect::enumerate_processes().unwrap_or_default();
-        collect_visible_main_window_pids(&now_running, Some(&remaining_pids))
+        let vis = collect_visible_main_window_pids(&now_running, Some(&remaining_pids));
+        (vis, Some(now_running))
     } else {
-        HashSet::new()
+        (HashSet::new(), None)
     };
-    let just_hid_window = safe_groups.iter().any(|(_, pids)| {
-        let had_vis = pids.iter().any(|p| initial_visible.contains(p));
-        let has_vis = pids.iter().any(|p| visible_after_wait.contains(p));
-        let still_alive = pids.iter().any(|p| alive.contains(p));
-        had_vis && !has_vis && still_alive
-    });
+    let just_hid_window = sent > 0
+        && safe_groups.iter().any(|(_, pids)| {
+            let had_vis = pids.iter().any(|p| initial_visible.contains(p));
+            let has_vis = pids.iter().any(|p| visible_after_wait.contains(p));
+            let still_alive = pids.iter().any(|p| alive.contains(p));
+            had_vis && !has_vis && still_alive
+        });
     if just_hid_window {
-        thread::sleep(Duration::from_millis(500));
-        alive = running_pid_set();
+        alive = wait_for_pids_exit(&remaining_pids, Duration::from_millis(500));
     }
 
     // Phase 2 : terminaison propre des groupes complets (tray/background ou force_kill)
@@ -1214,13 +1546,21 @@ fn close_target_groups(
         .filter(|pid| alive.contains(pid))
         .collect();
     let visible_phase2 = if !remaining_pids_phase2.is_empty() {
-        let now_running = detect::enumerate_processes().unwrap_or_default();
-        collect_visible_main_window_pids(&now_running, Some(&remaining_pids_phase2))
+        if sent == 0 {
+            initial_visible.clone()
+        } else if !just_hid_window {
+            visible_after_wait
+        } else if let Some(ref now_running) = now_running_opt {
+            collect_visible_main_window_pids(now_running, Some(&remaining_pids_phase2))
+        } else {
+            let now_running = detect::enumerate_processes().unwrap_or_default();
+            collect_visible_main_window_pids(&now_running, Some(&remaining_pids_phase2))
+        }
     } else {
         HashSet::new()
     };
 
-    let mut forced_any = false;
+    let mut forced_pids = HashSet::new();
     let mut notes = Vec::new();
     for (group, pids) in &safe_groups {
         let alive_in_group: Vec<u32> = pids
@@ -1243,8 +1583,8 @@ fn close_target_groups(
                 );
             }
             for pid in alive_in_group {
-                if terminate_pid(pid) {
-                    forced_any = true;
+                if terminate_pid_checked(pid, self_tree) {
+                    forced_pids.insert(pid);
                 }
             }
         } else {
@@ -1259,15 +1599,9 @@ fn close_target_groups(
         }
     }
 
-    // Phase 3 : polling jusqu'à 2,4 s pour laisser les arbres Chromium/Electron finir de sortir
-    if forced_any {
-        for _ in 0..16 {
-            thread::sleep(Duration::from_millis(150));
-            alive = running_pid_set();
-            if all_target_pids.iter().all(|pid| !alive.contains(pid)) {
-                break;
-            }
-        }
+    // Phase 3 : attente événementielle jusqu'à 2,4 s pour laisser les arbres Chromium/Electron sortir
+    if !forced_pids.is_empty() {
+        alive = wait_for_pids_exit(&forced_pids, Duration::from_millis(2400));
     }
 
     let mut closed_groups = HashSet::new();
@@ -1337,71 +1671,34 @@ fn is_service_running_win32(service_name: &str) -> Result<bool, String> {
 }
 
 #[cfg(windows)]
-fn stop_service_win32(service_name: &str) -> Result<bool, String> {
-    use std::thread;
-    use std::time::{Duration, Instant};
+fn filter_running_services_win32(service_names: &[String]) -> (Vec<String>, Vec<(String, String)>) {
     use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
-        SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS,
-        SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED,
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
     };
 
-    if safety::is_service_denied(service_name) {
-        return Err(format!("Service '{service_name}' bloqué par la denylist"));
+    if service_names.is_empty() {
+        return (Vec::new(), Vec::new());
     }
-
-    let wide_name = win_utils::to_wide_null(service_name);
+    let mut running = Vec::new();
+    let mut errors = Vec::new();
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
-            return Err("OpenSCManagerW a échoué (droits administrateur requis)".to_string());
+            let msg = "Impossible d'ouvrir le gestionnaire de services (SCM)".to_string();
+            for name in service_names {
+                errors.push((name.clone(), msg.clone()));
+            }
+            return (running, errors);
         }
-        let service = OpenServiceW(scm, wide_name.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_STOP);
-        if service.is_null() {
-            CloseServiceHandle(scm);
-            return Err(format!(
-                "Service '{service_name}' introuvable ou accès refusé"
-            ));
-        }
-
-        let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
-        let mut bytes_needed: u32 = 0;
-        let query_ok = QueryServiceStatusEx(
-            service,
-            SC_STATUS_PROCESS_INFO,
-            (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
-            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
-            &mut bytes_needed,
-        );
-        if query_ok == 0 {
-            CloseServiceHandle(service);
-            CloseServiceHandle(scm);
-            return Err(format!(
-                "QueryServiceStatusEx a échoué pour '{service_name}'"
-            ));
-        }
-
-        // N'arrête QUE les services actuellement en SERVICE_RUNNING (ne touche jamais StartType)
-        if ssp.dwCurrentState != SERVICE_RUNNING {
-            CloseServiceHandle(service);
-            CloseServiceHandle(scm);
-            return Ok(false);
-        }
-
-        let mut status: SERVICE_STATUS = std::mem::zeroed();
-        if ControlService(service, SERVICE_CONTROL_STOP, &mut status) == 0 {
-            let err = std::io::Error::last_os_error();
-            CloseServiceHandle(service);
-            CloseServiceHandle(scm);
-            return Err(format!(
-                "ControlService(STOP) a échoué pour '{service_name}' : {err}"
-            ));
-        }
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut stopped = status.dwCurrentState == SERVICE_STOPPED;
-        while !stopped && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(250));
+        for name in service_names {
+            let wide_name = win_utils::to_wide_null(name);
+            let service = OpenServiceW(scm, wide_name.as_ptr(), SERVICE_QUERY_STATUS);
+            if service.is_null() {
+                continue;
+            }
+            let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+            let mut bytes_needed: u32 = 0;
             let ok = QueryServiceStatusEx(
                 service,
                 SC_STATUS_PROCESS_INFO,
@@ -1409,22 +1706,159 @@ fn stop_service_win32(service_name: &str) -> Result<bool, String> {
                 std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
                 &mut bytes_needed,
             );
-            if ok != 0 && ssp.dwCurrentState == SERVICE_STOPPED {
-                stopped = true;
+            CloseServiceHandle(service);
+            if ok == 0 {
+                errors.push((
+                    name.clone(),
+                    format!("QueryServiceStatusEx a échoué pour '{name}'"),
+                ));
+            } else if ssp.dwCurrentState == SERVICE_RUNNING {
+                running.push(name.clone());
+            }
+        }
+        CloseServiceHandle(scm);
+    }
+    (running, errors)
+}
+
+#[cfg(windows)]
+fn stop_services_batch_win32(service_names: &[String]) -> Vec<(String, Result<bool, String>)> {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+        SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTROL_STOP,
+        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
+        SERVICE_STOP, SERVICE_STOPPED,
+    };
+
+    if service_names.is_empty() {
+        return Vec::new();
+    }
+    let mut results: Vec<Option<Result<bool, String>>> = vec![None; service_names.len()];
+    let mut pending: Vec<(usize, SC_HANDLE)> = Vec::new();
+
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return service_names
+                .iter()
+                .map(|n| {
+                    (
+                        n.clone(),
+                        Err("OpenSCManagerW a échoué (droits administrateur requis)".to_string()),
+                    )
+                })
+                .collect();
+        }
+
+        for (idx, service_name) in service_names.iter().enumerate() {
+            if safety::is_service_denied(service_name) {
+                results[idx] = Some(Err(format!(
+                    "Service '{service_name}' bloqué par la denylist"
+                )));
+                continue;
+            }
+            let wide_name = win_utils::to_wide_null(service_name);
+            let service = OpenServiceW(scm, wide_name.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_STOP);
+            if service.is_null() {
+                results[idx] = Some(Err(format!(
+                    "Service '{service_name}' introuvable ou accès refusé"
+                )));
+                continue;
+            }
+
+            let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+            let mut bytes_needed: u32 = 0;
+            let query_ok = QueryServiceStatusEx(
+                service,
+                SC_STATUS_PROCESS_INFO,
+                (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut bytes_needed,
+            );
+            if query_ok == 0 {
+                CloseServiceHandle(service);
+                results[idx] = Some(Err(format!(
+                    "QueryServiceStatusEx a échoué pour '{service_name}'"
+                )));
+                continue;
+            }
+            if ssp.dwCurrentState != SERVICE_RUNNING {
+                CloseServiceHandle(service);
+                results[idx] = Some(Ok(false));
+                continue;
+            }
+
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            if ControlService(service, SERVICE_CONTROL_STOP, &mut status) == 0 {
+                let err = std::io::Error::last_os_error();
+                CloseServiceHandle(service);
+                results[idx] = Some(Err(format!(
+                    "ControlService(STOP) a échoué pour '{service_name}' : {err}"
+                )));
+                continue;
+            }
+            if status.dwCurrentState == SERVICE_STOPPED {
+                CloseServiceHandle(service);
+                results[idx] = Some(Ok(true));
+            } else {
+                pending.push((idx, service));
             }
         }
 
-        CloseServiceHandle(service);
-        CloseServiceHandle(scm);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut step_ms: u64 = 25;
+        while !pending.is_empty() && Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(step_ms).min(rem));
+            step_ms = (step_ms * 2).min(100);
 
-        if stopped {
-            Ok(true)
-        } else {
-            Err(format!(
-                "Le service '{service_name}' n'est pas passé à SERVICE_STOPPED dans le délai imparti"
-            ))
+            let mut still_pending = Vec::with_capacity(pending.len());
+            for (idx, service) in pending {
+                let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+                let mut bytes_needed: u32 = 0;
+                let ok = QueryServiceStatusEx(
+                    service,
+                    SC_STATUS_PROCESS_INFO,
+                    (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                    std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                    &mut bytes_needed,
+                );
+                if ok != 0 && ssp.dwCurrentState == SERVICE_STOPPED {
+                    CloseServiceHandle(service);
+                    results[idx] = Some(Ok(true));
+                } else {
+                    still_pending.push((idx, service));
+                }
+            }
+            pending = still_pending;
         }
+
+        for (idx, service) in pending {
+            CloseServiceHandle(service);
+            let name = &service_names[idx];
+            results[idx] = Some(Err(format!(
+                "Le service '{name}' n'est pas passé à SERVICE_STOPPED dans le délai imparti"
+            )));
+        }
+
+        CloseServiceHandle(scm);
     }
+
+    service_names
+        .iter()
+        .zip(results)
+        .map(|(n, r)| {
+            (
+                n.clone(),
+                r.unwrap_or_else(|| Err(format!("Résultat d'arrêt manquant pour '{n}'"))),
+            )
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1458,98 +1892,158 @@ fn classify_service_start_poll(
 }
 
 #[cfg(windows)]
-fn start_service_win32(service_name: &str) -> Result<(), String> {
+fn start_services_batch_win32(service_names: &[String]) -> Vec<(String, Result<(), String>)> {
     use std::thread;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW,
-        SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-        SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS_PROCESS,
+        SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS_PROCESS,
     };
 
     const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
 
-    let wide_name = win_utils::to_wide_null(service_name);
+    if service_names.is_empty() {
+        return Vec::new();
+    }
+    let mut results: Vec<Option<Result<(), String>>> = vec![None; service_names.len()];
+    let mut pending: Vec<(usize, SC_HANDLE, Instant)> = Vec::new();
+
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
-            return Err("OpenSCManagerW a échoué (droits administrateur requis)".to_string());
-        }
-        let service = OpenServiceW(scm, wide_name.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_START);
-        if service.is_null() {
-            let err = std::io::Error::last_os_error();
-            CloseServiceHandle(scm);
-            return Err(format!("Impossible d'ouvrir '{service_name}' : {err}"));
-        }
-
-        let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
-        let mut bytes_needed: u32 = 0;
-        let query_ok = QueryServiceStatusEx(
-            service,
-            SC_STATUS_PROCESS_INFO,
-            (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
-            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
-            &mut bytes_needed,
-        );
-        if query_ok != 0
-            && (ssp.dwCurrentState == SERVICE_RUNNING
-                || ssp.dwCurrentState == SERVICE_START_PENDING)
-        {
-            CloseServiceHandle(service);
-            CloseServiceHandle(scm);
-            return Ok(());
+            return service_names
+                .iter()
+                .map(|n| {
+                    (
+                        n.clone(),
+                        Err("OpenSCManagerW a échoué (droits administrateur requis)".to_string()),
+                    )
+                })
+                .collect();
         }
 
-        if StartServiceW(service, 0, std::ptr::null()) == 0 {
-            let err = std::io::Error::last_os_error();
-            CloseServiceHandle(service);
-            CloseServiceHandle(scm);
-            if err.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING) {
-                return Ok(());
+        for (idx, service_name) in service_names.iter().enumerate() {
+            let wide_name = win_utils::to_wide_null(service_name);
+            let service = OpenServiceW(scm, wide_name.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_START);
+            if service.is_null() {
+                let err = std::io::Error::last_os_error();
+                results[idx] = Some(Err(format!("Impossible d'ouvrir '{service_name}' : {err}")));
+                continue;
             }
-            return Err(format!("StartServiceW a échoué pour '{service_name}' : {err}"));
-        }
 
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(10);
-        let mut result: Result<(), String> = Err(format!(
-            "Le service '{service_name}' n'a pas atteint SERVICE_RUNNING dans le délai imparti"
-        ));
-        while Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(100));
-            let ok = QueryServiceStatusEx(
+            let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+            let mut bytes_needed: u32 = 0;
+            let query_ok = QueryServiceStatusEx(
                 service,
                 SC_STATUS_PROCESS_INFO,
                 (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
                 std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
                 &mut bytes_needed,
             );
-            if ok != 0 {
-                match classify_service_start_poll(
-                    ssp.dwCurrentState,
-                    ssp.dwWin32ExitCode,
-                    ssp.dwServiceSpecificExitCode,
-                    started.elapsed().as_millis() as u64,
-                ) {
-                    ServiceStartPoll::Running | ServiceStartPoll::CleanSelfExit => {
-                        result = Ok(());
-                        break;
-                    }
-                    ServiceStartPoll::Failed(win32_code, svc_code) => {
-                        result = Err(format!(
-                            "Le service '{service_name}' s'est arrêté au redémarrage (win32={win32_code}, svc={svc_code})"
-                        ));
-                        break;
-                    }
-                    ServiceStartPoll::Pending => {}
-                }
+            if query_ok != 0
+                && (ssp.dwCurrentState == SERVICE_RUNNING
+                    || ssp.dwCurrentState == SERVICE_START_PENDING)
+            {
+                CloseServiceHandle(service);
+                results[idx] = Some(Ok(()));
+                continue;
             }
+
+            if StartServiceW(service, 0, std::ptr::null()) == 0 {
+                let err = std::io::Error::last_os_error();
+                CloseServiceHandle(service);
+                if err.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING) {
+                    results[idx] = Some(Ok(()));
+                } else {
+                    results[idx] = Some(Err(format!(
+                        "StartServiceW a échoué pour '{service_name}' : {err}"
+                    )));
+                }
+                continue;
+            }
+
+            pending.push((idx, service, Instant::now()));
         }
 
-        CloseServiceHandle(service);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut step_ms: u64 = 25;
+        while !pending.is_empty() && Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(step_ms).min(rem));
+            step_ms = (step_ms * 2).min(100);
+
+            let mut still_pending = Vec::with_capacity(pending.len());
+            for (idx, service, started) in pending {
+                let mut ssp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+                let mut bytes_needed: u32 = 0;
+                let ok = QueryServiceStatusEx(
+                    service,
+                    SC_STATUS_PROCESS_INFO,
+                    (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                    std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                    &mut bytes_needed,
+                );
+                if ok != 0 {
+                    match classify_service_start_poll(
+                        ssp.dwCurrentState,
+                        ssp.dwWin32ExitCode,
+                        ssp.dwServiceSpecificExitCode,
+                        started.elapsed().as_millis() as u64,
+                    ) {
+                        ServiceStartPoll::Running | ServiceStartPoll::CleanSelfExit => {
+                            CloseServiceHandle(service);
+                            results[idx] = Some(Ok(()));
+                        }
+                        ServiceStartPoll::Failed(win32_code, svc_code) => {
+                            let name = &service_names[idx];
+                            CloseServiceHandle(service);
+                            results[idx] = Some(Err(format!(
+                                "Le service '{name}' s'est arrêté au redémarrage (win32={win32_code}, svc={svc_code})"
+                            )));
+                        }
+                        ServiceStartPoll::Pending => still_pending.push((idx, service, started)),
+                    }
+                } else {
+                    still_pending.push((idx, service, started));
+                }
+            }
+            pending = still_pending;
+        }
+
+        for (idx, service, _) in pending {
+            CloseServiceHandle(service);
+            let name = &service_names[idx];
+            results[idx] = Some(Err(format!(
+                "Le service '{name}' n'a pas atteint SERVICE_RUNNING dans le délai imparti"
+            )));
+        }
+
         CloseServiceHandle(scm);
-        result
     }
+
+    service_names
+        .iter()
+        .zip(results)
+        .map(|(n, r)| {
+            (
+                n.clone(),
+                r.unwrap_or_else(|| Err(format!("Résultat de démarrage manquant pour '{n}'"))),
+            )
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn start_service_win32(service_name: &str) -> Result<(), String> {
+    start_services_batch_win32(&[service_name.to_string()])
+        .into_iter()
+        .next()
+        .map(|(_, res)| res)
+        .unwrap_or_else(|| Err(format!("Résultat de démarrage manquant pour '{service_name}'")))
 }
 
 // ---------- Stubs non-Windows pour compilation/tests Linux ----------
@@ -1570,6 +2064,8 @@ fn collect_visible_main_window_pids(
 #[cfg(not(windows))]
 fn close_target_groups(
     _groups: &[TargetGroup<'_>],
+    _initial_running: &[RunningProcess],
+    _self_tree: &HashSet<u32>,
     _graceful_timeout_secs: u64,
     _verbose: bool,
 ) -> (HashSet<String>, HashSet<u32>, Vec<String>) {
@@ -1582,8 +2078,26 @@ fn is_service_running_win32(_service_name: &str) -> Result<bool, String> {
 }
 
 #[cfg(not(windows))]
-fn stop_service_win32(_service_name: &str) -> Result<bool, String> {
-    Ok(false)
+fn filter_running_services_win32(_service_names: &[String]) -> (Vec<String>, Vec<(String, String)>) {
+    (Vec::new(), Vec::new())
+}
+
+#[cfg(not(windows))]
+fn stop_services_batch_win32(service_names: &[String]) -> Vec<(String, Result<bool, String>)> {
+    service_names.iter().map(|n| (n.clone(), Ok(false))).collect()
+}
+
+#[cfg(not(windows))]
+fn start_services_batch_win32(service_names: &[String]) -> Vec<(String, Result<(), String>)> {
+    service_names
+        .iter()
+        .map(|n| {
+            (
+                n.clone(),
+                Err("Redémarrage de service disponible uniquement sous Windows".to_string()),
+            )
+        })
+        .collect()
 }
 
 #[cfg(not(windows))]
@@ -1733,16 +2247,23 @@ fn merge_session_state(existing: Option<SessionState>, reason: &str) -> SessionS
     }
 }
 
-/// Phase de fermeture des applications armées : snapshot des apps ouvertes (fenêtre visible ou
-/// minimisée non-cloaked DWM), préparation des relances, sauvegarde atomique puis fermeture propre.
-fn run_close_phase(
-    config: &Config,
-    state_path: &Path,
+struct PreparedClosePhase<'a> {
+    running: Vec<RunningProcess>,
+    self_tree: HashSet<u32>,
+    groups: Vec<TargetGroup<'a>>,
+    newly_targeted_norms: HashSet<String>,
+    non_relaunch_rules: HashSet<String>,
+    pre_existing_relaunch: HashSet<String>,
+}
+
+/// Prépare le snapshot des applications à fermer sans rien muter encore.
+fn prepare_close_phase<'a>(
+    config: &'a Config,
     verbose: bool,
     summary: &mut ActivationSummary,
     session: &mut SessionState,
     matched_services: &mut Vec<String>,
-) -> Result<(), String> {
+) -> PreparedClosePhase<'a> {
     // 1. Snapshot AVANT fermeture : énumère tous les processus et protège l'arbre propre
     //    de DFWOptimizer (y compris ses variantes, binaires renommés et descendants).
     let running = detect::enumerate_processes().unwrap_or_default();
@@ -1804,7 +2325,7 @@ fn run_close_phase(
     // Vraies fenêtres utilisateur ouvertes (visible ou minimisée, non-cloaked DWM, UWP résolu).
     let open_window_pids = collect_visible_main_window_pids(&running, Some(&all_group_pids));
 
-    let mut groups: Vec<TargetGroup<'_>> = Vec::with_capacity(grouped_procs.len());
+    let mut groups: Vec<TargetGroup<'a>> = Vec::with_capacity(grouped_procs.len());
     let mut snapshot_apps: Vec<SnapshotApp> = Vec::new();
     let mut non_relaunch_rules: HashSet<String> = HashSet::new();
     let pre_existing_relaunch: HashSet<String> = session
@@ -1959,8 +2480,8 @@ fn run_close_phase(
         });
     }
 
-    // Sauvegarde atomique initiale AVANT toute action destructive/système
-    let newly_targeted_norms: HashSet<String> = groups.iter().map(|g| g.norm_name.clone()).collect();
+    let newly_targeted_norms: HashSet<String> =
+        groups.iter().map(|g| g.norm_name.clone()).collect();
     let mut snapshot = session.snapshot.take().unwrap_or_else(|| SessionSnapshot {
         captured_at_unix: win_utils::unix_timestamp_secs(),
         reason: session.reason.clone(),
@@ -1978,15 +2499,31 @@ fn run_close_phase(
         }
     }
     session.snapshot = Some(snapshot);
-    state::save_atomic(state_path, session)?;
 
-    // 2. Fermeture propre par groupe (fenêtres visibles d'abord, puis tray/orphelins/force)
-    let (closed_groups, closed_pids, close_notes) =
-        close_target_groups(&groups, config.graceful_timeout_secs, verbose);
+    // Note : `groups` ne doit pas emprunter `running` (seul `rule` vient de `config`).
+    PreparedClosePhase {
+        running,
+        self_tree,
+        groups,
+        newly_targeted_norms,
+        non_relaunch_rules,
+        pre_existing_relaunch,
+    }
+}
+
+/// Finalise l'état de session après `close_target_groups`.
+fn finalize_close_phase(
+    prepared: &PreparedClosePhase<'_>,
+    closed_groups: &HashSet<String>,
+    closed_pids: &HashSet<u32>,
+    close_notes: Vec<String>,
+    summary: &mut ActivationSummary,
+    session: &mut SessionState,
+) {
     summary.notes.extend(close_notes);
     let skipped_relaunch_off = closed_groups
         .iter()
-        .filter(|g| non_relaunch_rules.contains(*g))
+        .filter(|g| prepared.non_relaunch_rules.contains(*g))
         .count();
     if skipped_relaunch_off > 0 {
         summary.notes.push(format!(
@@ -2017,7 +2554,7 @@ fn run_close_phase(
             ));
         }
     }
-    for group in &groups {
+    for group in &prepared.groups {
         let closed_count = group.pids.iter().filter(|pid| closed_pids.contains(pid)).count();
         match group.rule.category {
             ResourceCategory::Ram => summary.counts.processes_ram += closed_count,
@@ -2030,20 +2567,16 @@ fn run_close_phase(
     // depuis une session précédente fusionnée)
     session.relaunch_processes.retain(|entry| {
         let n = safety::normalize_process_name(&entry.name);
-        if newly_targeted_norms.contains(&n) {
+        if prepared.newly_targeted_norms.contains(&n) {
             closed_groups.contains(&n)
         } else {
-            pre_existing_relaunch.contains(&n)
+            prepared.pre_existing_relaunch.contains(&n)
         }
     });
-    session.touch();
-    state::save_atomic(state_path, session)?;
-
-    Ok(())
 }
 
 /// Applique les optimisations configurées et persiste `state.json` de manière atomique
-/// AVANT toute modification système (services / plan d'alimentation).
+/// AVANT toute modification système (fermeture d'apps / services / plan d'alimentation).
 pub fn apply_optimization(
     config: &Config,
     state_path: &Path,
@@ -2069,104 +2602,62 @@ pub fn apply_optimization_with_options(
     let elevated = win_utils::is_elevated();
     let mut matched_services: Vec<String> = Vec::new();
 
-    if close_apps {
-        run_close_phase(config, state_path, verbose, &mut summary, &mut session, &mut matched_services)?;
-    }
+    // 1. Collecte upfront des applications à fermer (aucune mutation).
+    let prepared_close = close_apps
+        .then(|| prepare_close_phase(config, verbose, &mut summary, &mut session, &mut matched_services));
 
-    // 3. Services et plan d'alimentation (privilèges administrateur requis)
+    // 2. Collecte upfront des services actifs et du plan d'alimentation.
+    let mut services_to_stop: Vec<String> = Vec::new();
+    let mut power_plan_to_switch: Option<(String, String)> = None;
+    let mut saved_new_power_plan = false;
+
     if !elevated {
         eprintln!(
             "[AVERTISSEMENT] Privilèges administrateur absents : arrêt des services et changement de plan d'alimentation ignorés."
         );
         summary.power_plan_summary = Some("ignoré (droits administrateur requis)".to_string());
     } else {
-        // 3a. Services SCM (config.stop_services + services détectés dans kill_processes)
-        let mut service_targets: Vec<String> = config
+        // 2a. Services SCM (config.stop_services + services détectés dans kill_processes)
+        let mut service_candidates: Vec<String> = config
             .stop_services
             .iter()
             .filter(|r| r.enabled)
             .map(|r| r.name.clone())
             .collect();
         for svc_name in matched_services {
-            if !service_targets
+            if !service_candidates
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case(&svc_name))
             {
-                service_targets.push(svc_name);
+                service_candidates.push(svc_name);
             }
         }
-        for svc_name in service_targets {
+        let mut allowed_services: Vec<String> = Vec::new();
+        for svc_name in service_candidates {
             if safety::is_service_denied(&svc_name) {
                 if verbose {
                     eprintln!("[SECURITE] Service '{svc_name}' ignoré (denylist).");
                 }
-                continue;
+            } else {
+                allowed_services.push(svc_name);
             }
-
-            let was_running = match is_service_running_win32(&svc_name) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("[AVERTISSEMENT] Impossible d'interroger '{svc_name}' : {e}");
-                    continue;
-                }
-            };
-            if !was_running {
-                if verbose {
-                    println!("[VERBOSE] Service '{svc_name}' déjà arrêté (ignoré).");
-                }
-                continue;
-            }
-
-            // Enregistrer atomiquement avant l'arrêt pour permettre un rollback après crash
+        }
+        let (running_svcs, query_errors) = filter_running_services_win32(&allowed_services);
+        for (svc_name, err) in query_errors {
+            eprintln!("[AVERTISSEMENT] Impossible d'interroger '{svc_name}' : {err}");
+        }
+        for svc_name in running_svcs {
             if !session
                 .stopped_services
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case(&svc_name))
             {
                 session.stopped_services.push(svc_name.clone());
-                session.touch();
-                state::save_atomic(state_path, &session)?;
             }
-
-            match stop_service_win32(&svc_name) {
-                Ok(true) => {
-                    summary.counts.services_stopped += 1;
-                    if let Some(ref mut snap) = session.snapshot {
-                        if !snap
-                            .services
-                            .iter()
-                            .any(|s| s.eq_ignore_ascii_case(&svc_name))
-                        {
-                            snap.services.push(svc_name.clone());
-                            session.touch();
-                            let _ = state::save_atomic(state_path, &session);
-                        }
-                    }
-                    if verbose {
-                        println!("[VERBOSE] Service '{svc_name}' arrêté.");
-                    }
-                }
-                Ok(false) => {
-                    session
-                        .stopped_services
-                        .retain(|s| !s.eq_ignore_ascii_case(&svc_name));
-                    session.touch();
-                    state::save_atomic(state_path, &session)?;
-                }
-                Err(e) => {
-                    eprintln!("[AVERTISSEMENT] Échec de l'arrêt de '{svc_name}' : {e}");
-                    if let Ok(true) = is_service_running_win32(&svc_name) {
-                        session
-                            .stopped_services
-                            .retain(|s| !s.eq_ignore_ascii_case(&svc_name));
-                        session.touch();
-                        state::save_atomic(state_path, &session)?;
-                    }
-                }
-            }
+            services_to_stop.push(svc_name);
         }
 
-        // 3b. Plan d'alimentation Windows
+        // 2b. Plan d'alimentation Windows (natif powrprof.dll)
         if config.manage_power_plan {
             let target_guid = config.game_power_plan_guid.trim().to_ascii_lowercase();
             match (get_active_power_plan_guid(), list_power_plan_guids()) {
@@ -2176,35 +2667,16 @@ pub fn apply_optimization_with_options(
                             Some(format!("déjà sur {target_guid} (aucun changement)"));
                     } else if !available.iter().any(|g| g == &target_guid) {
                         eprintln!(
-                            "[AVERTISSEMENT] Plan d'alimentation cible '{target_guid}' absent de `powercfg /list` : ignoré."
+                            "[AVERTISSEMENT] Plan d'alimentation cible '{target_guid}' absent de la liste des plans : ignoré."
                         );
                         summary.power_plan_summary =
                             Some(format!("GUID cible {target_guid} introuvable"));
                     } else {
-                        // Sauvegarder le GUID d'origine AVANT d'appeler powercfg /setactive
-                        // (sans écraser le plan d'origine si une session existante est fusionnée)
-                        let saved_new_plan = session.original_power_plan_guid.is_none();
-                        if saved_new_plan {
+                        if session.original_power_plan_guid.is_none() {
                             session.original_power_plan_guid = Some(current.clone());
-                            session.touch();
-                            state::save_atomic(state_path, &session)?;
+                            saved_new_power_plan = true;
                         }
-
-                        match set_power_plan_guid(&target_guid) {
-                            Ok(()) => {
-                                summary.power_plan_summary =
-                                    Some(format!("{current} -> {target_guid}"));
-                            }
-                            Err(e) => {
-                                eprintln!("[AVERTISSEMENT] {e}");
-                                if saved_new_plan {
-                                    session.original_power_plan_guid = None;
-                                    session.touch();
-                                    state::save_atomic(state_path, &session)?;
-                                }
-                                summary.power_plan_summary = Some("échec du changement".to_string());
-                            }
-                        }
+                        power_plan_to_switch = Some((current, target_guid));
                     }
                 }
                 (Err(e), _) | (_, Err(e)) => {
@@ -2217,7 +2689,124 @@ pub fn apply_optimization_with_options(
         }
     }
 
-    // 4. Nettoyage RAM natif (si activé au lancement du jeu)
+    // 3. UNE seule écriture atomique de state.json AVANT toute mutation système.
+    session.touch();
+    state::save_atomic(state_path, &session)?;
+
+    // 4. Exécution parallèle : fermeture d'apps + arrêt batch des services + bascule plan d'alimentation.
+    let (close_outcome, svc_outcomes, power_outcome) = std::thread::scope(|s| {
+        let close_handle = s.spawn(|| {
+            prepared_close.as_ref().and_then(|prep| {
+                (!prep.groups.is_empty()).then(|| {
+                    close_target_groups(
+                        &prep.groups,
+                        &prep.running,
+                        &prep.self_tree,
+                        config.graceful_timeout_secs,
+                        verbose,
+                    )
+                })
+            })
+        });
+        let svc_handle = s.spawn(|| {
+            if services_to_stop.is_empty() {
+                Vec::new()
+            } else {
+                stop_services_batch_win32(&services_to_stop)
+            }
+        });
+        let power_handle = s.spawn(|| {
+            power_plan_to_switch
+                .as_ref()
+                .map(|(_, target)| set_power_plan_guid(target))
+        });
+
+        (
+            close_handle.join().unwrap_or(None),
+            svc_handle.join().unwrap_or_else(|_| {
+                services_to_stop
+                    .iter()
+                    .map(|n| (n.clone(), Err("Thread arrêt services interrompu".to_string())))
+                    .collect()
+            }),
+            power_handle.join().unwrap_or_else(|_| {
+                power_plan_to_switch
+                    .as_ref()
+                    .map(|_| Err("Thread plan d'alimentation interrompu".to_string()))
+            }),
+        )
+    });
+
+    // 5. Fusion déterministe des résultats dans session & summary.
+    if let Some(ref prep) = prepared_close {
+        let (closed_groups, closed_pids, close_notes) = close_outcome.unwrap_or_default();
+        finalize_close_phase(
+            prep,
+            &closed_groups,
+            &closed_pids,
+            close_notes,
+            &mut summary,
+            &mut session,
+        );
+    }
+
+    for (svc_name, outcome) in svc_outcomes {
+        match outcome {
+            Ok(true) => {
+                summary.counts.services_stopped += 1;
+                if let Some(ref mut snap) = session.snapshot {
+                    if !snap
+                        .services
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&svc_name))
+                    {
+                        snap.services.push(svc_name.clone());
+                    }
+                }
+                if verbose {
+                    println!("[VERBOSE] Service '{svc_name}' arrêté.");
+                }
+            }
+            Ok(false) => {
+                session
+                    .stopped_services
+                    .retain(|s| !s.eq_ignore_ascii_case(&svc_name));
+            }
+            Err(e) => {
+                eprintln!("[AVERTISSEMENT] Échec de l'arrêt de '{svc_name}' : {e}");
+                if let Ok(true) = is_service_running_win32(&svc_name) {
+                    session
+                        .stopped_services
+                        .retain(|s| !s.eq_ignore_ascii_case(&svc_name));
+                }
+            }
+        }
+    }
+
+    if let (Some((current, target)), Some(res)) = (power_plan_to_switch, power_outcome) {
+        match res {
+            Ok(()) => {
+                summary.power_plan_summary = Some(format!("{current} -> {target}"));
+            }
+            Err(e) => {
+                eprintln!("[AVERTISSEMENT] {e}");
+                if saved_new_power_plan {
+                    session.original_power_plan_guid = None;
+                }
+                summary.power_plan_summary = Some("échec du changement".to_string());
+            }
+        }
+    }
+
+    session.touch();
+    if session.is_empty() {
+        state::remove_if_exists(state_path)?;
+    } else {
+        state::save_atomic(state_path, &session)?;
+    }
+
+    // 6. Nettoyage RAM natif (si activé au lancement du jeu)
+    let mut working_set_cleaned = false;
     if config.memory_cleaner.clean_on_game_start && config.memory_cleaner.areas.any_enabled() {
         if elevated {
             let report = memory_cleaner::clean_memory(
@@ -2226,6 +2815,9 @@ pub fn apply_optimization_with_options(
                 true,
                 reason,
             );
+            working_set_cleaned = report.outcomes.iter().any(|o| {
+                o.area == memory_cleaner::MemoryArea::WorkingSet && o.error.is_none()
+            });
             if verbose {
                 print!("{}", report.format_cli_report());
             }
@@ -2237,17 +2829,24 @@ pub fn apply_optimization_with_options(
         }
     }
 
-    // 4b. Optimisation VRAM : trim du working set des applications GPU d'arrière-plan
-    //     (les apps restent ouvertes ; libère la mémoire système adossée aux allocations GPU).
+    // 6b. Optimisation VRAM : ignore si clean_memory a déjà exécuté WorkingSet avec succès.
     if elevated {
-        match memory_cleaner::trim_background_gpu_processes(config) {
-            Ok(n) if n > 0 => summary.notes.push(format!(
-                "[VRAM] Working set libéré pour {n} processus GPU d'arrière-plan."
-            )),
-            Ok(_) => summary
-                .notes
-                .push("[VRAM] Aucun processus GPU d'arrière-plan à optimiser.".to_string()),
-            Err(e) => summary.notes.push(format!("[VRAM] Trim ignoré : {e}")),
+        if working_set_cleaned {
+            if verbose {
+                println!(
+                    "[VERBOSE] Trim VRAM d'arrière-plan ignoré (Working Set déjà nettoyé)."
+                );
+            }
+        } else {
+            match memory_cleaner::trim_background_gpu_processes(config) {
+                Ok(n) if n > 0 => summary.notes.push(format!(
+                    "[VRAM] Working set libéré pour {n} processus GPU d'arrière-plan."
+                )),
+                Ok(_) => summary
+                    .notes
+                    .push("[VRAM] Aucun processus GPU d'arrière-plan à optimiser.".to_string()),
+                Err(e) => summary.notes.push(format!("[VRAM] Trim ignoré : {e}")),
+            }
         }
     } else {
         summary
@@ -2255,7 +2854,7 @@ pub fn apply_optimization_with_options(
             .push("Optimisation VRAM ignorée (droits administrateur requis).".to_string());
     }
 
-    // 5. Optimisations réseau (si activées au lancement du jeu)
+    // 7. Optimisations réseau (si activées au lancement du jeu)
     if config.network.optimize_on_game_start {
         if elevated {
             let net_notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2295,8 +2894,6 @@ pub fn apply_optimization_with_options(
         }
     }
 
-    // Si rien n'a besoin d'être restauré (aucun service arrêté, pas de plan changé, pas de relance),
-    // on supprime state.json pour ne pas laisser de fichier vide orphelin.
     if session.is_empty() {
         state::remove_if_exists(state_path)?;
     }
@@ -2338,6 +2935,25 @@ impl SystemRestorer for WindowsSystemRestorer {
         start_service_win32(service_name)
     }
 
+    fn start_services_batch(&self, service_names: &[String]) -> Vec<(String, Result<(), String>)> {
+        if service_names.is_empty() {
+            return Vec::new();
+        }
+        if !win_utils::is_elevated() {
+            return service_names
+                .iter()
+                .map(|s| {
+                    (
+                        s.clone(),
+                        Err("privilèges administrateur requis pour relancer le service"
+                            .to_string()),
+                    )
+                })
+                .collect();
+        }
+        start_services_batch_win32(service_names)
+    }
+
     fn set_power_plan(&self, guid: &str) -> Result<(), String> {
         if !win_utils::is_elevated() {
             return Err(
@@ -2349,46 +2965,89 @@ impl SystemRestorer for WindowsSystemRestorer {
     }
 
     fn relaunch_process(&self, entry: &RelaunchEntry) -> Result<(), String> {
-        if !self.relaunch_enabled {
-            return Ok(());
+        self.relaunch_processes_batch(std::slice::from_ref(entry))
+            .into_iter()
+            .next()
+            .map(|(_, res)| res)
+            .unwrap_or(Ok(()))
+    }
+
+    fn relaunch_processes_batch(
+        &self,
+        entries: &[RelaunchEntry],
+    ) -> Vec<(RelaunchEntry, Result<(), String>)> {
+        if entries.is_empty() {
+            return Vec::new();
         }
-        let target_norm = safety::normalize_process_name(&entry.name);
-        if self
+        if !self.relaunch_enabled {
+            return entries.iter().map(|e| (e.clone(), Ok(()))).collect();
+        }
+
+        let excluded_norms: HashSet<String> = self
             .relaunch_exclusions
             .iter()
-            .any(|e| safety::normalize_process_name(e) == target_norm)
-        {
-            return Ok(());
+            .map(|e| safety::normalize_process_name(e))
+            .filter(|n| !n.is_empty())
+            .collect();
+
+        // Un seul snapshot processus pour filtrer les applications déjà actives en session interactive.
+        let running_desktop_norms: HashSet<String> = detect::enumerate_processes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| win_utils::query_process_session_id(p.pid) != Some(0))
+            .map(|p| safety::normalize_process_name(&p.name))
+            .filter(|n| !n.is_empty())
+            .collect();
+
+        let mut results: Vec<Option<Result<(), String>>> = vec![None; entries.len()];
+        let mut to_spawn_indices: Vec<usize> = Vec::new();
+        let mut to_spawn_payload: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
+
+        for (idx, entry) in entries.iter().enumerate() {
+            let target_norm = safety::normalize_process_name(&entry.name);
+            if excluded_norms.contains(&target_norm) {
+                results[idx] = Some(Ok(()));
+                continue;
+            }
+            if safety::is_process_denied(&entry.name) {
+                results[idx] = Some(Err("processus protégé par la denylist".to_string()));
+                continue;
+            }
+            if safety::is_non_relaunchable_console_or_helper(&entry.name) {
+                results[idx] = Some(Ok(()));
+                continue;
+            }
+            if entry.aumid.is_none()
+                && entry.args.is_empty()
+                && win_utils::is_console_subsystem_exe(&entry.executable_path)
+            {
+                results[idx] = Some(Ok(()));
+                continue;
+            }
+            if running_desktop_norms.contains(&target_norm) {
+                results[idx] = Some(Ok(()));
+                continue;
+            }
+            to_spawn_indices.push(idx);
+            to_spawn_payload.push((
+                entry.executable_path.clone(),
+                entry.args.clone(),
+                entry.aumid.clone(),
+            ));
         }
-        if safety::is_process_denied(&entry.name) {
-            return Err("processus protégé par la denylist".to_string());
-        }
-        if safety::is_non_relaunchable_console_or_helper(&entry.name) {
-            return Ok(());
-        }
-        if entry.aumid.is_none()
-            && entry.args.is_empty()
-            && win_utils::is_console_subsystem_exe(&entry.executable_path)
-        {
-            return Ok(());
-        }
-        if let Ok(running) = detect::enumerate_processes() {
-            if running.iter().any(|p| {
-                safety::normalize_process_name(&p.name) == target_norm
-                    && win_utils::query_process_session_id(p.pid) != Some(0)
-            }) {
-                return Ok(());
+
+        if !to_spawn_payload.is_empty() {
+            let spawn_results = win_utils::spawn_user_apps_batch(&to_spawn_payload);
+            for (idx, res) in to_spawn_indices.into_iter().zip(spawn_results) {
+                results[idx] = Some(res);
             }
         }
-        let res = win_utils::spawn_user_app(
-            &entry.executable_path,
-            &entry.args,
-            entry.aumid.as_deref(),
-        );
-        if res.is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-        }
-        res
+
+        entries
+            .iter()
+            .zip(results)
+            .map(|(entry, res)| (entry.clone(), res.unwrap_or(Ok(()))))
+            .collect()
     }
 
     fn restore_network(&self, rollback: &NetworkRollbackState) -> Result<(), String> {
@@ -2793,5 +3452,30 @@ mod tests {
         assert!(match_allowed_rule("DFWOptimiser.exe", 99_999, &cfg).is_none());
         assert!(match_allowed_rule("DFWOptimizer-cli.exe", 99_999, &cfg).is_none());
         assert!(match_allowed_rule(&current_exe, 99_999, &cfg).is_none());
+    }
+
+    #[test]
+    fn power_guid_struct_round_trip() {
+        let high_perf = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+        let parsed = parse_guid_struct(high_perf).expect("valid high perf GUID");
+        assert_eq!(parsed.data1, 0x8c5e_7fda);
+        assert_eq!(parsed.data2, 0xe8bf);
+        assert_eq!(parsed.data3, 0x4a96);
+        assert_eq!(
+            parsed.data4,
+            [0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c]
+        );
+        assert_eq!(format_guid_struct(&parsed), high_perf);
+
+        let upper = "381B4222-F694-41F0-9685-FF5BB260DF2E";
+        let balanced = parse_guid_struct(upper).expect("valid uppercase GUID");
+        assert_eq!(
+            format_guid_struct(&balanced),
+            "381b4222-f694-41f0-9685-ff5bb260df2e"
+        );
+
+        assert!(parse_guid_struct("invalid").is_none());
+        assert!(parse_guid_struct("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635g").is_none());
+        assert!(parse_guid_struct("8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c").is_none());
     }
 }

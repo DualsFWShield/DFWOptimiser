@@ -472,6 +472,7 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
         .collect();
 
     let mut upsert = |raw_name: &str,
+                      pre_norm: Option<&str>,
                       display: Option<&str>,
                       role: Option<&str>,
                       running: bool,
@@ -479,11 +480,18 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
                       in_kill: bool,
                       kill_on: bool| {
         let trimmed = raw_name.trim();
-        let norm = safety::normalize_process_name(trimmed);
+        let norm_owned;
+        let norm: &str = match pre_norm {
+            Some(n) => n,
+            None => {
+                norm_owned = safety::normalize_process_name(trimmed);
+                &norm_owned
+            }
+        };
         if norm.is_empty()
             || safety::is_self_process(trimmed)
             || safety::is_process_denied(trimmed)
-            || win_svc_exes.contains(&norm)
+            || win_svc_exes.contains(norm)
             || safety::is_windows_internal_process(trimmed)
             || detect::is_known_game_process(trimmed)
         {
@@ -493,9 +501,9 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
             Some((n, r)) => (Some(n), Some(r)),
             None => (None, None),
         };
-        let entry = map.entry(norm.clone()).or_insert_with(|| ProtectableApp {
+        let entry = map.entry(norm.to_string()).or_insert_with(|| ProtectableApp {
             name: trimmed.to_string(),
-            normalized_name: norm.clone(),
+            normalized_name: norm.to_string(),
             display_name: friendly_name
                 .or(display)
                 .map(|s| s.to_string())
@@ -508,7 +516,7 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
             ram_mb: 0,
             in_kill_list: false,
             kill_enabled: false,
-            globally_whitelisted: global_wl.contains(&norm),
+            globally_whitelisted: global_wl.contains(norm),
         });
         if running {
             entry.running = true;
@@ -536,18 +544,18 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
         if safety::is_process_denied(&rule.name) {
             continue;
         }
-        upsert(&rule.name, None, None, false, 0, true, rule.enabled);
+        upsert(&rule.name, None, None, None, false, 0, true, rule.enabled);
     }
 
     for gw in &snap.config.game_whitelists {
         for p in &gw.processes {
-            upsert(p, None, None, false, 0, false, false);
+            upsert(p, None, None, None, false, 0, false, false);
         }
     }
 
     for obs in &snap.config.observed_game_apps {
         for p in &obs.processes {
-            upsert(p, None, None, false, 0, false, false);
+            upsert(p, None, None, None, false, 0, false, false);
         }
     }
 
@@ -555,21 +563,22 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
         if app.is_windows_internal || matches!(app.status, AppStopStatus::Protected(_)) {
             continue;
         }
-        let norm = safety::normalize_process_name(&app.name);
+        let norm = app.normalized_name.as_str();
         // Écarte les sous-processus techniques purs (WebView2, widgets OS, consoles)
         if matches!(
-            norm.as_str(),
+            norm,
             "msedgewebview2" | "webview2" | "widgets" | "widgetservice" | "conhost" | "dllhost"
         ) {
             continue;
         }
-        let already_known = known_norms.contains(&norm);
+        let already_known = known_norms.contains(norm);
         let has_friendly = safety::friendly_app_info(&app.name).is_some();
         if !already_known && !has_friendly && !app.has_visible_window {
             continue;
         }
         upsert(
             &app.name,
+            Some(norm),
             Some(&app.display_name),
             Some(&app.app_role),
             true,
@@ -611,6 +620,26 @@ pub fn build_protectable_apps(snap: &UiSnapshot) -> Vec<ProtectableApp> {
 }
 
 pub fn build_kill_rules_meta(snap: &UiSnapshot) -> Vec<KillRuleMeta> {
+    let live_map: HashMap<&str, &AnalyzedApp> = snap
+        .analyzed_apps
+        .iter()
+        .map(|a| (a.normalized_name.as_str(), a))
+        .collect();
+    let wl_set: HashSet<String> = snap
+        .config
+        .whitelist_processes
+        .iter()
+        .map(|w| safety::normalize_process_name(w))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let relaunch_excl_set: HashSet<String> = snap
+        .config
+        .relaunch_exclusions
+        .iter()
+        .map(|e| safety::normalize_process_name(e))
+        .filter(|s| !s.is_empty())
+        .collect();
+
     snap.config
         .kill_processes
         .iter()
@@ -620,21 +649,18 @@ pub fn build_kill_rules_meta(snap: &UiSnapshot) -> Vec<KillRuleMeta> {
             let norm = safety::normalize_process_name(&rule.name);
             let denied_reason = safety::denylist_reason_process(&rule.name);
             let denied = denied_reason.is_some();
-            let whitelisted =
-                safety::is_whitelisted_process(&rule.name, &snap.config.whitelist_processes);
+            let whitelisted = wl_set.contains(&norm);
             let non_relaunchable = safety::is_non_relaunchable_console_or_helper(&rule.name)
                 || safety::is_os_auto_respawn_helper(&rule.name);
-            let relaunch_excluded = optimizer::is_relaunch_excluded(&rule.name, &snap.config);
-            let will_relaunch =
-                !non_relaunchable && optimizer::should_relaunch_rule(rule, &snap.config);
+            let relaunch_excluded = relaunch_excl_set.contains(&norm);
+            let will_relaunch = !non_relaunchable
+                && !relaunch_excluded
+                && (snap.config.relaunch_all_closed_apps || rule.relaunch_on_exit);
             let (display_name, app_role) = match safety::friendly_app_info(&rule.name) {
                 Some((n, r)) => (n.to_string(), r.to_string()),
                 None => (prettify_exe(&rule.name), "Application".to_string()),
             };
-            let live = snap
-                .analyzed_apps
-                .iter()
-                .find(|a| a.normalized_name == norm);
+            let live = live_map.get(norm.as_str()).copied();
             let stk = safety::safe_to_kill_process_info(&rule.name);
             KillRuleMeta {
                 idx,
@@ -816,24 +842,42 @@ pub fn build_analyzer_catalog(
     }
 
     // Reclassification en direct selon config courante (Kill / Whitelist / Denylist)
+    let watch_set: HashSet<String> = snap
+        .config
+        .watch_processes
+        .iter()
+        .map(|w| safety::normalize_process_name(w))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let wl_set: HashSet<String> = snap
+        .config
+        .whitelist_processes
+        .iter()
+        .map(|w| safety::normalize_process_name(w))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut kill_map: HashMap<String, &crate::config::ProcessRule> =
+        HashMap::with_capacity(snap.config.kill_processes.len());
+    for rule in &snap.config.kill_processes {
+        let k = safety::normalize_process_name(&rule.name);
+        if !k.is_empty() {
+            kill_map.entry(k).or_insert(rule);
+        }
+    }
+
     let mut out: Vec<AnalyzedApp> = map
         .into_values()
         .map(|mut a| {
-            let norm = a.normalized_name.clone();
+            let norm = a.normalized_name.as_str();
             if norm == "idle" {
                 a.status = AppStopStatus::Protected("processus système inactif");
             } else if let Some(reason) = safety::denylist_reason_process(&a.name) {
                 a.status = AppStopStatus::Protected(reason);
-            } else if safety::is_watched_process(&a.name, &snap.config.watch_processes) {
+            } else if watch_set.contains(norm) {
                 a.status = AppStopStatus::Protected("jeu surveillé (watch_processes)");
-            } else if safety::is_whitelisted_process(&a.name, &snap.config.whitelist_processes) {
+            } else if wl_set.contains(norm) {
                 a.status = AppStopStatus::Whitelisted;
-            } else if let Some(rule) = snap
-                .config
-                .kill_processes
-                .iter()
-                .find(|r| safety::normalize_process_name(&r.name) == norm)
-            {
+            } else if let Some(rule) = kill_map.get(norm) {
                 a.status = if rule.enabled {
                     AppStopStatus::KillEnabled
                 } else {
@@ -872,6 +916,19 @@ pub fn build_analyzer_catalog(
 
 pub fn build_service_rules_meta(snap: &UiSnapshot) -> Vec<ServiceRuleMeta> {
     let mut map: BTreeMap<String, ServiceRuleMeta> = BTreeMap::new();
+    let mut live_normalized: Vec<(String, &optimizer::LiveWindowsService)> =
+        Vec::with_capacity(snap.live_services.len());
+    let mut live_map: HashMap<&str, &optimizer::LiveWindowsService> =
+        HashMap::with_capacity(snap.live_services.len());
+    for svc in snap.live_services.iter() {
+        let norm = safety::normalize_service_name(&svc.name);
+        if !norm.is_empty() {
+            live_normalized.push((norm, svc));
+        }
+    }
+    for (norm, svc) in &live_normalized {
+        live_map.entry(norm.as_str()).or_insert(*svc);
+    }
 
     // 1. Services Windows configurés dans config.stop_services (exclut les services tiers)
     for (idx, rule) in snap.config.stop_services.iter().enumerate() {
@@ -879,10 +936,7 @@ pub fn build_service_rules_meta(snap: &UiSnapshot) -> Vec<ServiceRuleMeta> {
         if norm.is_empty() {
             continue;
         }
-        let live_match = snap
-            .live_services
-            .iter()
-            .find(|s| safety::normalize_service_name(&s.name) == norm);
+        let live_match = live_map.get(norm.as_str()).copied();
         let is_win = match live_match {
             Some(svc) => svc.is_windows_service,
             None => {
@@ -919,12 +973,8 @@ pub fn build_service_rules_meta(snap: &UiSnapshot) -> Vec<ServiceRuleMeta> {
     }
 
     // 2. Services Windows live détectés via SCM (zéro service tiers)
-    for svc in snap.live_services.iter() {
+    for (norm, svc) in live_normalized {
         if !svc.is_windows_service {
-            continue;
-        }
-        let norm = safety::normalize_service_name(&svc.name);
-        if norm.is_empty() {
             continue;
         }
         let stk = safety::safe_to_kill_service_info(&svc.name);
@@ -1015,6 +1065,10 @@ mod tests {
             last_counts: ActionCounts::default(),
             last_power_plan: None,
             config: cfg,
+            config_rev: 0,
+            apps_rev: 0,
+            services_rev: 0,
+            games_rev: 0,
             blocked_warnings: Vec::new(),
             analyzed_apps: std::sync::Arc::new(analyzed_apps),
             auto_config_plan: None,

@@ -163,12 +163,29 @@ impl RestoreReport {
 }
 
 /// Abstraction de restauration système permettant de tester le rollback sans modifier l'OS.
-pub trait SystemRestorer {
+pub trait SystemRestorer: Sync {
     fn start_service(&self, service_name: &str) -> Result<(), String>;
     fn set_power_plan(&self, guid: &str) -> Result<(), String>;
     fn relaunch_process(&self, entry: &RelaunchEntry) -> Result<(), String>;
     fn restore_network(&self, _state: &NetworkRollbackState) -> Result<(), String> {
         Ok(())
+    }
+
+    fn start_services_batch(&self, service_names: &[String]) -> Vec<(String, Result<(), String>)> {
+        service_names
+            .iter()
+            .map(|service| (service.clone(), self.start_service(service)))
+            .collect()
+    }
+
+    fn relaunch_processes_batch(
+        &self,
+        entries: &[RelaunchEntry],
+    ) -> Vec<(RelaunchEntry, Result<(), String>)> {
+        entries
+            .iter()
+            .map(|entry| (entry.clone(), self.relaunch_process(entry)))
+            .collect()
     }
 }
 
@@ -427,12 +444,90 @@ pub fn restore_from_state(
         snapshot: None,
     };
 
-    // 1. Plan d'alimentation
-    if let Some(guid) = state.original_power_plan_guid {
-        if verbose {
+    // Exécute en parallèle : (1) plan d'alimentation, (2) services, (3) processus, (4) réseau.
+    let power_plan_guid = state.original_power_plan_guid.as_deref();
+    let stopped_services = &state.stopped_services;
+    let relaunch_processes = &state.relaunch_processes;
+    let network_rollback = state
+        .network_rollback
+        .as_ref()
+        .filter(|net_rb| !net_rb.is_empty());
+
+    if verbose {
+        if let Some(guid) = power_plan_guid {
             println!("[VERBOSE] Restauration du plan d'alimentation : {guid}");
         }
-        match restorer.set_power_plan(&guid) {
+        if !stopped_services.is_empty() {
+            println!(
+                "[VERBOSE] Redémarrage parallèle de {} service(s)...",
+                stopped_services.len()
+            );
+        }
+        if !relaunch_processes.is_empty() {
+            println!(
+                "[VERBOSE] Relance parallèle de {} processus...",
+                relaunch_processes.len()
+            );
+        }
+        if network_rollback.is_some() {
+            println!("[VERBOSE] Restauration de la configuration réseau...");
+        }
+    }
+
+    let (power_res, services_res, processes_res, network_res) = std::thread::scope(|s| {
+        let power_handle = s.spawn(|| power_plan_guid.map(|guid| restorer.set_power_plan(guid)));
+        let services_handle = s.spawn(|| {
+            if stopped_services.is_empty() {
+                Vec::new()
+            } else {
+                restorer.start_services_batch(stopped_services)
+            }
+        });
+        let processes_handle = s.spawn(|| {
+            if relaunch_processes.is_empty() {
+                Vec::new()
+            } else {
+                restorer.relaunch_processes_batch(relaunch_processes)
+            }
+        });
+        let network_handle =
+            s.spawn(|| network_rollback.map(|net_rb| restorer.restore_network(net_rb)));
+
+        (
+            power_handle.join().unwrap_or_else(|_| {
+                power_plan_guid.map(|_| Err("Thread restauration plan d'alimentation interrompu".to_string()))
+            }),
+            services_handle.join().unwrap_or_else(|_| {
+                stopped_services
+                    .iter()
+                    .map(|svc| {
+                        (
+                            svc.clone(),
+                            Err("Thread restauration services interrompu".to_string()),
+                        )
+                    })
+                    .collect()
+            }),
+            processes_handle.join().unwrap_or_else(|_| {
+                relaunch_processes
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.clone(),
+                            Err("Thread relance processus interrompu".to_string()),
+                        )
+                    })
+                    .collect()
+            }),
+            network_handle.join().unwrap_or_else(|_| {
+                network_rollback.map(|_| Err("Thread restauration réseau interrompu".to_string()))
+            }),
+        )
+    });
+
+    // 1. Plan d'alimentation
+    if let (Some(guid), Some(res)) = (state.original_power_plan_guid, power_res) {
+        match res {
             Ok(()) => report.power_plan_restored = true,
             Err(error) => {
                 report.failures.push(RestoreFailure {
@@ -446,11 +541,8 @@ pub fn restore_from_state(
     }
 
     // 2. Services arrêtés par l'outil
-    for service in state.stopped_services {
-        if verbose {
-            println!("[VERBOSE] Redémarrage du service : {service}");
-        }
-        match restorer.start_service(&service) {
+    for (service, res) in services_res {
+        match res {
             Ok(()) => report.services_restored += 1,
             Err(error) => {
                 report.failures.push(RestoreFailure {
@@ -464,14 +556,8 @@ pub fn restore_from_state(
     }
 
     // 3. Processus à relancer
-    for entry in state.relaunch_processes {
-        if verbose {
-            println!(
-                "[VERBOSE] Relance du processus : {} ({})",
-                entry.name, entry.executable_path
-            );
-        }
-        match restorer.relaunch_process(&entry) {
+    for (entry, res) in processes_res {
+        match res {
             Ok(()) => {
                 report.processes_relaunched += 1;
                 report.relaunched_names.push(entry.name);
@@ -488,12 +574,9 @@ pub fn restore_from_state(
     }
 
     // 4. Restauration réseau (routes, DNS, Nagle, MMCSS, QoS, MTU, WLAN)
-    if let Some(net_rb) = state.network_rollback {
+    if let (Some(net_rb), Some(res)) = (state.network_rollback, network_res) {
         if !net_rb.is_empty() {
-            if verbose {
-                println!("[VERBOSE] Restauration de la configuration réseau...");
-            }
-            match restorer.restore_network(&net_rb) {
+            match res {
                 Ok(()) => report.network_restored = true,
                 Err(error) => {
                     report.failures.push(RestoreFailure {
@@ -723,5 +806,122 @@ mod tests {
         clear_session_history(&path).unwrap();
         assert!(!path.exists());
         assert!(load_session_history(&path).is_empty());
+    }
+
+    #[test]
+    fn parallel_batch_restore_uses_batch_methods_and_collects_deterministically() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct BatchMockRestorer {
+            services_batch_called: AtomicBool,
+            processes_batch_called: AtomicBool,
+            single_service_calls: AtomicUsize,
+            single_process_calls: AtomicUsize,
+        }
+
+        impl SystemRestorer for BatchMockRestorer {
+            fn start_service(&self, _service_name: &str) -> Result<(), String> {
+                self.single_service_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn set_power_plan(&self, _guid: &str) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn relaunch_process(&self, _entry: &RelaunchEntry) -> Result<(), String> {
+                self.single_process_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn start_services_batch(
+                &self,
+                service_names: &[String],
+            ) -> Vec<(String, Result<(), String>)> {
+                self.services_batch_called.store(true, Ordering::SeqCst);
+                service_names
+                    .iter()
+                    .map(|s| {
+                        let res = if s == "FailSvc" {
+                            Err("refus simulé".to_string())
+                        } else {
+                            Ok(())
+                        };
+                        (s.clone(), res)
+                    })
+                    .collect()
+            }
+
+            fn relaunch_processes_batch(
+                &self,
+                entries: &[RelaunchEntry],
+            ) -> Vec<(RelaunchEntry, Result<(), String>)> {
+                self.processes_batch_called.store(true, Ordering::SeqCst);
+                entries
+                    .iter()
+                    .map(|e| {
+                        let res = if e.name == "FailApp.exe" {
+                            Err("introuvable simulé".to_string())
+                        } else {
+                            Ok(())
+                        };
+                        (e.clone(), res)
+                    })
+                    .collect()
+            }
+        }
+
+        let path = temp_state_path("parallel_batch");
+        let mut state = SessionState::new("Parallel test");
+        state.original_power_plan_guid =
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e".to_string());
+        state.stopped_services = vec!["DiagTrack".to_string(), "FailSvc".to_string()];
+        state.relaunch_processes = vec![
+            RelaunchEntry {
+                name: "Discord.exe".to_string(),
+                executable_path: r"C:\Apps\Discord.exe".to_string(),
+                aumid: None,
+                args: Vec::new(),
+            },
+            RelaunchEntry {
+                name: "FailApp.exe".to_string(),
+                executable_path: r"C:\Apps\FailApp.exe".to_string(),
+                aumid: None,
+                args: Vec::new(),
+            },
+        ];
+        save_atomic(&path, &state).unwrap();
+
+        let restorer = BatchMockRestorer {
+            services_batch_called: AtomicBool::new(false),
+            processes_batch_called: AtomicBool::new(false),
+            single_service_calls: AtomicUsize::new(0),
+            single_process_calls: AtomicUsize::new(0),
+        };
+        let report = restore_from_state(&path, &restorer, false)
+            .unwrap()
+            .unwrap();
+
+        assert!(restorer.services_batch_called.load(Ordering::SeqCst));
+        assert!(restorer.processes_batch_called.load(Ordering::SeqCst));
+        assert_eq!(restorer.single_service_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(restorer.single_process_calls.load(Ordering::SeqCst), 0);
+        assert!(report.power_plan_restored);
+        assert_eq!(report.services_restored, 1);
+        assert_eq!(report.processes_relaunched, 1);
+        assert_eq!(report.relaunched_names, vec!["Discord.exe".to_string()]);
+        assert_eq!(report.failures.len(), 2);
+        assert_eq!(report.failures[0].kind, "service");
+        assert_eq!(report.failures[0].target, "FailSvc");
+        assert_eq!(report.failures[1].kind, "process");
+        assert_eq!(report.failures[1].target, "FailApp.exe");
+        assert!(!report.state_file_removed);
+
+        let remaining = load(&path).unwrap().unwrap();
+        assert_eq!(remaining.stopped_services, vec!["FailSvc".to_string()]);
+        assert_eq!(remaining.relaunch_processes.len(), 1);
+        assert_eq!(remaining.relaunch_processes[0].name, "FailApp.exe");
+
+        let _ = remove_if_exists(&path);
     }
 }

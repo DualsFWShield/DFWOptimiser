@@ -284,57 +284,50 @@ fn run_disk_cleaner(
     );
 
     let filter_lower = category_filter.map(|c| c.trim().to_ascii_lowercase());
+    let selected_entries: Vec<disk_cleaner::CleanerEntry> = db
+        .entries
+        .into_iter()
+        .filter(|entry| {
+            let (cat, _) = disk_cleaner::resolve_category(entry);
+            if let Some(ref f) = filter_lower {
+                if !cat.to_ascii_lowercase().contains(f) {
+                    return false;
+                }
+            }
+            config.disk_cleaner.is_selected(entry) || filter_lower.is_some()
+        })
+        .collect();
+
+    let scan_pairs = disk_cleaner::analyze_entries_parallel(
+        &selected_entries,
+        &config.disk_cleaner.global_exclusions,
+        shutdown,
+        |_done, _total, _name| {},
+    );
+    let mut scan_map: std::collections::HashMap<String, disk_cleaner::ScanResult> = scan_pairs
+        .into_iter()
+        .collect();
+
     let mut found_entries = 0usize;
     let mut total_reclaimable = 0u64;
-    let mut total_freed = 0u64;
-    let mut total_files = 0usize;
-    let mut total_regs = 0usize;
+    let mut targets: Vec<(disk_cleaner::CleanerEntry, Option<disk_cleaner::ScanResult>)> =
+        Vec::new();
 
-    for entry in &db.entries {
-        if shutdown.load(Ordering::SeqCst) {
-            println!("[ANNULÉ] Opération interrompue par l'utilisateur.");
-            break;
-        }
-        let (cat, _) = disk_cleaner::resolve_category(entry);
-        if let Some(ref f) = filter_lower {
-            if !cat.to_ascii_lowercase().contains(f) {
-                continue;
-            }
-        }
-        if !config.disk_cleaner.is_selected(entry) && filter_lower.is_none() {
+    for entry in selected_entries {
+        let key = entry.name.to_ascii_lowercase();
+        let Some(scan) = scan_map.remove(&key) else {
             continue;
-        }
-        let scan = disk_cleaner::analyze_entry(
-            entry,
-            &config.disk_cleaner.global_exclusions,
-            shutdown,
-        );
+        };
         if scan.total_bytes == 0 && scan.item_count() == 0 {
             continue;
         }
         found_entries += 1;
         total_reclaimable = total_reclaimable.saturating_add(scan.total_bytes);
         if clean && !dry_run {
-            let outcome = disk_cleaner::clean_entry(
-                &scan,
-                entry,
-                &config.disk_cleaner.global_exclusions,
-                &config.disk_cleaner.cookie_domains_to_keep,
-                shutdown,
-            );
-            total_freed = total_freed.saturating_add(outcome.bytes_freed);
-            total_files += outcome.files_deleted;
-            total_regs += outcome.registry_deleted;
-            println!(
-                "  [NETTOYÉ] {:<42} [{:<20}] {:>10} ({} fich., {} rég.)",
-                entry.name,
-                cat,
-                disk_cleaner::format_bytes(outcome.bytes_freed),
-                outcome.files_deleted,
-                outcome.registry_deleted
-            );
+            targets.push((entry, Some(scan)));
         } else {
-            let desc = disk_cleaner::describe_entry(entry);
+            let (cat, _) = disk_cleaner::resolve_category(&entry);
+            let desc = disk_cleaner::describe_entry(&entry);
             println!(
                 "  [TROUVÉ]  {:<42} [{:<20}] {:>10} ({} fich., {} rég.) — {}",
                 entry.name,
@@ -347,10 +340,46 @@ fn run_disk_cleaner(
         }
     }
 
+    if shutdown.load(Ordering::SeqCst) {
+        println!("[ANNULÉ] Opération interrompue par l'utilisateur.");
+    }
+
     if clean && !dry_run {
+        let (outcome, cleaned_names) = disk_cleaner::clean_entries_parallel(
+            &targets,
+            &config.disk_cleaner.global_exclusions,
+            &config.disk_cleaner.cookie_domains_to_keep,
+            shutdown,
+            |_done, _total, _name| {},
+        );
+        let cleaned_set: std::collections::HashSet<String> = cleaned_names.into_iter().collect();
+        for (entry, scan) in &targets {
+            let key = entry.name.to_ascii_lowercase();
+            if cleaned_set.contains(&key) {
+                let (cat, _) = disk_cleaner::resolve_category(entry);
+                let (files, regs, bytes) = match scan {
+                    Some(s) => (
+                        s.files_to_delete.len(),
+                        s.registry_to_delete.len(),
+                        s.total_bytes,
+                    ),
+                    None => (0, 0, 0),
+                };
+                println!(
+                    "  [NETTOYÉ] {:<42} [{:<20}] {:>10} ({} fich., {} rég.)",
+                    entry.name,
+                    cat,
+                    disk_cleaner::format_bytes(bytes),
+                    files,
+                    regs
+                );
+            }
+        }
         println!(
-            "Total nettoyé : {} ({found_entries} règle(s), {total_files} élément(s), {total_regs} clé(s) rég.)",
-            disk_cleaner::format_bytes(total_freed)
+            "Total nettoyé : {} ({found_entries} règle(s), {} élément(s), {} clé(s) rég.)",
+            disk_cleaner::format_bytes(outcome.bytes_freed),
+            outcome.files_deleted,
+            outcome.registry_deleted
         );
     } else {
         println!(
@@ -530,6 +559,7 @@ fn run_watch(
     );
 
     let mut debounce = DebounceMachine::new(config.start_delay_secs, config.stop_grace_secs);
+    let mut live_sampler = metrics::LiveMetricsSampler::new();
     let poll_interval = Duration::from_secs(config.poll_interval_secs);
     let mut last_auto_clean_interval = Instant::now();
     let mut last_auto_clean_low_ram: Option<Instant> = None;
@@ -593,10 +623,10 @@ fn run_watch(
                     let sim = optimizer::simulate_dry_run(&config, verbose);
                     sim.print();
                 } else {
-                    let before = metrics::capture_metrics();
+                    let before = live_sampler.sample_live();
                     match optimizer::apply_optimization(&config, state_path, &reason, verbose) {
                         Ok(summary) => {
-                            let after = metrics::capture_metrics();
+                            let after = live_sampler.sample_live();
                             metrics::print_comparison_table(
                                 &before,
                                 &after,
@@ -623,7 +653,7 @@ fn run_watch(
                     match state::restore_from_state(state_path, &restorer, verbose) {
                         Ok(Some(restore_report)) => {
                             restore_report.print_summary();
-                            let after = metrics::capture_metrics();
+                            let after = live_sampler.sample_live();
                             metrics::print_single_snapshot(&after);
                         }
                         Ok(None) => println!("[RESTAURATION] Aucune action à restaurer."),

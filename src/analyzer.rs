@@ -160,6 +160,26 @@ pub fn aggregate_and_classify(
 
     let current_pid = std::process::id();
     let self_descendants = crate::detect::collect_descendant_pids(processes, &[current_pid]);
+    let watch_set: HashSet<String> = config
+        .watch_processes
+        .iter()
+        .map(|w| safety::normalize_process_name(w))
+        .filter(|n| !n.is_empty())
+        .collect();
+    let whitelist_set: HashSet<String> = config
+        .whitelist_processes
+        .iter()
+        .map(|w| safety::normalize_process_name(w))
+        .filter(|n| !n.is_empty())
+        .collect();
+    let mut kill_rules_map: HashMap<String, &crate::config::ProcessRule> =
+        HashMap::with_capacity(config.kill_processes.len());
+    for rule in &config.kill_processes {
+        let norm = safety::normalize_process_name(&rule.name);
+        if !norm.is_empty() {
+            kill_rules_map.entry(norm).or_insert(rule);
+        }
+    }
     let mut map: HashMap<String, Acc> = HashMap::new();
 
     for proc_info in processes {
@@ -243,15 +263,11 @@ pub fn aggregate_and_classify(
                 AppStopStatus::Protected("processus système inactif")
             } else if let Some(reason) = safety::denylist_reason_process(&acc.name) {
                 AppStopStatus::Protected(reason)
-            } else if safety::is_watched_process(&acc.name, &config.watch_processes) {
+            } else if watch_set.contains(&normalized_name) {
                 AppStopStatus::Protected("jeu surveillé (watch_processes)")
-            } else if safety::is_whitelisted_process(&acc.name, &config.whitelist_processes) {
+            } else if whitelist_set.contains(&normalized_name) {
                 AppStopStatus::Whitelisted
-            } else if let Some(rule) = config
-                .kill_processes
-                .iter()
-                .find(|r| safety::normalize_process_name(&r.name) == normalized_name)
-            {
+            } else if let Some(rule) = kill_rules_map.get(&normalized_name) {
                 if rule.enabled {
                     AppStopStatus::KillEnabled
                 } else {
@@ -512,7 +528,7 @@ mod win_impl {
     const PDH_MORE_DATA_U32: u32 = 0x8000_07D2;
 
     /// Délai maximal (ms) laissé au thread propriétaire pour répondre à `WM_GETTEXT`.
-    const WINDOW_TITLE_TIMEOUT_MS: u32 = 40;
+    const WINDOW_TITLE_TIMEOUT_MS: u32 = 15;
     /// Longueur maximale (en unités UTF-16) d'un titre de fenêtre lu.
     const MAX_WINDOW_TITLE_LEN: usize = 512;
 
@@ -550,7 +566,7 @@ mod win_impl {
     /// `GetWindowTextW` classique resterait bloqué pour toujours.
     fn read_window_title(hwnd: HWND) -> Option<String> {
         unsafe {
-            let mut buf = vec![0u16; MAX_WINDOW_TITLE_LEN + 1];
+            let mut buf = [0u16; MAX_WINDOW_TITLE_LEN + 1];
             let mut copied: usize = 0;
             let ok = SendMessageTimeoutW(
                 hwnd,
@@ -684,7 +700,20 @@ mod win_impl {
         }
     }
 
-    fn read_counter_large(counter: isize) -> Vec<(String, i64)> {
+    fn ensure_pdh_scratch_capacity(scratch: &mut Vec<u64>, byte_size: usize) -> *mut PDH_FMT_COUNTERVALUE_ITEM_W {
+        debug_assert!(
+            std::mem::align_of::<PDH_FMT_COUNTERVALUE_ITEM_W>() <= std::mem::align_of::<u64>()
+        );
+        let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        let needed_items = byte_size.div_ceil(item_size).max(1) + 4;
+        let needed_u64 = (needed_items * item_size).div_ceil(std::mem::size_of::<u64>());
+        if scratch.len() < needed_u64 {
+            scratch.resize(needed_u64, 0);
+        }
+        scratch.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>()
+    }
+
+    fn read_counter_large(counter: isize, scratch: &mut Vec<u64>) -> Vec<(String, i64)> {
         let mut out = Vec::new();
         let mut buf_size: u32 = 0;
         let mut item_count: u32 = 0;
@@ -700,19 +729,19 @@ mod win_impl {
                 if (status != PDH_MORE_DATA_U32 && status != ERROR_SUCCESS_U32) || buf_size == 0 {
                     return out;
                 }
-                let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-                let cap = (buf_size as usize).div_ceil(item_size).max(1) + 4;
-                let mut buffer: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = vec![std::mem::zeroed(); cap];
-                buf_size = (cap * item_size) as u32;
+                let ptr = ensure_pdh_scratch_capacity(scratch, buf_size as usize);
+                buf_size = (scratch.len() * std::mem::size_of::<u64>()) as u32;
                 let status2 = PdhGetFormattedCounterArrayW(
                     counter,
                     PDH_FMT_LARGE,
                     &mut buf_size,
                     &mut item_count,
-                    buffer.as_mut_ptr(),
+                    ptr,
                 );
                 if status2 == ERROR_SUCCESS_U32 {
-                    for item in &buffer[..item_count as usize] {
+                    let items = std::slice::from_raw_parts(ptr, item_count as usize);
+                    out.reserve(items.len());
+                    for item in items {
                         if item.FmtValue.CStatus == ERROR_SUCCESS_U32 {
                             let name = wide_ptr_to_string(item.szName);
                             let val = item.FmtValue.Anonymous.largeValue;
@@ -729,7 +758,7 @@ mod win_impl {
         out
     }
 
-    fn read_counter_double(counter: isize) -> Vec<(String, f64)> {
+    fn read_counter_double(counter: isize, scratch: &mut Vec<u64>) -> Vec<(String, f64)> {
         let mut out = Vec::new();
         let mut buf_size: u32 = 0;
         let mut item_count: u32 = 0;
@@ -745,19 +774,19 @@ mod win_impl {
                 if (status != PDH_MORE_DATA_U32 && status != ERROR_SUCCESS_U32) || buf_size == 0 {
                     return out;
                 }
-                let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-                let cap = (buf_size as usize).div_ceil(item_size).max(1) + 4;
-                let mut buffer: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = vec![std::mem::zeroed(); cap];
-                buf_size = (cap * item_size) as u32;
+                let ptr = ensure_pdh_scratch_capacity(scratch, buf_size as usize);
+                buf_size = (scratch.len() * std::mem::size_of::<u64>()) as u32;
                 let status2 = PdhGetFormattedCounterArrayW(
                     counter,
                     PDH_FMT_DOUBLE,
                     &mut buf_size,
                     &mut item_count,
-                    buffer.as_mut_ptr(),
+                    ptr,
                 );
                 if status2 == ERROR_SUCCESS_U32 {
-                    for item in &buffer[..item_count as usize] {
+                    let items = std::slice::from_raw_parts(ptr, item_count as usize);
+                    out.reserve(items.len());
+                    for item in items {
                         if item.FmtValue.CStatus == ERROR_SUCCESS_U32 {
                             let name = wide_ptr_to_string(item.szName);
                             let val = item.FmtValue.Anonymous.doubleValue;
@@ -795,27 +824,65 @@ mod win_impl {
         c_gpu_mem: Option<isize>,
         c_gpu_util: Option<isize>,
         logical_cpus: f64,
+        pdh_initialized: bool,
+        pdh_scratch: Vec<u64>,
     }
 
     impl ProcessAnalyzer {
         pub fn new() -> Self {
+            let mut analyzer = Self::new_lazy();
+            analyzer.ensure_initialized();
+            analyzer
+        }
+
+        /// Crée un analyseur sans initialiser PDH avant le premier appel à `sample()`.
+        pub fn new_lazy() -> Self {
             let logical_cpus = std::thread::available_parallelism()
                 .map(|n| n.get() as f64)
                 .unwrap_or(1.0)
                 .max(1.0);
+            Self {
+                query: 0,
+                c_pid: None,
+                c_ram: None,
+                c_cpu: None,
+                c_gpu_mem: None,
+                c_gpu_util: None,
+                logical_cpus,
+                pdh_initialized: false,
+                pdh_scratch: Vec::new(),
+            }
+        }
+
+        /// Ferme la requête PDH et libère les tampons réutilisables.
+        /// Le prochain appel à `sample()` réinitialisera PDH à la demande.
+        pub fn release_resources(&mut self) {
+            if self.query != 0 {
+                unsafe {
+                    PdhCloseQuery(self.query);
+                }
+                self.query = 0;
+            }
+            self.c_pid = None;
+            self.c_ram = None;
+            self.c_cpu = None;
+            self.c_gpu_mem = None;
+            self.c_gpu_util = None;
+            self.pdh_initialized = false;
+            self.pdh_scratch.clear();
+            self.pdh_scratch.shrink_to_fit();
+        }
+
+        fn ensure_initialized(&mut self) {
+            if self.pdh_initialized {
+                return;
+            }
+            self.pdh_initialized = true;
 
             let mut query: isize = 0;
             let ok = unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } == ERROR_SUCCESS_U32;
             if !ok || query == 0 {
-                return Self {
-                    query: 0,
-                    c_pid: None,
-                    c_ram: None,
-                    c_cpu: None,
-                    c_gpu_mem: None,
-                    c_gpu_util: None,
-                    logical_cpus,
-                };
+                return;
             }
 
             let c_pid = add_counter(query, r"\Process(*)\ID Process");
@@ -828,18 +895,16 @@ mod win_impl {
                 let _ = PdhCollectQueryData(query);
             }
 
-            Self {
-                query,
-                c_pid,
-                c_ram,
-                c_cpu,
-                c_gpu_mem,
-                c_gpu_util,
-                logical_cpus,
-            }
+            self.query = query;
+            self.c_pid = c_pid;
+            self.c_ram = c_ram;
+            self.c_cpu = c_cpu;
+            self.c_gpu_mem = c_gpu_mem;
+            self.c_gpu_util = c_gpu_util;
         }
 
         pub fn sample(&mut self, config: &Config) -> Vec<AnalyzedApp> {
+            self.ensure_initialized();
             let processes = detect::enumerate_processes().unwrap_or_default();
             let window_meta = collect_window_meta(&processes);
             let mut raw_metrics: HashMap<u32, RawProcessMetric> = HashMap::new();
@@ -849,7 +914,7 @@ mod win_impl {
             {
                 let mut instance_to_pid: HashMap<String, u32> = HashMap::new();
                 if let Some(c_pid) = self.c_pid {
-                    for (inst, pid_val) in read_counter_large(c_pid) {
+                    for (inst, pid_val) in read_counter_large(c_pid, &mut self.pdh_scratch) {
                         if pid_val > 0 && inst != "_Total" && inst != "Idle" {
                             let pid = pid_val as u32;
                             instance_to_pid.insert(inst, pid);
@@ -862,7 +927,7 @@ mod win_impl {
                 }
 
                 if let Some(c_ram) = self.c_ram {
-                    for (inst, bytes) in read_counter_large(c_ram) {
+                    for (inst, bytes) in read_counter_large(c_ram, &mut self.pdh_scratch) {
                         if bytes > 0 {
                             if let Some(&pid) = instance_to_pid.get(&inst) {
                                 let rm = raw_metrics.entry(pid).or_insert_with(|| {
@@ -878,7 +943,7 @@ mod win_impl {
                 }
 
                 if let Some(c_cpu) = self.c_cpu {
-                    for (inst, pct) in read_counter_double(c_cpu) {
+                    for (inst, pct) in read_counter_double(c_cpu, &mut self.pdh_scratch) {
                         if pct > 0.0 {
                             if let Some(&pid) = instance_to_pid.get(&inst) {
                                 let rm = raw_metrics.entry(pid).or_insert_with(|| {
@@ -894,7 +959,7 @@ mod win_impl {
                 }
 
                 if let Some(c_gpu_mem) = self.c_gpu_mem {
-                    for (inst, bytes) in read_counter_large(c_gpu_mem) {
+                    for (inst, bytes) in read_counter_large(c_gpu_mem, &mut self.pdh_scratch) {
                         if bytes > 0 {
                             if let Some(pid) = parse_gpu_counter_pid(&inst) {
                                 let rm = raw_metrics.entry(pid).or_insert_with(|| {
@@ -910,7 +975,7 @@ mod win_impl {
                 }
 
                 if let Some(c_gpu_util) = self.c_gpu_util {
-                    for (inst, pct) in read_counter_double(c_gpu_util) {
+                    for (inst, pct) in read_counter_double(c_gpu_util, &mut self.pdh_scratch) {
                         if pct > 0.0 {
                             if let Some(pid) = parse_gpu_counter_pid(&inst) {
                                 let rm = raw_metrics.entry(pid).or_insert_with(|| {
@@ -932,11 +997,7 @@ mod win_impl {
 
     impl Drop for ProcessAnalyzer {
         fn drop(&mut self) {
-            if self.query != 0 {
-                unsafe {
-                    PdhCloseQuery(self.query);
-                }
-            }
+            self.release_resources();
         }
     }
 }
@@ -951,6 +1012,12 @@ mod stub_impl {
         pub fn new() -> Self {
             Self
         }
+
+        pub fn new_lazy() -> Self {
+            Self
+        }
+
+        pub fn release_resources(&mut self) {}
 
         pub fn sample(&mut self, _config: &Config) -> Vec<AnalyzedApp> {
             Vec::new()
@@ -1353,5 +1420,43 @@ mod tests {
         }
         assert!(names.contains(&"chrome"));
         assert!(names.contains(&"dfwaudio"));
+    }
+
+    #[test]
+    fn lazy_analyzer_and_release_resources_are_safe() {
+        let mut analyzer = ProcessAnalyzer::new_lazy();
+        analyzer.release_resources();
+        analyzer.release_resources();
+    }
+
+    #[test]
+    fn aggregate_preserves_first_matching_kill_rule() {
+        let mut cfg = Config::default();
+        cfg.kill_processes.retain(|r| safety::normalize_process_name(&r.name) != "chrome");
+        cfg.kill_processes.push(crate::config::ProcessRule {
+            name: "chrome.exe".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: false,
+            force_kill: false,
+            relaunch_on_exit: true,
+            note: String::new(),
+        });
+        cfg.kill_processes.push(crate::config::ProcessRule {
+            name: "CHROME.EXE".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: true,
+            force_kill: false,
+            relaunch_on_exit: true,
+            note: String::new(),
+        });
+
+        let processes = vec![RunningProcess {
+            pid: 555,
+            parent_pid: 1,
+            name: "chrome.exe".to_string(),
+        }];
+        let apps = aggregate_and_classify(&processes, &HashMap::new(), &HashMap::new(), &cfg);
+        let chrome = apps.iter().find(|a| a.normalized_name == "chrome").unwrap();
+        assert_eq!(chrome.status, AppStopStatus::KillDisabled);
     }
 }

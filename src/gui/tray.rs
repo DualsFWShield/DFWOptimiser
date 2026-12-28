@@ -9,13 +9,15 @@ use crate::win_utils::to_wide_null;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
@@ -32,12 +34,94 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, GetWindowLongPtrW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
+    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA,
+    HICON, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
     WNDCLASSEXW, WS_OVERLAPPED,
 };
+
+type HWineEventHook = *mut c_void;
+type WinEventProc = Option<
+    unsafe extern "system" fn(
+        h_win_event_hook: HWineEventHook,
+        event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        id_event_thread: u32,
+        dwms_event_time: u32,
+    ),
+>;
+type SetWinEventHookFn = unsafe extern "system" fn(
+    event_min: u32,
+    event_max: u32,
+    hmod_win_event_proc: *mut c_void,
+    pfn_win_event_proc: WinEventProc,
+    id_process: u32,
+    id_thread: u32,
+    dw_flags: u32,
+) -> HWineEventHook;
+type UnhookWinEventFn = unsafe extern "system" fn(h_win_event_hook: HWineEventHook) -> i32;
+
+const FG_EVENT_MIN_INTERVAL_MS: u64 = 250;
+
+static FG_HOOK_ORIGIN: OnceLock<Instant> = OnceLock::new();
+static FG_HOOK_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static FG_HOOK_CB: OnceLock<Mutex<Option<Arc<dyn Fn(TrayEvent) + Send + Sync + 'static>>>> =
+    OnceLock::new();
+
+#[inline]
+fn fg_hook_should_emit(now_ms: u64, last_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= FG_EVENT_MIN_INTERVAL_MS
+}
+
+unsafe extern "system" fn win_event_proc(
+    _h_win_event_hook: HWineEventHook,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND || id_object != 0 || hwnd.is_null() {
+        return;
+    }
+    let origin = FG_HOOK_ORIGIN.get_or_init(Instant::now);
+    let now_ms = origin.elapsed().as_millis() as u64 + 1;
+    let last = FG_HOOK_LAST_MS.load(Ordering::Relaxed);
+    if !fg_hook_should_emit(now_ms, last) {
+        return;
+    }
+    if FG_HOOK_LAST_MS
+        .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let cb = FG_HOOK_CB
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()));
+    if let Some(cb) = cb {
+        cb(TrayEvent::ForegroundChanged);
+    }
+}
+
+fn load_win_event_fns() -> Option<(SetWinEventHookFn, UnhookWinEventFn)> {
+    unsafe {
+        let user32 = GetModuleHandleW(to_wide_null("user32.dll").as_ptr());
+        if user32.is_null() {
+            return None;
+        }
+        let set_proc = GetProcAddress(user32, b"SetWinEventHook\0".as_ptr())?;
+        let unhook_proc = GetProcAddress(user32, b"UnhookWinEvent\0".as_ptr())?;
+        let set_fn: SetWinEventHookFn = std::mem::transmute(set_proc);
+        let unhook_fn: UnhookWinEventFn = std::mem::transmute(unhook_proc);
+        Some((set_fn, unhook_fn))
+    }
+}
 
 const TRAY_WINDOW_CLASS: &str = "DFWOptimizerTrayClass";
 const APP_USER_MODEL_ID: &str = "DualsFWShield.DFWOptimizer.3";
@@ -74,16 +158,34 @@ pub enum TrayEvent {
     CleanMemory(String),
     ToggleWatching,
     OpenConfig,
+    ForegroundChanged,
     Quit,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TraySnapshot {
     active: bool,
     watching: bool,
     detected_game: String,
     hotkey_enabled: bool,
     lang: crate::i18n::Lang,
+}
+
+impl TraySnapshot {
+    fn matches(
+        &self,
+        active: bool,
+        watching: bool,
+        detected_game: &str,
+        hotkey_enabled: bool,
+        lang: crate::i18n::Lang,
+    ) -> bool {
+        self.active == active
+            && self.watching == watching
+            && self.detected_game == detected_game
+            && self.hotkey_enabled == hotkey_enabled
+            && self.lang == lang
+    }
 }
 
 struct TrayShared {
@@ -94,8 +196,11 @@ struct TrayShared {
 struct TrayWndState {
     hwnd: HWND,
     msg_taskbar_created: u32,
+    icon_size: i32,
     icon_idle: HICON,
     icon_active: HICON,
+    win_event_hook: HWineEventHook,
+    unhook_win_event: Option<UnhookWinEventFn>,
     active_state: bool,
     hotkey_registered: bool,
     config_path: PathBuf,
@@ -104,9 +209,20 @@ struct TrayWndState {
 }
 
 impl TrayWndState {
-    fn add_icon(&self) {
-        let icon = if self.active_state {
+    fn ensure_active_icon(&mut self) -> HICON {
+        if self.icon_active.is_null() {
+            self.icon_active = icon::create_hicon(self.icon_size, true);
+        }
+        if self.icon_active.is_null() {
+            self.icon_idle
+        } else {
             self.icon_active
+        }
+    }
+
+    fn add_icon(&mut self) {
+        let icon = if self.active_state {
+            self.ensure_active_icon()
         } else {
             self.icon_idle
         };
@@ -129,7 +245,7 @@ impl TrayWndState {
         let snap = self.shared.lock().unwrap().snapshot.clone();
         self.active_state = snap.active;
         let icon = if snap.active {
-            self.icon_active
+            self.ensure_active_icon()
         } else {
             self.icon_idle
         };
@@ -266,6 +382,19 @@ impl TrayWndState {
 
 impl Drop for TrayWndState {
     fn drop(&mut self) {
+        if !self.win_event_hook.is_null() {
+            if let Some(unhook) = self.unhook_win_event {
+                unsafe {
+                    unhook(self.win_event_hook);
+                }
+            }
+            self.win_event_hook = null_mut();
+        }
+        if let Some(slot) = FG_HOOK_CB.get() {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
         if self.hotkey_registered {
             unsafe { UnregisterHotKey(self.hwnd, HOTKEY_CLEAN_RAM_ID) };
             self.hotkey_registered = false;
@@ -484,15 +613,41 @@ impl TrayHandle {
                         .max(GetSystemMetricsForDpi(SM_CYSMICON, dpi))
                         .max(20);
                     let icon_idle = icon::create_hicon(sm_size, false);
-                    let icon_active = icon::create_hicon(sm_size, true);
                     let msg_taskbar_created =
                         RegisterWindowMessageW(to_wide_null("TaskbarCreated").as_ptr());
+
+                    let (win_event_hook, unhook_win_event) =
+                        if let Some((set_hook, unhook)) = load_win_event_fns() {
+                            let cb_slot = FG_HOOK_CB.get_or_init(|| Mutex::new(None));
+                            if let Ok(mut g) = cb_slot.lock() {
+                                *g = Some(Arc::clone(&cb_arc));
+                            }
+                            let hook = set_hook(
+                                EVENT_SYSTEM_FOREGROUND,
+                                EVENT_SYSTEM_FOREGROUND,
+                                null_mut(),
+                                Some(win_event_proc),
+                                0,
+                                0,
+                                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                            );
+                            if hook.is_null() {
+                                (null_mut(), None)
+                            } else {
+                                (hook, Some(unhook))
+                            }
+                        } else {
+                            (null_mut(), None)
+                        };
 
                     let mut st = Box::new(TrayWndState {
                         hwnd,
                         msg_taskbar_created,
+                        icon_size: sm_size,
                         icon_idle,
-                        icon_active,
+                        icon_active: null_mut(),
+                        win_event_hook,
+                        unhook_win_event,
                         active_state: false,
                         hotkey_registered: false,
                         config_path,
@@ -549,16 +704,29 @@ impl TrayHandle {
         hotkey_enabled: bool,
         lang: crate::i18n::Lang,
     ) {
-        {
+        let changed = {
             let mut guard = self.shared.lock().unwrap();
-            guard.snapshot.active = active;
-            guard.snapshot.watching = watching;
-            guard.snapshot.detected_game = detected_game.to_string();
-            guard.snapshot.hotkey_enabled = hotkey_enabled;
-            guard.snapshot.lang = lang;
-        }
-        unsafe {
-            PostMessageW(self.hwnd_raw as HWND, WM_APP_UPDATE, 0, 0);
+            if guard
+                .snapshot
+                .matches(active, watching, detected_game, hotkey_enabled, lang)
+            {
+                false
+            } else {
+                guard.snapshot.active = active;
+                guard.snapshot.watching = watching;
+                if guard.snapshot.detected_game != detected_game {
+                    guard.snapshot.detected_game.clear();
+                    guard.snapshot.detected_game.push_str(detected_game);
+                }
+                guard.snapshot.hotkey_enabled = hotkey_enabled;
+                guard.snapshot.lang = lang;
+                true
+            }
+        };
+        if changed && self.hwnd_raw != 0 {
+            unsafe {
+                PostMessageW(self.hwnd_raw as HWND, WM_APP_UPDATE, 0, 0);
+            }
         }
     }
 
@@ -675,4 +843,34 @@ pub fn relaunch_elevated() -> bool {
         )
     };
     (res as isize) > 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_snapshot_dedup_matches_all_fields() {
+        let snap = TraySnapshot {
+            active: false,
+            watching: true,
+            detected_game: "Aucun jeu détecté".to_string(),
+            hotkey_enabled: true,
+            lang: crate::i18n::Lang::Fr,
+        };
+        assert!(snap.matches(false, true, "Aucun jeu détecté", true, crate::i18n::Lang::Fr));
+        assert!(!snap.matches(true, true, "Aucun jeu détecté", true, crate::i18n::Lang::Fr));
+        assert!(!snap.matches(false, false, "Aucun jeu détecté", true, crate::i18n::Lang::Fr));
+        assert!(!snap.matches(false, true, "cs2.exe", true, crate::i18n::Lang::Fr));
+        assert!(!snap.matches(false, true, "Aucun jeu détecté", false, crate::i18n::Lang::Fr));
+        assert!(!snap.matches(false, true, "Aucun jeu détecté", true, crate::i18n::Lang::En));
+    }
+
+    #[test]
+    fn fg_hook_rate_limiter_enforces_250ms_window() {
+        assert!(fg_hook_should_emit(1, 0));
+        assert!(!fg_hook_should_emit(100, 1));
+        assert!(!fg_hook_should_emit(250, 1));
+        assert!(fg_hook_should_emit(251, 1));
+    }
 }

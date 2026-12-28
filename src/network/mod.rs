@@ -381,168 +381,256 @@ pub fn apply_network_optimization(
         p(&rollback);
     }
 
-    // 1. TCP auto-tuning normal (sans effet secondaire négatif)
-    if let Err(e) = tuner::ensure_tcp_autotuning_normal() {
-        notes.push(format!("[RÉSEAU] TCP auto-tuning ignoré : {e}"));
-    }
-
-    // 2. MMCSS (NetworkThrottlingIndex / SystemResponsiveness)
-    if net_cfg.disable_network_throttling {
-        match tuner::apply_mmcss_gaming() {
-            Ok(backup) => {
-                rollback.mmcss_backup = Some(backup);
-                notes.push("[RÉSEAU] MMCSS optimisé (NetworkThrottlingIndex désactivé, SystemResponsiveness=10).".to_string());
-                if let Some(ref p) = persist_cb {
-                    p(&rollback);
-                }
-            }
-            Err(e) => notes.push(format!("[RÉSEAU] MMCSS ignoré : {e}")),
-        }
-    }
-
-    // 3. Désactivation de l'algorithme de Nagle sur les adaptateurs actifs
-    if net_cfg.disable_nagle {
-        for adapter in &active_adapters {
-            if adapter.guid.is_empty() {
-                continue;
-            }
-            match tuner::apply_nagle_disable(&adapter.guid) {
-                Ok(backup) => rollback.nagle_backups.push(backup),
-                Err(e) => notes.push(format!("[RÉSEAU] Nagle ({}) ignoré : {e}", adapter.alias)),
-            }
-        }
-        if !rollback.nagle_backups.is_empty() {
-            notes.push(format!(
-                "[RÉSEAU] Nagle désactivé sur {} interface(s).",
-                rollback.nagle_backups.len()
-            ));
-            if let Some(ref p) = persist_cb {
-                p(&rollback);
-            }
-        }
-    }
-
-    // 4. Politiques QoS DSCP 46 (EF) pour le trafic UDP des jeux
-    if net_cfg.qos_dscp_games {
-        let mut game_exes = vec![
-            "VALORANT-Win64-Shipping.exe".to_string(),
-            "cs2.exe".to_string(),
-            "League of Legends.exe".to_string(),
-        ];
-        for w in watch_processes {
-            let trimmed = w.trim();
-            if !trimmed.is_empty()
-                && !game_exes
-                    .iter()
-                    .any(|g| g.eq_ignore_ascii_case(trimmed))
-            {
-                game_exes.push(trimmed.to_string());
-            }
-        }
-        for exe in game_exes {
-            match tuner::apply_qos_dscp_policy(&exe) {
-                Ok(policy_name) => rollback.qos_policy_names.push(policy_name),
-                Err(e) => notes.push(format!("[RÉSEAU] QoS ({exe}) ignoré : {e}")),
-            }
-        }
-        if !rollback.qos_policy_names.is_empty() {
-            notes.push(format!(
-                "[RÉSEAU] QoS DSCP 46 actif pour {} jeu(x).",
-                rollback.qos_policy_names.len()
-            ));
-            if let Some(ref p) = persist_cb {
-                p(&rollback);
-            }
-        }
-    }
-
-    // 5. Économie d'énergie NIC & LSO IPv4 (optionnels)
-    if net_cfg.disable_nic_power_saving {
-        for adapter in &active_adapters {
-            if tuner::set_nic_power_saving(&adapter.alias, false).is_ok() {
-                rollback.nic_power_modified_aliases.push(adapter.alias.clone());
-            }
-        }
-        if !rollback.nic_power_modified_aliases.is_empty() {
-            notes.push(format!(
-                "[RÉSEAU] Économie d'énergie désactivée sur {} adaptateur(s).",
-                rollback.nic_power_modified_aliases.len()
-            ));
-        }
-    }
-    if net_cfg.disable_lso_ipv4 {
-        for adapter in &active_adapters {
-            if tuner::set_adapter_lso_ipv4(&adapter.alias, false).is_ok() {
-                rollback.lso_disabled_aliases.push(adapter.alias.clone());
-            }
-        }
-        if !rollback.lso_disabled_aliases.is_empty() {
-            notes.push(format!(
-                "[RÉSEAU] LSO IPv4 désactivé sur {} adaptateur(s).",
-                rollback.lso_disabled_aliases.len()
-            ));
-        }
-    }
-
-    // 6. Optimisation MTU (optionnelle)
-    if net_cfg.optimize_mtu {
-        if let Some(mtu) = icmp::discover_path_mtu(std::net::Ipv4Addr::new(1, 1, 1, 1)) {
-            for adapter in &active_adapters {
-                if adapter.mtu > 0 && adapter.mtu != mtu {
-                    if tuner::set_interface_mtu(&adapter.alias, mtu).is_ok() {
-                        rollback.mtu_backups.push(MtuBackup {
-                            interface_alias: adapter.alias.clone(),
-                            old_mtu: adapter.mtu,
-                        });
-                    }
-                }
-            }
-            if !rollback.mtu_backups.is_empty() {
-                notes.push(format!("[RÉSEAU] MTU ajusté à {mtu} sur {} interface(s).", rollback.mtu_backups.len()));
-            } else {
-                notes.push(format!("[RÉSEAU] MTU déjà optimal ({mtu})."));
-            }
-        }
-    }
-
-    // 7. WLAN autoconfig (anti-pics de ping Wi-Fi)
-    if net_cfg.disable_wlan_autoconfig {
-        if let Some(ref wifi) = wifi_opt {
-            if tuner::set_wlan_autoconfig(&wifi.alias, false).is_ok() {
-                rollback.wlan_autoconfig_disabled_aliases.push(wifi.alias.clone());
-                notes.push(format!("[RÉSEAU] Scan Wi-Fi en arrière-plan coupé ({}).", wifi.alias));
-            }
-        }
-    }
-
-    // 8. Préréglage DNS (si le relais transparent Wi-Fi n'est pas actif)
+    // Exécution parallèle des groupes indépendants (registre/TCP/QoS, batch PowerShell NIC,
+    // MTU, WLAN autoconfig, DNS). Le rollback est fusionné sur le thread principal de façon déterministe.
     let will_use_relay = net_cfg.routing_mode == NetworkRoutingMode::WifiOnly
         && net_cfg.relay.enabled
         && !net_cfg.relay.render_url.trim().is_empty()
         && !net_cfg.relay.protected_key_hex.trim().is_empty();
 
-    if !will_use_relay {
-        if let Some((primary, secondary)) = net_cfg.dns_preset.servers_v4() {
-            for adapter in &active_adapters {
-                if adapter.guid.is_empty() {
-                    continue;
-                }
-                match tuner::backup_and_set_dns_v4(adapter, primary, Some(secondary)) {
-                    Ok(backup) => rollback.dns_backups.push(backup),
-                    Err(e) => notes.push(format!("[RÉSEAU] DNS ({}) ignoré : {e}", adapter.alias)),
+    let adapter_aliases: Vec<String> = active_adapters.iter().map(|a| a.alias.clone()).collect();
+    let power_aliases: &[String] = if net_cfg.disable_nic_power_saving {
+        &adapter_aliases
+    } else {
+        &[]
+    };
+    let lso_aliases: &[String] = if net_cfg.disable_lso_ipv4 {
+        &adapter_aliases
+    } else {
+        &[]
+    };
+    let dns_servers = if !will_use_relay {
+        net_cfg.dns_preset.servers_v4()
+    } else {
+        None
+    };
+
+    let (reg_res, ps_res, mtu_res, wlan_res, dns_res) = std::thread::scope(|s| {
+        // 1-4. TCP auto-tuning + MMCSS + Nagle + QoS DSCP
+        let reg_handle = s.spawn(|| {
+            let mut tcp_note = None;
+            if let Err(e) = tuner::ensure_tcp_autotuning_normal() {
+                tcp_note = Some(format!("[RÉSEAU] TCP auto-tuning ignoré : {e}"));
+            }
+
+            let mut mmcss_backup = None;
+            let mut mmcss_notes = Vec::new();
+            if net_cfg.disable_network_throttling {
+                match tuner::apply_mmcss_gaming() {
+                    Ok(backup) => {
+                        mmcss_backup = Some(backup);
+                        mmcss_notes.push(
+                            "[RÉSEAU] MMCSS optimisé (NetworkThrottlingIndex désactivé, SystemResponsiveness=10)."
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => mmcss_notes.push(format!("[RÉSEAU] MMCSS ignoré : {e}")),
                 }
             }
-            if !rollback.dns_backups.is_empty() {
-                let _ = tuner::flush_dns();
-                notes.push(format!(
-                    "[RÉSEAU] DNS basculé vers {} ({primary} / {secondary}).",
-                    net_cfg.dns_preset.label_fr()
-                ));
-                if let Some(ref p) = persist_cb {
-                    p(&rollback);
+
+            let mut nagle_backups = Vec::new();
+            let mut nagle_notes = Vec::new();
+            if net_cfg.disable_nagle {
+                for adapter in &active_adapters {
+                    if adapter.guid.is_empty() {
+                        continue;
+                    }
+                    match tuner::apply_nagle_disable(&adapter.guid) {
+                        Ok(backup) => nagle_backups.push(backup),
+                        Err(e) => nagle_notes.push(format!(
+                            "[RÉSEAU] Nagle ({}) ignoré : {e}",
+                            adapter.alias
+                        )),
+                    }
+                }
+                if !nagle_backups.is_empty() {
+                    nagle_notes.push(format!(
+                        "[RÉSEAU] Nagle désactivé sur {} interface(s).",
+                        nagle_backups.len()
+                    ));
                 }
             }
-        }
+
+            let mut qos_policy_names = Vec::new();
+            let mut qos_notes = Vec::new();
+            if net_cfg.qos_dscp_games {
+                let mut game_exes = vec![
+                    "VALORANT-Win64-Shipping.exe".to_string(),
+                    "cs2.exe".to_string(),
+                    "League of Legends.exe".to_string(),
+                ];
+                for w in watch_processes {
+                    let trimmed = w.trim();
+                    if !trimmed.is_empty()
+                        && !game_exes
+                            .iter()
+                            .any(|g| g.eq_ignore_ascii_case(trimmed))
+                    {
+                        game_exes.push(trimmed.to_string());
+                    }
+                }
+                for exe in game_exes {
+                    match tuner::apply_qos_dscp_policy(&exe) {
+                        Ok(policy_name) => qos_policy_names.push(policy_name),
+                        Err(e) => qos_notes.push(format!("[RÉSEAU] QoS ({exe}) ignoré : {e}")),
+                    }
+                }
+                if !qos_policy_names.is_empty() {
+                    qos_notes.push(format!(
+                        "[RÉSEAU] QoS DSCP 46 actif pour {} jeu(x).",
+                        qos_policy_names.len()
+                    ));
+                }
+            }
+
+            (
+                tcp_note,
+                mmcss_backup,
+                mmcss_notes,
+                nagle_backups,
+                nagle_notes,
+                qos_policy_names,
+                qos_notes,
+            )
+        });
+
+        // 5. Économie d'énergie NIC & LSO IPv4 (batch PowerShell unique)
+        let ps_handle = s.spawn(|| {
+            tuner::apply_nic_powershell_options_batch(power_aliases, false, lso_aliases, false)
+        });
+
+        // 6. Optimisation MTU (optionnelle)
+        let mtu_handle = s.spawn(|| {
+            let mut backups = Vec::new();
+            let mut mtu_note = None;
+            if net_cfg.optimize_mtu {
+                if let Some(mtu) = icmp::discover_path_mtu(std::net::Ipv4Addr::new(1, 1, 1, 1)) {
+                    for adapter in &active_adapters {
+                        if adapter.mtu > 0
+                            && adapter.mtu != mtu
+                            && tuner::set_interface_mtu(&adapter.alias, mtu).is_ok()
+                        {
+                            backups.push(MtuBackup {
+                                interface_alias: adapter.alias.clone(),
+                                old_mtu: adapter.mtu,
+                            });
+                        }
+                    }
+                    if !backups.is_empty() {
+                        mtu_note = Some(format!(
+                            "[RÉSEAU] MTU ajusté à {mtu} sur {} interface(s).",
+                            backups.len()
+                        ));
+                    } else {
+                        mtu_note = Some(format!("[RÉSEAU] MTU déjà optimal ({mtu})."));
+                    }
+                }
+            }
+            (backups, mtu_note)
+        });
+
+        // 7. WLAN autoconfig (anti-pics de ping Wi-Fi)
+        let wlan_handle = s.spawn(|| {
+            if net_cfg.disable_wlan_autoconfig {
+                if let Some(ref wifi) = wifi_opt {
+                    if tuner::set_wlan_autoconfig(&wifi.alias, false).is_ok() {
+                        return Some(wifi.alias.clone());
+                    }
+                }
+            }
+            None
+        });
+
+        // 8. Préréglage DNS (si le relais transparent Wi-Fi n'est pas actif)
+        let dns_handle = s.spawn(|| {
+            let mut backups = Vec::new();
+            let mut dns_notes = Vec::new();
+            if let Some((primary, secondary)) = dns_servers {
+                for adapter in &active_adapters {
+                    if adapter.guid.is_empty() {
+                        continue;
+                    }
+                    match tuner::backup_and_set_dns_v4(adapter, primary, Some(secondary)) {
+                        Ok(backup) => backups.push(backup),
+                        Err(e) => {
+                            dns_notes.push(format!("[RÉSEAU] DNS ({}) ignoré : {e}", adapter.alias))
+                        }
+                    }
+                }
+                if !backups.is_empty() {
+                    let _ = tuner::flush_dns();
+                    dns_notes.push(format!(
+                        "[RÉSEAU] DNS basculé vers {} ({primary} / {secondary}).",
+                        net_cfg.dns_preset.label_fr()
+                    ));
+                }
+            }
+            (backups, dns_notes)
+        });
+
+        (
+            reg_handle.join().unwrap_or_default(),
+            ps_handle.join().unwrap_or_default(),
+            mtu_handle.join().unwrap_or_default(),
+            wlan_handle.join().unwrap_or(None),
+            dns_handle.join().unwrap_or_default(),
+        )
+    });
+
+    let (
+        tcp_note,
+        mmcss_backup,
+        mmcss_notes,
+        nagle_backups,
+        nagle_notes,
+        qos_policy_names,
+        qos_notes,
+    ) = reg_res;
+    if let Some(n) = tcp_note {
+        notes.push(n);
+    }
+    if let Some(b) = mmcss_backup {
+        rollback.mmcss_backup = Some(b);
+    }
+    notes.extend(mmcss_notes);
+    rollback.nagle_backups.extend(nagle_backups);
+    notes.extend(nagle_notes);
+    rollback.qos_policy_names.extend(qos_policy_names);
+    notes.extend(qos_notes);
+
+    let (ok_power, ok_lso) = ps_res;
+    if !ok_power.is_empty() {
+        notes.push(format!(
+            "[RÉSEAU] Économie d'énergie désactivée sur {} adaptateur(s).",
+            ok_power.len()
+        ));
+        rollback.nic_power_modified_aliases.extend(ok_power);
+    }
+    if !ok_lso.is_empty() {
+        notes.push(format!(
+            "[RÉSEAU] LSO IPv4 désactivé sur {} adaptateur(s).",
+            ok_lso.len()
+        ));
+        rollback.lso_disabled_aliases.extend(ok_lso);
+    }
+
+    let (mtu_backups, mtu_note) = mtu_res;
+    rollback.mtu_backups.extend(mtu_backups);
+    if let Some(n) = mtu_note {
+        notes.push(n);
+    }
+
+    if let Some(alias) = wlan_res {
+        notes.push(format!("[RÉSEAU] Scan Wi-Fi en arrière-plan coupé ({alias})."));
+        rollback.wlan_autoconfig_disabled_aliases.push(alias);
+    }
+
+    let (dns_backups, dns_notes) = dns_res;
+    rollback.dns_backups.extend(dns_backups);
+    notes.extend(dns_notes);
+
+    if let Some(ref p) = persist_cb {
+        p(&rollback);
     }
 
     // 9. Mode de routage AetherRoute

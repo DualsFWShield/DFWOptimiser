@@ -325,10 +325,52 @@ pub fn resolve_category(entry: &CleanerEntry) -> (String, u16) {
     ("Other Applications".to_string(), 2000)
 }
 
-/// Correspondance glob `*` / `?` itérative insensible à la casse (ASCII).
+/// Correspondance glob `*` / `?` itérative insensible à la casse.
+/// Chemin rapide zéro-allocation pour les chaînes ASCII et les motifs `*` / `*.*`.
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    if pattern == "*" {
+        return true;
+    }
+    if pattern == "*.*" {
+        return !text.is_empty();
+    }
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match_ascii(pattern.as_bytes(), text.as_bytes());
+    }
+    wildcard_match_unicode(pattern, text)
+}
+
+fn wildcard_match_ascii(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn wildcard_match_unicode(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().flat_map(|c| c.to_lowercase()).collect();
+    let t: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
 
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star: Option<usize> = None;
@@ -423,5 +465,29 @@ FileKey1=%Temp%|*.tmp
         assert!(!wildcard_match("file_?.log", "file_12.log"));
         assert!(wildcard_match("*.*", "readme.txt"));
         assert!(wildcard_match("*", "noext"));
+    }
+
+    #[test]
+    fn wildcard_match_fast_paths_and_unicode_fallback() {
+        // Short-circuits "*" and "*.*"
+        assert!(wildcard_match("*", ""));
+        assert!(wildcard_match("*", "anything.bin"));
+        assert!(wildcard_match("*.*", "noext"));
+        assert!(wildcard_match("*.*", "a.b"));
+        assert!(!wildcard_match("*.*", ""));
+
+        // ASCII fast-path edge cases
+        assert!(wildcard_match("a**b?c*", "aXXbZcDEF"));
+        assert!(wildcard_match("*.cache", "APP_123.CACHE"));
+        assert!(!wildcard_match("*.cache", "app.cache.bak"));
+        assert!(wildcard_match("exact", "EXACT"));
+        assert!(!wildcard_match("exact", "exact2"));
+        assert!(wildcard_match("***", ""));
+
+        // Non-ASCII Unicode fallback
+        assert!(wildcard_match("café_*.TMP", "café_matin.tmp"));
+        assert!(wildcard_match("donnée_?.log", "DONNÉE_é.LOG"));
+        assert!(!wildcard_match("donnée_?.log", "donnée_ab.log"));
+        assert!(wildcard_match("*résumé*", "mon_résumé_final.pdf"));
     }
 }

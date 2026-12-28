@@ -470,17 +470,20 @@ pub fn benchmark_links() -> LinkBenchmarkReport {
     let wifi_ip = wifi_opt.as_ref().and_then(|w| w.ipv4);
     let eth_ip = eth_opt.as_ref().and_then(|e| e.ipv4);
 
-    let wifi_handle = wifi_ip.map(|ip| {
-        let lbl = wifi_label.clone();
-        thread::spawn(move || ping_ipv4(target, &lbl, Some(ip), 6, 900))
+    let (wifi_stats, eth_stats) = thread::scope(|s| {
+        let wifi_handle = wifi_ip.map(|ip| {
+            let lbl = wifi_label.as_str();
+            s.spawn(move || ping_ipv4(target, lbl, Some(ip), 6, 900))
+        });
+        let eth_handle = eth_ip.map(|ip| {
+            let lbl = eth_label.as_str();
+            s.spawn(move || ping_ipv4(target, lbl, Some(ip), 6, 900))
+        });
+        (
+            wifi_handle.and_then(|h| h.join().ok()),
+            eth_handle.and_then(|h| h.join().ok()),
+        )
     });
-    let eth_handle = eth_ip.map(|ip| {
-        let lbl = eth_label.clone();
-        thread::spawn(move || ping_ipv4(target, &lbl, Some(ip), 6, 900))
-    });
-
-    let wifi_stats = wifi_handle.and_then(|h| h.join().ok());
-    let eth_stats = eth_handle.and_then(|h| h.join().ok());
 
     let wifi_ok = wifi_stats.as_ref().map(|s| s.received > 0).unwrap_or(false);
     let eth_ok = eth_stats.as_ref().map(|s| s.received > 0).unwrap_or(false);
@@ -545,24 +548,15 @@ pub fn benchmark_links() -> LinkBenchmarkReport {
     }
 }
 
-/// Exécute un diagnostic réseau complet en parallèle (liens, 4 DNS, serveurs de jeu, Path MTU).
+/// Exécute un diagnostic réseau complet en parallèle (liens, 4 DNS, serveurs de jeu, Path MTU)
+/// via `std::thread::scope`.
 pub fn run_full_network_analysis() -> NetworkAnalysisReport {
-    let links_thread = thread::spawn(benchmark_links);
-    let mtu_thread = thread::spawn(|| discover_path_mtu(Ipv4Addr::new(1, 1, 1, 1)));
-
     let dns_targets = [
         (DnsPreset::Cloudflare, Ipv4Addr::new(1, 1, 1, 1), "Cloudflare DNS"),
         (DnsPreset::Google, Ipv4Addr::new(8, 8, 8, 8), "Google DNS"),
         (DnsPreset::Quad9, Ipv4Addr::new(9, 9, 9, 9), "Quad9 DNS"),
         (DnsPreset::OpenDns, Ipv4Addr::new(208, 67, 222, 222), "OpenDNS"),
     ];
-    let dns_threads: Vec<_> = dns_targets
-        .into_iter()
-        .map(|(preset, ip, label)| {
-            thread::spawn(move || (preset, ping_ipv4(ip, label, None, 3, 900)))
-        })
-        .collect();
-
     let game_targets = [
         (Ipv4Addr::new(104, 160, 141, 3), "LoL EUW"),
         (Ipv4Addr::new(104, 160, 142, 3), "LoL EUNE"),
@@ -570,44 +564,49 @@ pub fn run_full_network_analysis() -> NetworkAnalysisReport {
         (Ipv4Addr::new(162, 249, 72, 1), "Riot Direct"),
         (Ipv4Addr::new(155, 133, 248, 34), "CS2 EU"),
     ];
-    let game_threads: Vec<_> = game_targets
-        .into_iter()
-        .map(|(ip, label)| thread::spawn(move || ping_ipv4(ip, label, None, 2, 900)))
-        .collect();
 
-    let links = links_thread
-        .join()
-        .unwrap_or_else(|_| LinkBenchmarkReport {
-            wifi_label: "Erreur".to_string(),
-            wifi_stats: None,
-            eth_label: "Erreur".to_string(),
-            eth_stats: None,
-            recommended_mode: NetworkRoutingMode::Off,
-            recommendation_fr: "Échec du benchmark des liens.".to_string(),
-        });
-    let discovered_mtu = mtu_thread.join().ok().flatten();
+    let (links, discovered_mtu, dns_raw, game_servers) = thread::scope(|s| {
+        let links_handle = s.spawn(benchmark_links);
+        let mtu_handle = s.spawn(|| discover_path_mtu(Ipv4Addr::new(1, 1, 1, 1)));
+        let dns_handles: Vec<_> = dns_targets
+            .iter()
+            .map(|&(preset, ip, label)| {
+                s.spawn(move || (preset, ping_ipv4(ip, label, None, 3, 900)))
+            })
+            .collect();
+        let game_handles: Vec<_> = game_targets
+            .iter()
+            .map(|&(ip, label)| s.spawn(move || ping_ipv4(ip, label, None, 2, 900)))
+            .collect();
 
-    let mut dns_results = Vec::with_capacity(dns_threads.len());
+        let links = links_handle
+            .join()
+            .unwrap_or_else(|_| LinkBenchmarkReport {
+                wifi_label: "Erreur".to_string(),
+                wifi_stats: None,
+                eth_label: "Erreur".to_string(),
+                eth_stats: None,
+                recommended_mode: NetworkRoutingMode::Off,
+                recommendation_fr: "Échec du benchmark des liens.".to_string(),
+            });
+        let discovered_mtu = mtu_handle.join().ok().flatten();
+        let dns_raw: Vec<_> = dns_handles.into_iter().filter_map(|h| h.join().ok()).collect();
+        let game_servers: Vec<_> = game_handles.into_iter().filter_map(|h| h.join().ok()).collect();
+        (links, discovered_mtu, dns_raw, game_servers)
+    });
+
+    let mut dns_results = Vec::with_capacity(dns_raw.len());
     let mut fastest_dns: Option<(DnsPreset, f64)> = None;
-    for h in dns_threads {
-        if let Ok((preset, stats)) = h.join() {
-            if stats.received > 0 {
-                let better = fastest_dns
-                    .map(|(_, best)| stats.avg_ms < best)
-                    .unwrap_or(true);
-                if better {
-                    fastest_dns = Some((preset, stats.avg_ms));
-                }
+    for (preset, stats) in dns_raw {
+        if stats.received > 0 {
+            let better = fastest_dns
+                .map(|(_, best)| stats.avg_ms < best)
+                .unwrap_or(true);
+            if better {
+                fastest_dns = Some((preset, stats.avg_ms));
             }
-            dns_results.push(stats);
         }
-    }
-
-    let mut game_servers = Vec::with_capacity(game_threads.len());
-    for h in game_threads {
-        if let Ok(stats) = h.join() {
-            game_servers.push(stats);
-        }
+        dns_results.push(stats);
     }
 
     let (quality_score, quality_label_fr) = compute_quality_score(&links, &dns_results);

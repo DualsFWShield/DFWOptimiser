@@ -314,6 +314,36 @@ fn reg_read_sz(
 }
 
 #[cfg(windows)]
+fn parallel_map_capped<T, R, F>(items: &[T], max_threads: usize, f: &F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let threads = max_threads.max(1).min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let chunk_size = items.len().div_ceil(threads);
+    let mut results = Vec::with_capacity(items.len());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| s.spawn(move || chunk.iter().map(f).collect::<Vec<_>>()))
+            .collect();
+        for handle in handles {
+            if let Ok(mut part) = handle.join() {
+                results.append(&mut part);
+            }
+        }
+    });
+    results
+}
+
+#[cfg(windows)]
 fn scan_steam(out: &mut Vec<InstalledGame>) {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
@@ -343,6 +373,7 @@ fn scan_steam(out: &mut Vec<InstalledGame>) {
         }
     }
 
+    let mut manifests: Vec<(u32, String, String, PathBuf)> = Vec::new();
     for lib in libs {
         let steamapps = lib.join("steamapps");
         let Ok(rd) = fs::read_dir(&steamapps) else {
@@ -363,31 +394,36 @@ fn scan_steam(out: &mut Vec<InstalledGame>) {
                 continue;
             }
             let game_dir = steamapps.join("common").join(&installdir);
-            let exe_path = pick_best_game_exe(&game_dir, &name);
-            let exe_name = exe_path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("{}.exe", installdir.trim()));
-            if detect::is_game_launcher_or_non_game(&exe_name) {
-                continue;
-            }
-            let uninstall_key =
-                format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App {appid}");
-            let icon_from_reg = reg_read_sz(HKEY_LOCAL_MACHINE, &uninstall_key, "DisplayIcon")
-                .or_else(|| reg_read_sz(HKEY_CURRENT_USER, &uninstall_key, "DisplayIcon"));
-            let exe_path_str = exe_path.as_ref().map(|p| p.to_string_lossy().into_owned());
-            let icon_source = icon_from_reg.or_else(|| exe_path_str.clone());
-            out.push(InstalledGame {
-                name,
-                exe_norm: safety::normalize_process_name(&exe_name),
-                exe_name,
-                exe_path: exe_path_str,
-                icon_source,
-                source: "Steam",
-            });
+            manifests.push((appid, name, installdir, game_dir));
         }
     }
+
+    let games = parallel_map_capped(&manifests, 6, &|(appid, name, installdir, game_dir)| {
+        let exe_path = pick_best_game_exe(game_dir, name);
+        let exe_name = exe_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{}.exe", installdir.trim()));
+        if detect::is_game_launcher_or_non_game(&exe_name) {
+            return None;
+        }
+        let uninstall_key =
+            format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App {appid}");
+        let icon_from_reg = reg_read_sz(HKEY_LOCAL_MACHINE, &uninstall_key, "DisplayIcon")
+            .or_else(|| reg_read_sz(HKEY_CURRENT_USER, &uninstall_key, "DisplayIcon"));
+        let exe_path_str = exe_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let icon_source = icon_from_reg.or_else(|| exe_path_str.clone());
+        Some(InstalledGame {
+            name: name.clone(),
+            exe_norm: safety::normalize_process_name(&exe_name),
+            exe_name,
+            exe_path: exe_path_str,
+            icon_source,
+            source: "Steam",
+        })
+    });
+    out.extend(games.into_iter().flatten());
 }
 
 #[cfg(windows)]
@@ -637,6 +673,7 @@ fn scan_generic_store_folders(out: &mut Vec<InstalledGame>) {
         (PathBuf::from(r"C:\Program Files\EA Games"), "EA"),
         (PathBuf::from(r"C:\Program Files (x86)\GOG Galaxy\Games"), "GOG"),
     ];
+    let mut dirs: Vec<(PathBuf, String, &'static str)> = Vec::new();
     for (root, source) in roots {
         let Ok(rd) = fs::read_dir(&root) else {
             continue;
@@ -650,38 +687,75 @@ fn scan_generic_store_folders(out: &mut Vec<InstalledGame>) {
             if name.trim().is_empty() {
                 continue;
             }
-            let Some(exe_pb) = pick_best_game_exe(&game_dir, &name) else {
-                continue;
-            };
-            let exe_name = exe_pb
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if exe_name.is_empty() || detect::is_game_launcher_or_non_game(&exe_name) {
-                continue;
-            }
-            let s = exe_pb.to_string_lossy().into_owned();
-            out.push(InstalledGame {
-                name,
-                exe_norm: safety::normalize_process_name(&exe_name),
-                exe_name,
-                exe_path: Some(s.clone()),
-                icon_source: Some(s),
-                source,
-            });
+            dirs.push((game_dir, name, source));
         }
     }
+
+    let games = parallel_map_capped(&dirs, 6, &|(game_dir, name, source)| {
+        let exe_pb = pick_best_game_exe(game_dir, name)?;
+        let exe_name = exe_pb
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if exe_name.is_empty() || detect::is_game_launcher_or_non_game(&exe_name) {
+            return None;
+        }
+        let s = exe_pb.to_string_lossy().into_owned();
+        Some(InstalledGame {
+            name: name.clone(),
+            exe_norm: safety::normalize_process_name(&exe_name),
+            exe_name,
+            exe_path: Some(s.clone()),
+            icon_source: Some(s),
+            source,
+        })
+    });
+    out.extend(games.into_iter().flatten());
 }
 
 /// Scanne tous les jeux installés localement (dédupliqués et triés alphabétiquement).
 #[cfg(windows)]
 pub fn scan_installed_games() -> Vec<InstalledGame> {
     let mut raw = Vec::new();
-    scan_steam(&mut raw);
-    scan_epic(&mut raw);
-    scan_riot(&mut raw);
-    scan_minecraft_and_roblox(&mut raw);
-    scan_generic_store_folders(&mut raw);
+    let (steam, epic, riot, mc_roblox, generic) = std::thread::scope(|s| {
+        let h_steam = s.spawn(|| {
+            let mut v = Vec::new();
+            scan_steam(&mut v);
+            v
+        });
+        let h_epic = s.spawn(|| {
+            let mut v = Vec::new();
+            scan_epic(&mut v);
+            v
+        });
+        let h_riot = s.spawn(|| {
+            let mut v = Vec::new();
+            scan_riot(&mut v);
+            v
+        });
+        let h_mc = s.spawn(|| {
+            let mut v = Vec::new();
+            scan_minecraft_and_roblox(&mut v);
+            v
+        });
+        let h_generic = s.spawn(|| {
+            let mut v = Vec::new();
+            scan_generic_store_folders(&mut v);
+            v
+        });
+        (
+            h_steam.join().unwrap_or_default(),
+            h_epic.join().unwrap_or_default(),
+            h_riot.join().unwrap_or_default(),
+            h_mc.join().unwrap_or_default(),
+            h_generic.join().unwrap_or_default(),
+        )
+    });
+    raw.extend(steam);
+    raw.extend(epic);
+    raw.extend(riot);
+    raw.extend(mc_roblox);
+    raw.extend(generic);
 
     let mut dedup: HashMap<String, InstalledGame> = HashMap::new();
     for g in raw {

@@ -66,18 +66,31 @@ fn point_in_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
     inside
 }
 
+const RIM_SMALL_S4: f32 = 0.90 * 0.90 * 0.90 * 0.90 * 0.90; // conservative lower bound for 0.90^4.2 (~0.642)
+const RIM_NORMAL_S4: f32 = 0.945 * 0.945 * 0.945 * 0.945 * 0.945; // conservative lower bound for 0.945^4.2 (~0.788)
+
 /// Superellipse (squircle) normalisée centrée en (128, 128), demi-côté 116, exposant 4.2.
+#[cfg(test)]
 #[inline]
 fn squircle_norm(x: f32, y: f32) -> f32 {
-    let dx = ((x - 128.0).abs() / 116.0).powf(4.2);
-    let dy = ((y - 128.0).abs() / 116.0).powf(4.2);
-    (dx + dy).powf(1.0 / 4.2)
+    let ax = (x - 128.0).abs() / 116.0;
+    let ay = (y - 128.0).abs() / 116.0;
+    if ax > 1.0 || ay > 1.0 {
+        return ax.max(ay);
+    }
+    let s4 = ax.powf(4.2) + ay.powf(4.2);
+    s4.powf(1.0 / 4.2)
 }
 
 #[inline]
 fn sample_logo_rgba(vx: f32, vy: f32, active: bool, small_cut: bool) -> [f32; 4] {
-    let sq = squircle_norm(vx, vy);
-    if sq > 1.0 {
+    let ax = (vx - 128.0).abs() / 116.0;
+    let ay = (vy - 128.0).abs() / 116.0;
+    if ax > 1.0 || ay > 1.0 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let s4 = ax.powf(4.2) + ay.powf(4.2);
+    if s4 > 1.0 {
         return [0.0, 0.0, 0.0, 0.0];
     }
 
@@ -106,14 +119,25 @@ fn sample_logo_rgba(vx: f32, vy: f32, active: bool, small_cut: bool) -> [f32; 4]
     // Lueur radiale très discrète derrière le noyau
     let gx = vx - 134.0;
     let gy = vy - 122.0;
-    let glow = (1.0 - (gx * gx + gy * gy).sqrt() / 118.0).max(0.0);
-    let glow_strength = glow * glow * if active { 0.16 } else { 0.14 };
-    rgb = lerp_rgb(rgb, frame_hi, glow_strength);
+    let g2 = gx * gx + gy * gy;
+    if g2 < 118.0 * 118.0 {
+        let glow = 1.0 - g2.sqrt() / 118.0;
+        let glow_strength = glow * glow * if active { 0.16 } else { 0.14 };
+        rgb = lerp_rgb(rgb, frame_hi, glow_strength);
+    }
 
     // Liseré interne lumineux pour détacher la tuile sur barre des tâches claire ET sombre
-    let rim_inner = if small_cut { 0.90 } else { 0.945 };
-    if sq >= rim_inner && sq <= 0.992 {
-        rgb = lerp_rgb(rgb, rim_rgb, rim_alpha);
+    // (évite le troisième powf sur l'intérieur de la tuile).
+    let (rim_inner, rim_s4_min) = if small_cut {
+        (0.90, RIM_SMALL_S4)
+    } else {
+        (0.945, RIM_NORMAL_S4)
+    };
+    if s4 >= rim_s4_min {
+        let sq = s4.powf(1.0 / 4.2);
+        if sq >= rim_inner && sq <= 0.992 {
+            rgb = lerp_rgb(rgb, rim_rgb, rim_alpha);
+        }
     }
 
     // Armature hexagonale ouverte (dégradé diagonal #2563EB -> #0EA5E9 -> #38BDF8 ou vert actif)
@@ -144,9 +168,12 @@ pub fn render_logo_bgra(size: u32, active: bool) -> Vec<u8> {
     let samples = 4usize;
     let inv_samples = 1.0 / (samples * samples) as f32;
     let scale = 256.0 / s as f32;
+    let row_bytes = s * 4;
 
     for y in 0..s {
-        let mut row_bgra = vec![0u8; s * 4];
+        // Bottom-up : la ligne 0 du tampon est la ligne du bas
+        let dst_y = s - 1 - y;
+        let row = &mut out[dst_y * row_bytes..(dst_y + 1) * row_bytes];
         for x in 0..s {
             let mut sum_r = 0.0f32;
             let mut sum_g = 0.0f32;
@@ -174,16 +201,12 @@ pub fn render_logo_bgra(size: u32, active: bool) -> Vec<u8> {
                 let b = (sum_b / sum_a).round().clamp(0.0, 255.0) as u8;
                 let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
                 let i = x * 4;
-                row_bgra[i] = b;
-                row_bgra[i + 1] = g;
-                row_bgra[i + 2] = r;
-                row_bgra[i + 3] = a;
+                row[i] = b;
+                row[i + 1] = g;
+                row[i + 2] = r;
+                row[i + 3] = a;
             }
         }
-        // Bottom-up : la ligne 0 du tampon est la ligne du bas
-        let dst_y = s - 1 - y;
-        let dst_start = dst_y * s * 4;
-        out[dst_start..dst_start + s * 4].copy_from_slice(&row_bgra);
     }
 
     out
@@ -207,6 +230,35 @@ pub fn render_logo_rgba_top_down(size: u32, active: bool) -> Vec<u8> {
         }
     }
     rgba
+}
+
+/// Rendu RGBA top-down mis en cache via `OnceLock` (chemin rapide sans verrou pour 32×32 idle/actif).
+pub fn render_logo_rgba_top_down_cached(size: u32, active: bool) -> &'static [u8] {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static IDLE_32: OnceLock<Vec<u8>> = OnceLock::new();
+    static ACTIVE_32: OnceLock<Vec<u8>> = OnceLock::new();
+    static OTHER_CACHE: OnceLock<Mutex<HashMap<(u32, bool), &'static [u8]>>> = OnceLock::new();
+
+    if size == 32 {
+        return if active {
+            ACTIVE_32
+                .get_or_init(|| render_logo_rgba_top_down(32, true))
+                .as_slice()
+        } else {
+            IDLE_32
+                .get_or_init(|| render_logo_rgba_top_down(32, false))
+                .as_slice()
+        };
+    }
+
+    let map = OTHER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    guard.entry((size, active)).or_insert_with(|| {
+        let boxed = render_logo_rgba_top_down(size, active).into_boxed_slice();
+        Box::leak(boxed)
+    })
 }
 
 /// Construit un bloc DIB 32 bits ICO/Win32 valide (`BITMAPINFOHEADER` + BGRA bottom-up + masque AND).
@@ -407,6 +459,19 @@ mod tests {
         let ico = build_ico_file(&[16, 24, 32, 48, 64, 128, 256], false);
         assert_eq!(&ico[0..4], &[0, 0, 1, 0]);
         assert_eq!(u16::from_le_bytes(ico[4..6].try_into().unwrap()), 7);
+    }
+
+    #[test]
+    fn cached_rgba_matches_uncached_and_reuses_buffer() {
+        for active in [false, true] {
+            let direct = render_logo_rgba_top_down(32, active);
+            let cached_a = render_logo_rgba_top_down_cached(32, active);
+            let cached_b = render_logo_rgba_top_down_cached(32, active);
+            assert_eq!(cached_a, direct.as_slice());
+            assert_eq!(cached_a.as_ptr(), cached_b.as_ptr());
+        }
+        assert_eq!(squircle_norm(128.0, 128.0), 0.0);
+        assert!(squircle_norm(0.0, 0.0) > 1.0);
     }
 
     #[cfg(windows)]

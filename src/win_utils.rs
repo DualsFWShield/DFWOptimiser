@@ -1,12 +1,16 @@
 //! Utilitaires système Windows : élévation admin, conversion UTF-16, lancement détaché, GUID.
 
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Convertit une chaîne Rust en tampon UTF-16 terminé par `\0` pour les API Win32 `W`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+    let mut out = Vec::with_capacity(s.len() + 1);
+    out.extend(s.encode_utf16());
+    out.push(0);
+    out
 }
 
 /// Convertit un tampon UTF-16 terminé par `\0` en `String`.
@@ -24,33 +28,36 @@ pub fn unix_timestamp_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Vérifie si le processus courant dispose des privilèges administrateur.
+/// Vérifie si le processus courant dispose des privilèges administrateur (mis en cache).
 #[cfg(windows)]
 pub fn is_elevated() -> bool {
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut returned_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned_len,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation.TokenIsElevated != 0
         }
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut returned_len: u32 = 0;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>(),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut returned_len,
-        );
-        CloseHandle(token);
-        ok != 0 && elevation.TokenIsElevated != 0
-    }
+    })
 }
 
 #[cfg(not(windows))]
@@ -228,21 +235,36 @@ pub fn build_windows_cmdline(program: &str, args: &[String]) -> String {
 }
 
 #[cfg(windows)]
-fn spawn_deelevated_via_explorer_com(
-    program: &str,
-    args: &[String],
-    working_dir: Option<&str>,
-) -> Result<(), String> {
+mod com_batch_launcher {
+    use super::{build_windows_cmdline, quote_windows_arg, to_wide_null};
     use std::ffi::c_void;
+    use std::path::Path;
     use std::ptr::{null, null_mut};
     use windows_sys::core::{GUID, HRESULT, PCWSTR};
-    use windows_sys::Win32::Foundation::{SysAllocString, SysFreeString};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, SysAllocString, SysFreeString, HANDLE, WAIT_FAILED,
+        WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
     use windows_sys::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
-        COINIT_APARTMENTTHREADED, DISPATCH_METHOD, DISPPARAMS,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, DISPATCH_METHOD, DISPPARAMS,
+    };
+    use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessWithTokenW, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+        WaitForMultipleObjects, WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT,
+        LOGON_WITH_PROFILE, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
     };
     use windows_sys::Win32::System::Variant::{VARIANT, VT_BSTR, VT_EMPTY, VT_I4};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+    };
 
     const CLSID_SHELL_WINDOWS: GUID = GUID {
         data1: 0x9BA0_5972,
@@ -286,9 +308,22 @@ fn spawn_deelevated_via_explorer_com(
         data3: 0x11CF,
         data4: [0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85],
     };
+    const CLSID_APPLICATION_ACTIVATION_MANAGER: GUID = GUID {
+        data1: 0x45BA_127D,
+        data2: 0x10A8,
+        data3: 0x46EA,
+        data4: [0x8A, 0xB7, 0x56, 0xEA, 0x90, 0x78, 0x94, 0x3C],
+    };
+    const IID_IAPPLICATION_ACTIVATION_MANAGER: GUID = GUID {
+        data1: 0x2E94_1141,
+        data2: 0x7F97,
+        data3: 0x4756,
+        data4: [0xBA, 0x1D, 0x9D, 0xEC, 0xDE, 0x89, 0x4A, 0x3D],
+    };
     const SWC_DESKTOP: i32 = 8;
     const SWFO_NEEDDISPATCH: i32 = 1;
     const SVGIO_BACKGROUND: u32 = 0;
+    const STILL_ACTIVE: u32 = 259;
 
     #[repr(C)]
     struct IUnknownVtbl {
@@ -331,9 +366,16 @@ fn spawn_deelevated_via_explorer_com(
         get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
         item: unsafe extern "system" fn(*mut c_void, VARIANT, *mut *mut c_void) -> HRESULT,
         new_enum: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
-        register: unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32, *mut i32) -> HRESULT,
-        register_pending:
-            unsafe extern "system" fn(*mut c_void, i32, *const VARIANT, *const VARIANT, i32, *mut i32) -> HRESULT,
+        register:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32, *mut i32) -> HRESULT,
+        register_pending: unsafe extern "system" fn(
+            *mut c_void,
+            i32,
+            *const VARIANT,
+            *const VARIANT,
+            i32,
+            *mut i32,
+        ) -> HRESULT,
         revoke: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
         on_navigate: unsafe extern "system" fn(*mut c_void, i32, *const VARIANT) -> HRESULT,
         on_activated: unsafe extern "system" fn(*mut c_void, i32, i32) -> HRESULT,
@@ -383,6 +425,21 @@ fn spawn_deelevated_via_explorer_com(
         get_application: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
     }
 
+    #[repr(C)]
+    struct IApplicationActivationManagerVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        activate_application: unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            *const u16,
+            u32,
+            *mut u32,
+        ) -> HRESULT,
+    }
+
     unsafe fn com_release(ptr: *mut c_void) {
         if !ptr.is_null() {
             let vtbl = *(ptr as *const *const IUnknownVtbl);
@@ -416,420 +473,751 @@ fn spawn_deelevated_via_explorer_com(
         }
     }
 
-    let program = program.to_string();
-    let args_str = args
-        .iter()
-        .map(|a| quote_windows_arg(a))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let work_dir = working_dir.unwrap_or("").to_string();
+    struct ExplorerDispatchCtx {
+        app_disp: *mut c_void,
+        dispid: i32,
+    }
 
-    std::thread::Builder::new()
-        .name("dfw-explorer-com-launch".to_string())
-        .spawn(move || unsafe {
-            let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-            let res = (|| -> Result<(), String> {
-                let mut sw: *mut c_void = null_mut();
-                let hr = CoCreateInstance(
-                    &CLSID_SHELL_WINDOWS,
-                    null_mut(),
-                    CLSCTX_LOCAL_SERVER,
-                    &IID_ISHELL_WINDOWS,
-                    &mut sw,
-                );
-                if hr < 0 || sw.is_null() {
-                    return Err(format!("IShellWindows indisponible (0x{:08X})", hr as u32));
-                }
+    impl ExplorerDispatchCtx {
+        unsafe fn acquire() -> Result<Self, String> {
+            let mut sw: *mut c_void = null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_SHELL_WINDOWS,
+                null_mut(),
+                CLSCTX_LOCAL_SERVER,
+                &IID_ISHELL_WINDOWS,
+                &mut sw,
+            );
+            if hr < 0 || sw.is_null() {
+                return Err(format!("IShellWindows indisponible (0x{:08X})", hr as u32));
+            }
 
-                let mut empty: VARIANT = std::mem::zeroed();
-                empty.Anonymous.Anonymous.vt = VT_EMPTY;
-                let mut hwnd: i32 = 0;
-                let mut desktop_disp: *mut c_void = null_mut();
-                let sw_vtbl = *(sw as *const *const IShellWindowsVtbl);
-                let hr = ((*sw_vtbl).find_window_sw)(
-                    sw,
-                    &empty,
-                    &empty,
-                    SWC_DESKTOP,
-                    &mut hwnd,
-                    SWFO_NEEDDISPATCH,
-                    &mut desktop_disp,
-                );
-                com_release(sw);
-                if hr < 0 || desktop_disp.is_null() {
-                    return Err(format!("FindWindowSW(desktop) échoué (0x{:08X})", hr as u32));
-                }
+            let mut empty: VARIANT = std::mem::zeroed();
+            empty.Anonymous.Anonymous.vt = VT_EMPTY;
+            let mut hwnd: i32 = 0;
+            let mut desktop_disp: *mut c_void = null_mut();
+            let sw_vtbl = *(sw as *const *const IShellWindowsVtbl);
+            let hr = ((*sw_vtbl).find_window_sw)(
+                sw,
+                &empty,
+                &empty,
+                SWC_DESKTOP,
+                &mut hwnd,
+                SWFO_NEEDDISPATCH,
+                &mut desktop_disp,
+            );
+            com_release(sw);
+            if hr < 0 || desktop_disp.is_null() {
+                return Err(format!("FindWindowSW(desktop) échoué (0x{:08X})", hr as u32));
+            }
 
-                let mut sp: *mut c_void = null_mut();
-                let dd_vtbl = *(desktop_disp as *const *const IUnknownVtbl);
-                let hr = ((*dd_vtbl).query_interface)(
-                    desktop_disp,
-                    &IID_ISERVICE_PROVIDER,
-                    &mut sp,
-                );
-                com_release(desktop_disp);
-                if hr < 0 || sp.is_null() {
-                    return Err(format!("IServiceProvider échoué (0x{:08X})", hr as u32));
-                }
+            let mut sp: *mut c_void = null_mut();
+            let dd_vtbl = *(desktop_disp as *const *const IUnknownVtbl);
+            let hr =
+                ((*dd_vtbl).query_interface)(desktop_disp, &IID_ISERVICE_PROVIDER, &mut sp);
+            com_release(desktop_disp);
+            if hr < 0 || sp.is_null() {
+                return Err(format!("IServiceProvider échoué (0x{:08X})", hr as u32));
+            }
 
-                let mut browser: *mut c_void = null_mut();
-                let sp_vtbl = *(sp as *const *const IServiceProviderVtbl);
-                let hr = ((*sp_vtbl).query_service)(
-                    sp,
-                    &SID_STOP_LEVEL_BROWSER,
-                    &IID_ISHELL_BROWSER,
-                    &mut browser,
-                );
-                com_release(sp);
-                if hr < 0 || browser.is_null() {
-                    return Err(format!("IShellBrowser échoué (0x{:08X})", hr as u32));
-                }
+            let mut browser: *mut c_void = null_mut();
+            let sp_vtbl = *(sp as *const *const IServiceProviderVtbl);
+            let hr = ((*sp_vtbl).query_service)(
+                sp,
+                &SID_STOP_LEVEL_BROWSER,
+                &IID_ISHELL_BROWSER,
+                &mut browser,
+            );
+            com_release(sp);
+            if hr < 0 || browser.is_null() {
+                return Err(format!("IShellBrowser échoué (0x{:08X})", hr as u32));
+            }
 
-                let mut view: *mut c_void = null_mut();
-                let br_vtbl = *(browser as *const *const IShellBrowserVtbl);
-                let hr = ((*br_vtbl).query_active_shell_view)(browser, &mut view);
-                com_release(browser);
-                if hr < 0 || view.is_null() {
-                    return Err(format!("QueryActiveShellView échoué (0x{:08X})", hr as u32));
-                }
+            let mut view: *mut c_void = null_mut();
+            let br_vtbl = *(browser as *const *const IShellBrowserVtbl);
+            let hr = ((*br_vtbl).query_active_shell_view)(browser, &mut view);
+            com_release(browser);
+            if hr < 0 || view.is_null() {
+                return Err(format!("QueryActiveShellView échoué (0x{:08X})", hr as u32));
+            }
 
-                let mut bg_disp: *mut c_void = null_mut();
-                let vw_vtbl = *(view as *const *const IShellViewVtbl);
-                let hr = ((*vw_vtbl).get_item_object)(
-                    view,
-                    SVGIO_BACKGROUND,
-                    &IID_IDISPATCH,
-                    &mut bg_disp,
-                );
-                com_release(view);
-                if hr < 0 || bg_disp.is_null() {
-                    return Err(format!("GetItemObject(background) échoué (0x{:08X})", hr as u32));
-                }
+            let mut bg_disp: *mut c_void = null_mut();
+            let vw_vtbl = *(view as *const *const IShellViewVtbl);
+            let hr = ((*vw_vtbl).get_item_object)(
+                view,
+                SVGIO_BACKGROUND,
+                &IID_IDISPATCH,
+                &mut bg_disp,
+            );
+            com_release(view);
+            if hr < 0 || bg_disp.is_null() {
+                return Err(format!(
+                    "GetItemObject(background) échoué (0x{:08X})",
+                    hr as u32
+                ));
+            }
 
-                let mut sfvd: *mut c_void = null_mut();
-                let bg_vtbl = *(bg_disp as *const *const IUnknownVtbl);
-                let hr = ((*bg_vtbl).query_interface)(
-                    bg_disp,
-                    &IID_ISHELL_FOLDER_VIEW_DUAL,
-                    &mut sfvd,
-                );
-                com_release(bg_disp);
-                if hr < 0 || sfvd.is_null() {
-                    return Err(format!("IShellFolderViewDual échoué (0x{:08X})", hr as u32));
-                }
+            let mut sfvd: *mut c_void = null_mut();
+            let bg_vtbl = *(bg_disp as *const *const IUnknownVtbl);
+            let hr =
+                ((*bg_vtbl).query_interface)(bg_disp, &IID_ISHELL_FOLDER_VIEW_DUAL, &mut sfvd);
+            com_release(bg_disp);
+            if hr < 0 || sfvd.is_null() {
+                return Err(format!("IShellFolderViewDual échoué (0x{:08X})", hr as u32));
+            }
 
-                let mut app_disp: *mut c_void = null_mut();
-                let sfvd_vtbl = *(sfvd as *const *const IShellFolderViewDualVtbl);
-                let hr = ((*sfvd_vtbl).get_application)(sfvd, &mut app_disp);
-                com_release(sfvd);
-                if hr < 0 || app_disp.is_null() {
-                    return Err(format!("get_Application échoué (0x{:08X})", hr as u32));
-                }
+            let mut app_disp: *mut c_void = null_mut();
+            let sfvd_vtbl = *(sfvd as *const *const IShellFolderViewDualVtbl);
+            let hr = ((*sfvd_vtbl).get_application)(sfvd, &mut app_disp);
+            com_release(sfvd);
+            if hr < 0 || app_disp.is_null() {
+                return Err(format!("get_Application échoué (0x{:08X})", hr as u32));
+            }
 
-                let method_name = to_wide_null("ShellExecute");
-                let names: [PCWSTR; 1] = [method_name.as_ptr()];
-                let mut dispid: i32 = 0;
-                let app_vtbl = *(app_disp as *const *const IDispatchVtbl);
-                let hr_id = ((*app_vtbl).get_ids_of_names)(
-                    app_disp,
-                    &GUID::from_u128(0),
-                    names.as_ptr(),
-                    1,
-                    0,
-                    &mut dispid,
-                );
-                if hr_id < 0 {
-                    com_release(app_disp);
-                    return Err(format!("GetIDsOfNames(ShellExecute) échoué (0x{:08X})", hr_id as u32));
-                }
-
-                // Ordre INVERSE requis par IDispatch::Invoke :
-                // [vShow, vOperation, vDirectory, vArgs, vFile]
-                let mut params_args = [
-                    make_i4_variant(SW_SHOWNORMAL),
-                    make_bstr_variant("open"),
-                    make_bstr_variant(&work_dir),
-                    make_bstr_variant(&args_str),
-                    make_bstr_variant(&program),
-                ];
-                let dp = DISPPARAMS {
-                    rgvarg: params_args.as_mut_ptr(),
-                    rgdispidNamedArgs: null_mut(),
-                    cArgs: params_args.len() as u32,
-                    cNamedArgs: 0,
-                };
-                let mut result: VARIANT = std::mem::zeroed();
-                let hr_inv = ((*app_vtbl).invoke)(
-                    app_disp,
-                    dispid,
-                    &GUID::from_u128(0),
-                    0,
-                    DISPATCH_METHOD,
-                    &dp,
-                    &mut result,
-                    null_mut(),
-                    null_mut(),
-                );
-                for v in &mut params_args {
-                    free_bstr_variant(v);
-                }
+            let method_name = to_wide_null("ShellExecute");
+            let names: [PCWSTR; 1] = [method_name.as_ptr()];
+            let mut dispid: i32 = 0;
+            let app_vtbl = *(app_disp as *const *const IDispatchVtbl);
+            let hr_id = ((*app_vtbl).get_ids_of_names)(
+                app_disp,
+                &GUID::from_u128(0),
+                names.as_ptr(),
+                1,
+                0,
+                &mut dispid,
+            );
+            if hr_id < 0 {
                 com_release(app_disp);
-                if hr_inv < 0 {
-                    return Err(format!("ShellExecute COM échoué (0x{:08X})", hr_inv as u32));
-                }
-                Ok(())
-            })();
-            if hr_init >= 0 {
-                CoUninitialize();
+                return Err(format!(
+                    "GetIDsOfNames(ShellExecute) échoué (0x{:08X})",
+                    hr_id as u32
+                ));
             }
-            res
-        })
-        .map_err(|e| format!("Thread COM Explorer impossible : {e}"))?
-        .join()
-        .unwrap_or_else(|_| Err("Thread COM Explorer interrompu".to_string()))
-}
 
-#[cfg(windows)]
-fn spawn_deelevated_via_shell(
-    program: &str,
-    args: &[String],
-    working_dir: Option<&str>,
-) -> Result<(), String> {
-    use std::ffi::c_void;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
-    use windows_sys::Win32::Security::{
-        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
-        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
-    };
-    use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-    use windows_sys::Win32::System::Threading::{
-        CreateProcessWithTokenW, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-        WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, LOGON_WITH_PROFILE,
-        PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-        STARTF_USESHOWWINDOW, STARTUPINFOW,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
-    };
-
-    const STILL_ACTIVE: u32 = 259;
-
-    // Best-effort privileges utiles pour certaines configurations Windows
-    let _ = crate::memory_cleaner::enable_privilege("SeImpersonatePrivilege");
-    let _ = crate::memory_cleaner::enable_privilege("SeIncreaseQuotaPrivilege");
-
-    unsafe {
-        let shell_hwnd = GetShellWindow();
-        if shell_hwnd.is_null() {
-            return Err("Fenêtre shell Explorer introuvable".to_string());
-        }
-        let mut shell_pid: u32 = 0;
-        GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
-        if shell_pid == 0 {
-            return Err("PID d'Explorer introuvable".to_string());
+            Ok(Self { app_disp, dispid })
         }
 
-        let mut shell_proc: HANDLE = OpenProcess(PROCESS_QUERY_INFORMATION, 0, shell_pid);
-        if shell_proc.is_null() {
-            shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid);
+        unsafe fn shell_execute(
+            &self,
+            program: &str,
+            args_str: &str,
+            work_dir: &str,
+        ) -> Result<(), String> {
+            let app_vtbl = *(self.app_disp as *const *const IDispatchVtbl);
+            // Ordre INVERSE requis par IDispatch::Invoke :
+            // [vShow, vOperation, vDirectory, vArgs, vFile]
+            let mut params_args = [
+                make_i4_variant(SW_SHOWNORMAL),
+                make_bstr_variant("open"),
+                make_bstr_variant(work_dir),
+                make_bstr_variant(args_str),
+                make_bstr_variant(program),
+            ];
+            let dp = DISPPARAMS {
+                rgvarg: params_args.as_mut_ptr(),
+                rgdispidNamedArgs: null_mut(),
+                cArgs: params_args.len() as u32,
+                cNamedArgs: 0,
+            };
+            let mut result: VARIANT = std::mem::zeroed();
+            let hr_inv = ((*app_vtbl).invoke)(
+                self.app_disp,
+                self.dispid,
+                &GUID::from_u128(0),
+                0,
+                DISPATCH_METHOD,
+                &dp,
+                &mut result,
+                null_mut(),
+                null_mut(),
+            );
+            for v in &mut params_args {
+                free_bstr_variant(v);
+            }
+            if hr_inv < 0 {
+                return Err(format!("ShellExecute COM échoué (0x{:08X})", hr_inv as u32));
+            }
+            Ok(())
         }
-        if shell_proc.is_null() {
-            return Err(format!("Impossible d'ouvrir Explorer (code {})", GetLastError()));
+    }
+
+    impl Drop for ExplorerDispatchCtx {
+        fn drop(&mut self) {
+            unsafe { com_release(self.app_disp) };
+        }
+    }
+
+    struct AumidActivationCtx {
+        mgr: *mut c_void,
+    }
+
+    impl AumidActivationCtx {
+        unsafe fn acquire() -> Result<Self, String> {
+            let mut mgr: *mut c_void = null_mut();
+            let hr_create = CoCreateInstance(
+                &CLSID_APPLICATION_ACTIVATION_MANAGER,
+                null_mut(),
+                CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+                &IID_IAPPLICATION_ACTIVATION_MANAGER,
+                &mut mgr,
+            );
+            if hr_create < 0 || mgr.is_null() {
+                return Err(format!(
+                    "CoCreateInstance(ApplicationActivationManager) échoué (0x{:08X})",
+                    hr_create as u32
+                ));
+            }
+            Ok(Self { mgr })
         }
 
-        let mut shell_token: HANDLE = null_mut();
-        let ok_tok = OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &mut shell_token);
-        CloseHandle(shell_proc);
-        if ok_tok == 0 || shell_token.is_null() {
-            return Err(format!(
-                "OpenProcessToken sur Explorer a échoué (code {})",
-                GetLastError()
-            ));
+        unsafe fn activate(&self, aumid: &str) -> Result<u32, String> {
+            let id = aumid.trim();
+            if id.is_empty() {
+                return Err("AUMID vide".to_string());
+            }
+            let vtbl = *(self.mgr as *const *const IApplicationActivationManagerVtbl);
+            let id_wide = to_wide_null(id);
+            let mut pid: u32 = 0;
+            let hr_act = ((*vtbl).activate_application)(self.mgr, id_wide.as_ptr(), null(), 0, &mut pid);
+            if hr_act < 0 {
+                return Err(format!(
+                    "ActivateApplication('{id}') échoué (0x{:08X})",
+                    hr_act as u32
+                ));
+            }
+            if pid == 0 {
+                return Err(format!(
+                    "ActivateApplication('{id}') a retourné un PID nul"
+                ));
+            }
+            Ok(pid)
+        }
+    }
+
+    impl Drop for AumidActivationCtx {
+        fn drop(&mut self) {
+            unsafe { com_release(self.mgr) };
+        }
+    }
+
+    struct ShellTokenCtx {
+        primary_token: HANDLE,
+        env_block: *mut c_void,
+    }
+
+    impl ShellTokenCtx {
+        unsafe fn acquire() -> Result<Self, String> {
+            let _ = crate::memory_cleaner::enable_privilege("SeImpersonatePrivilege");
+            let _ = crate::memory_cleaner::enable_privilege("SeIncreaseQuotaPrivilege");
+
+            let shell_hwnd = GetShellWindow();
+            if shell_hwnd.is_null() {
+                return Err("Fenêtre shell Explorer introuvable".to_string());
+            }
+            let mut shell_pid: u32 = 0;
+            GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+            if shell_pid == 0 {
+                return Err("PID d'Explorer introuvable".to_string());
+            }
+
+            let mut shell_proc: HANDLE = OpenProcess(PROCESS_QUERY_INFORMATION, 0, shell_pid);
+            if shell_proc.is_null() {
+                shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid);
+            }
+            if shell_proc.is_null() {
+                return Err(format!(
+                    "Impossible d'ouvrir Explorer (code {})",
+                    GetLastError()
+                ));
+            }
+
+            let mut shell_token: HANDLE = null_mut();
+            let ok_tok = OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &mut shell_token);
+            CloseHandle(shell_proc);
+            if ok_tok == 0 || shell_token.is_null() {
+                return Err(format!(
+                    "OpenProcessToken sur Explorer a échoué (code {})",
+                    GetLastError()
+                ));
+            }
+
+            let mut primary_token: HANDLE = null_mut();
+            let desired = TOKEN_QUERY
+                | TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID;
+            let ok_dup = DuplicateTokenEx(
+                shell_token,
+                desired,
+                null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary_token,
+            );
+            CloseHandle(shell_token);
+            if ok_dup == 0 || primary_token.is_null() {
+                return Err(format!(
+                    "DuplicateTokenEx a échoué (code {})",
+                    GetLastError()
+                ));
+            }
+
+            let mut env_block: *mut c_void = null_mut();
+            let has_env = CreateEnvironmentBlock(&mut env_block, primary_token, 0) != 0
+                && !env_block.is_null();
+            if !has_env {
+                env_block = null_mut();
+            }
+
+            Ok(Self {
+                primary_token,
+                env_block,
+            })
         }
 
-        let mut primary_token: HANDLE = null_mut();
-        let desired = TOKEN_QUERY
-            | TOKEN_ASSIGN_PRIMARY
-            | TOKEN_DUPLICATE
-            | TOKEN_ADJUST_DEFAULT
-            | TOKEN_ADJUST_SESSIONID;
-        let ok_dup = DuplicateTokenEx(
-            shell_token,
-            desired,
-            null(),
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut primary_token,
-        );
-        CloseHandle(shell_token);
-        if ok_dup == 0 || primary_token.is_null() {
-            return Err(format!(
-                "DuplicateTokenEx a échoué (code {})",
-                GetLastError()
-            ));
-        }
+        unsafe fn spawn(
+            &self,
+            program: &str,
+            args: &[String],
+            working_dir: Option<&str>,
+        ) -> Result<HANDLE, String> {
+            let has_env = !self.env_block.is_null();
+            let creation_flags = if has_env {
+                CREATE_UNICODE_ENVIRONMENT
+            } else {
+                0
+            };
 
-        let mut env_block: *mut c_void = null_mut();
-        let has_env = CreateEnvironmentBlock(&mut env_block, primary_token, 0) != 0
-            && !env_block.is_null();
-        let creation_flags = if has_env {
-            CREATE_UNICODE_ENVIRONMENT
+            let cmdline = build_windows_cmdline(program, args);
+            let mut cmdline_wide = to_wide_null(&cmdline);
+            let work_dir_wide = working_dir.map(to_wide_null);
+            let work_dir_ptr = work_dir_wide
+                .as_ref()
+                .map(|w| w.as_ptr())
+                .unwrap_or(null());
+
+            let mut si: STARTUPINFOW = std::mem::zeroed();
+            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_SHOWNORMAL as u16;
+
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let ok_proc = CreateProcessWithTokenW(
+                self.primary_token,
+                LOGON_WITH_PROFILE,
+                null(),
+                cmdline_wide.as_mut_ptr(),
+                creation_flags,
+                if has_env { self.env_block } else { null() },
+                work_dir_ptr,
+                &si,
+                &mut pi,
+            );
+            let last_err = GetLastError();
+            if ok_proc == 0 {
+                return Err(format!(
+                    "CreateProcessWithTokenW a échoué pour '{program}' (code {last_err})"
+                ));
+            }
+            if !pi.hThread.is_null() {
+                CloseHandle(pi.hThread);
+            }
+            Ok(pi.hProcess)
+        }
+    }
+
+    impl Drop for ShellTokenCtx {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.env_block.is_null() {
+                    DestroyEnvironmentBlock(self.env_block);
+                }
+                if !self.primary_token.is_null() {
+                    CloseHandle(self.primary_token);
+                }
+            }
+        }
+    }
+
+    enum PreparedEntry {
+        Aumid(String),
+        Desktop {
+            executable: String,
+            args: Vec<String>,
+            args_str: String,
+            working_dir: Option<String>,
+        },
+        Invalid(String),
+    }
+
+    fn shell_execute_fallback(
+        program: &str,
+        args: &[String],
+        working_dir: Option<&str>,
+    ) -> Result<(), String> {
+        let op_wide = to_wide_null("open");
+        let prog_wide = to_wide_null(program);
+        let params_str = args
+            .iter()
+            .map(|a| quote_windows_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let params_wide = if params_str.is_empty() {
+            None
         } else {
-            0
+            Some(to_wide_null(&params_str))
         };
+        let dir_wide = working_dir.map(to_wide_null);
 
-        let cmdline = build_windows_cmdline(program, args);
-        let mut cmdline_wide = to_wide_null(&cmdline);
-        let work_dir_wide = working_dir.map(to_wide_null);
-        let work_dir_ptr = work_dir_wide
-            .as_ref()
-            .map(|w| w.as_ptr())
-            .unwrap_or(null());
-
-        let mut si: STARTUPINFOW = std::mem::zeroed();
-        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_SHOWNORMAL as u16;
-
-        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-        let ok_proc = CreateProcessWithTokenW(
-            primary_token,
-            LOGON_WITH_PROFILE,
-            null(),
-            cmdline_wide.as_mut_ptr(),
-            creation_flags,
-            if has_env { env_block } else { null() },
-            work_dir_ptr,
-            &si,
-            &mut pi,
-        );
-        let last_err = GetLastError();
-        if has_env {
-            DestroyEnvironmentBlock(env_block);
-        }
-        CloseHandle(primary_token);
-
-        if ok_proc == 0 {
-            return Err(format!(
-                "CreateProcessWithTokenW a échoué pour '{program}' (code {last_err})"
-            ));
+        let res = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op_wide.as_ptr(),
+                prog_wide.as_ptr(),
+                params_wide
+                    .as_ref()
+                    .map(|v| v.as_ptr())
+                    .unwrap_or(null()),
+                dir_wide
+                    .as_ref()
+                    .map(|v| v.as_ptr())
+                    .unwrap_or(null()),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) > 32 {
+            return Ok(());
         }
 
-        let mut immediate_fail = None;
-        if !pi.hProcess.is_null() {
-            let wait_rc = WaitForSingleObject(pi.hProcess, 120);
-            if wait_rc == 0 {
-                let mut exit_code: u32 = STILL_ACTIVE;
-                if GetExitCodeProcess(pi.hProcess, &mut exit_code) != 0
-                    && exit_code != 0
-                    && exit_code != STILL_ACTIVE
-                {
-                    immediate_fail = Some(exit_code);
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Échec de la relance de '{program}' : {e}"))
+    }
+
+    pub fn spawn_batch(entries: &[(String, Vec<String>, Option<String>)]) -> Vec<Result<(), String>> {
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let elevated = super::is_elevated();
+        let mut prepared: Vec<PreparedEntry> = Vec::with_capacity(entries.len());
+        let mut need_com_thread = false;
+
+        for (executable, args, aumid) in entries {
+            if let Some(id) = aumid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                need_com_thread = true;
+                prepared.push(PreparedEntry::Aumid(id.to_string()));
+                continue;
+            }
+            if !Path::new(executable).exists() {
+                prepared.push(PreparedEntry::Invalid(format!(
+                    "Exécutable introuvable : '{executable}'"
+                )));
+                continue;
+            }
+            if args.is_empty() && super::is_console_subsystem_exe(executable) {
+                prepared.push(PreparedEntry::Invalid(format!(
+                    "Exécutable console sans arguments ignoré : '{executable}' (évite une fenêtre terminal vide)"
+                )));
+                continue;
+            }
+            let working_dir = Path::new(executable)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.exists())
+                .map(|p| p.to_string_lossy().into_owned());
+            let args_str = args
+                .iter()
+                .map(|a| quote_windows_arg(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if elevated {
+                need_com_thread = true;
+            }
+            prepared.push(PreparedEntry::Desktop {
+                executable: executable.clone(),
+                args: args.clone(),
+                args_str,
+                working_dir,
+            });
+        }
+
+        // Phase 1 : thread COM STA unique (réutilise IApplicationActivationManager + IShellDispatch2).
+        let mut results: Vec<Option<Result<(), String>>> = vec![None; prepared.len()];
+        if need_com_thread {
+            let com_inputs: Vec<Option<(bool, String, String, String)>> = prepared
+                .iter()
+                .map(|e| match e {
+                    PreparedEntry::Aumid(id) => Some((true, id.clone(), String::new(), String::new())),
+                    PreparedEntry::Desktop {
+                        executable,
+                        args_str,
+                        working_dir,
+                        ..
+                    } if elevated => Some((
+                        false,
+                        executable.clone(),
+                        args_str.clone(),
+                        working_dir.clone().unwrap_or_default(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+
+            let com_outcomes = std::thread::Builder::new()
+                .name("dfw-com-batch-launch".to_string())
+                .spawn(move || unsafe {
+                    let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+                    let mut aumid_ctx: Option<Result<AumidActivationCtx, String>> = None;
+                    let mut explorer_ctx: Option<Result<ExplorerDispatchCtx, String>> = None;
+                    let mut out: Vec<Option<bool>> = vec![None; com_inputs.len()];
+
+                    for (idx, item) in com_inputs.into_iter().enumerate() {
+                        let Some((is_aumid, target, args_str, work_dir)) = item else {
+                            continue;
+                        };
+                        if is_aumid {
+                            let ctx_res = aumid_ctx.get_or_insert_with(|| AumidActivationCtx::acquire());
+                            if let Ok(ctx) = ctx_res {
+                                if ctx.activate(&target).is_ok() {
+                                    out[idx] = Some(true);
+                                    continue;
+                                }
+                            }
+                            if elevated {
+                                let shell_arg = format!(r"shell:AppsFolder\{target}");
+                                let exp_res =
+                                    explorer_ctx.get_or_insert_with(|| ExplorerDispatchCtx::acquire());
+                                if let Ok(exp) = exp_res {
+                                    if exp
+                                        .shell_execute(
+                                            r"C:\Windows\explorer.exe",
+                                            &shell_arg,
+                                            "",
+                                        )
+                                        .is_ok()
+                                    {
+                                        out[idx] = Some(true);
+                                        continue;
+                                    }
+                                }
+                            }
+                            out[idx] = Some(false);
+                        } else {
+                            let exp_res =
+                                explorer_ctx.get_or_insert_with(|| ExplorerDispatchCtx::acquire());
+                            if let Ok(exp) = exp_res {
+                                if exp.shell_execute(&target, &args_str, &work_dir).is_ok() {
+                                    out[idx] = Some(true);
+                                    continue;
+                                }
+                            }
+                            out[idx] = Some(false);
+                        }
+                    }
+
+                    drop(explorer_ctx);
+                    drop(aumid_ctx);
+                    if hr_init >= 0 {
+                        CoUninitialize();
+                    }
+                    out
+                })
+                .ok()
+                .and_then(|h| h.join().ok());
+
+            if let Some(outcomes) = com_outcomes {
+                for (idx, ok_opt) in outcomes.into_iter().enumerate() {
+                    if ok_opt == Some(true) {
+                        results[idx] = Some(Ok(()));
+                    }
                 }
             }
-            CloseHandle(pi.hProcess);
         }
-        if !pi.hThread.is_null() {
-            CloseHandle(pi.hThread);
+
+        // Marque les entrées invalides avant les replis.
+        for (idx, entry) in prepared.iter().enumerate() {
+            if let PreparedEntry::Invalid(err) = entry {
+                results[idx] = Some(Err(err.clone()));
+            }
         }
-        if let Some(code) = immediate_fail {
-            return Err(format!(
-                "'{program}' s'est terminé immédiatement (code {code})"
-            ));
+
+        // Phase 2 : repli via CreateProcessWithTokenW en réutilisant le jeton primaire Explorer
+        // et le bloc d'environnement une seule fois pour tout le lot, sans sleep série de 120 ms.
+        let pending_indices: Vec<usize> = results
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.is_none().then_some(i))
+            .collect();
+
+        if elevated && !pending_indices.is_empty() {
+            if let Ok(token_ctx) = unsafe { ShellTokenCtx::acquire() } {
+                let mut spawned_handles: Vec<(usize, HANDLE)> =
+                    Vec::with_capacity(pending_indices.len());
+                for &idx in &pending_indices {
+                    let spawned = unsafe {
+                        match &prepared[idx] {
+                            PreparedEntry::Aumid(id) => {
+                                let shell_arg = format!(r"shell:AppsFolder\{id}");
+                                token_ctx.spawn(
+                                    r"C:\Windows\explorer.exe",
+                                    std::slice::from_ref(&shell_arg),
+                                    None,
+                                )
+                            }
+                            PreparedEntry::Desktop {
+                                executable,
+                                args,
+                                working_dir,
+                                ..
+                            } => token_ctx.spawn(executable, args, working_dir.as_deref()),
+                            PreparedEntry::Invalid(_) => continue,
+                        }
+                    };
+                    if let Ok(handle) = spawned {
+                        if !handle.is_null() {
+                            spawned_handles.push((idx, handle));
+                        } else {
+                            results[idx] = Some(Ok(()));
+                        }
+                    }
+                }
+
+                // Vérifie les sorties immédiates en parallèle (<= 120 ms au total pour tout le lot).
+                if !spawned_handles.is_empty() {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(120);
+                    let mut pending = spawned_handles;
+                    while !pending.is_empty() {
+                        let now = std::time::Instant::now();
+                        let rem_ms = deadline.saturating_duration_since(now).as_millis() as u32;
+                        if pending.len() <= 64 {
+                            let raw: Vec<HANDLE> = pending.iter().map(|&(_, h)| h).collect();
+                            let rc = unsafe {
+                                WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 1, rem_ms)
+                            };
+                            if rc != WAIT_FAILED
+                                && rc.wrapping_sub(WAIT_OBJECT_0) < raw.len() as u32
+                            {
+                                break;
+                            }
+                            if rem_ms == 0 {
+                                break;
+                            }
+                            // Temps écoulé ou attente terminée
+                            break;
+                        } else {
+                            let mut still_running = Vec::new();
+                            let mut finished = Vec::new();
+                            for (idx, h) in pending {
+                                let rc = unsafe { WaitForSingleObject(h, 0) };
+                                if rc == WAIT_OBJECT_0 {
+                                    finished.push((idx, h));
+                                } else {
+                                    still_running.push((idx, h));
+                                }
+                            }
+                            for (idx, h) in finished {
+                                let mut exit_code: u32 = STILL_ACTIVE;
+                                let failed = unsafe {
+                                    GetExitCodeProcess(h, &mut exit_code) != 0
+                                        && exit_code != 0
+                                        && exit_code != STILL_ACTIVE
+                                };
+                                unsafe { CloseHandle(h) };
+                                if !failed {
+                                    results[idx] = Some(Ok(()));
+                                }
+                            }
+                            pending = still_running;
+                            if pending.is_empty() || rem_ms == 0 {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(rem_ms.min(25) as u64));
+                        }
+                    }
+                    for (idx, h) in pending {
+                        let mut exit_code: u32 = STILL_ACTIVE;
+                        let failed = unsafe {
+                            WaitForSingleObject(h, 0) == WAIT_OBJECT_0
+                                && GetExitCodeProcess(h, &mut exit_code) != 0
+                                && exit_code != 0
+                                && exit_code != STILL_ACTIVE
+                        };
+                        unsafe { CloseHandle(h) };
+                        if !failed {
+                            results[idx] = Some(Ok(()));
+                        }
+                    }
+                }
+            }
         }
-        Ok(())
+
+        // Phase 3 : repli ShellExecuteW (+ Command::new) par application restante.
+        for (idx, entry) in prepared.iter().enumerate() {
+            if results[idx].is_some() {
+                continue;
+            }
+            let res = match entry {
+                PreparedEntry::Aumid(id) => {
+                    let shell_arg = format!(r"shell:AppsFolder\{id}");
+                    let op_wide = to_wide_null("open");
+                    let target_wide = to_wide_null(&shell_arg);
+                    let rc = unsafe {
+                        ShellExecuteW(
+                            null_mut(),
+                            op_wide.as_ptr(),
+                            target_wide.as_ptr(),
+                            null(),
+                            null(),
+                            SW_SHOWNORMAL,
+                        )
+                    };
+                    if (rc as isize) > 32 {
+                        Ok(())
+                    } else {
+                        Err(format!("Échec de l'activation Store/MSIX pour '{id}'"))
+                    }
+                }
+                PreparedEntry::Desktop {
+                    executable,
+                    args,
+                    working_dir,
+                    ..
+                } => shell_execute_fallback(executable, args, working_dir.as_deref()),
+                PreparedEntry::Invalid(err) => Err(err.clone()),
+            };
+            results[idx] = Some(res);
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("Résultat de lancement manquant".to_string())))
+            .collect()
     }
 }
 
+/// Lance un lot d'applications utilisateur en réutilisant une seule session COM STA
+/// (`IApplicationActivationManager` + `IShellDispatch2`) et un seul jeton primaire Explorer.
 #[cfg(windows)]
-fn activate_app_by_aumid(aumid: &str) -> Result<u32, String> {
-    use std::ffi::c_void;
-    use std::ptr::{null, null_mut};
-    use windows_sys::core::{GUID, HRESULT};
-    use windows_sys::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
-    };
+pub fn spawn_user_apps_batch(
+    entries: &[(String, Vec<String>, Option<String>)],
+) -> Vec<Result<(), String>> {
+    com_batch_launcher::spawn_batch(entries)
+}
 
-    const CLSID_APPLICATION_ACTIVATION_MANAGER: GUID = GUID {
-        data1: 0x45BA_127D,
-        data2: 0x10A8,
-        data3: 0x46EA,
-        data4: [0x8A, 0xB7, 0x56, 0xEA, 0x90, 0x78, 0x94, 0x3C],
-    };
-    const IID_IAPPLICATION_ACTIVATION_MANAGER: GUID = GUID {
-        data1: 0x2E94_1141,
-        data2: 0x7F97,
-        data3: 0x4756,
-        data4: [0xBA, 0x1D, 0x9D, 0xEC, 0xDE, 0x89, 0x4A, 0x3D],
-    };
-
-    #[repr(C)]
-    struct IApplicationActivationManagerVtbl {
-        query_interface:
-            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-        release: unsafe extern "system" fn(*mut c_void) -> u32,
-        activate_application: unsafe extern "system" fn(
-            *mut c_void,
-            *const u16,
-            *const u16,
-            u32,
-            *mut u32,
-        ) -> HRESULT,
-    }
-
-    let id = aumid.trim().to_string();
-    if id.is_empty() {
-        return Err("AUMID vide".to_string());
-    }
-
-    std::thread::Builder::new()
-        .name("dfw-optimizer-aumid".to_string())
-        .spawn(move || unsafe {
-            let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-            let res = (|| -> Result<u32, String> {
-                let mut mgr: *mut c_void = null_mut();
-                let hr_create = CoCreateInstance(
-                    &CLSID_APPLICATION_ACTIVATION_MANAGER,
-                    null_mut(),
-                    CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
-                    &IID_IAPPLICATION_ACTIVATION_MANAGER,
-                    &mut mgr,
-                );
-                if hr_create < 0 || mgr.is_null() {
-                    return Err(format!(
-                        "CoCreateInstance(ApplicationActivationManager) échoué (0x{:08X})",
-                        hr_create as u32
-                    ));
-                }
-                let vtbl = *(mgr as *const *const IApplicationActivationManagerVtbl);
-                let id_wide = to_wide_null(&id);
-                let mut pid: u32 = 0;
-                let hr_act = ((*vtbl).activate_application)(mgr, id_wide.as_ptr(), null(), 0, &mut pid);
-                ((*vtbl).release)(mgr);
-                if hr_act < 0 {
-                    return Err(format!(
-                        "ActivateApplication('{id}') échoué (0x{:08X})",
-                        hr_act as u32
-                    ));
-                }
-                if pid == 0 {
-                    return Err(format!(
-                        "ActivateApplication('{id}') a retourné un PID nul"
-                    ));
-                }
-                Ok(pid)
-            })();
-            if hr_init >= 0 {
-                CoUninitialize();
-            }
-            res
-        })
-        .map_err(|e| format!("Impossible de créer le thread COM AUMID : {e}"))?
-        .join()
-        .unwrap_or_else(|_| Err("Thread COM AUMID interrompu".to_string()))
+#[cfg(not(windows))]
+pub fn spawn_user_apps_batch(
+    entries: &[(String, Vec<String>, Option<String>)],
+) -> Vec<Result<(), String>> {
+    vec![
+        Err("Relance d'application disponible uniquement sous Windows".to_string());
+        entries.len()
+    ]
 }
 
 /// Lance une application utilisateur proprement (non-élevée si possible, compatible MSIX/Store et Squirrel).
@@ -839,124 +1227,15 @@ pub fn spawn_user_app(
     args: &[String],
     aumid: Option<&str>,
 ) -> Result<(), String> {
-    use std::path::Path;
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    // 1. Applications Microsoft Store / MSIX via IApplicationActivationManager
-    if let Some(id) = aumid.map(str::trim).filter(|s| !s.is_empty()) {
-        if activate_app_by_aumid(id).is_ok() {
-            return Ok(());
-        }
-        let shell_arg = format!(r"shell:AppsFolder\{id}");
-        if is_elevated()
-            && spawn_deelevated_via_explorer_com(
-                r"C:\Windows\explorer.exe",
-                std::slice::from_ref(&shell_arg),
-                None,
-            )
-            .is_ok()
-        {
-            return Ok(());
-        }
-        if is_elevated()
-            && spawn_deelevated_via_shell(
-                r"C:\Windows\explorer.exe",
-                std::slice::from_ref(&shell_arg),
-                None,
-            )
-            .is_ok()
-        {
-            return Ok(());
-        }
-        let op_wide = to_wide_null("open");
-        let target_wide = to_wide_null(&shell_arg);
-        let res = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op_wide.as_ptr(),
-                target_wide.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if (res as isize) > 32 {
-            return Ok(());
-        }
-        return Err(format!("Échec de l'activation Store/MSIX pour '{id}'"));
-    }
-
-    // 2. Exécutables bureau classiques / Squirrel
-    if !Path::new(executable).exists() {
-        return Err(format!("Exécutable introuvable : '{executable}'"));
-    }
-    if args.is_empty() && is_console_subsystem_exe(executable) {
-        return Err(format!(
-            "Exécutable console sans arguments ignoré : '{executable}' (évite une fenêtre terminal vide)"
-        ));
-    }
-
-    let working_dir = Path::new(executable)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty() && p.exists())
-        .map(|p| p.to_string_lossy().into_owned());
-
-    if is_elevated()
-        && spawn_deelevated_via_explorer_com(executable, args, working_dir.as_deref()).is_ok()
-    {
-        return Ok(());
-    }
-    if is_elevated()
-        && spawn_deelevated_via_shell(executable, args, working_dir.as_deref()).is_ok()
-    {
-        return Ok(());
-    }
-
-    // Repli propre via ShellExecuteW (sans DETACHED_PROCESS ni Stdio::null qui cassent Electron/Spotify)
-    let op_wide = to_wide_null("open");
-    let prog_wide = to_wide_null(executable);
-    let params_str = args
-        .iter()
-        .map(|a| quote_windows_arg(a))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let params_wide = if params_str.is_empty() {
-        None
-    } else {
-        Some(to_wide_null(&params_str))
-    };
-    let dir_wide = working_dir.as_deref().map(to_wide_null);
-
-    let res = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            op_wide.as_ptr(),
-            prog_wide.as_ptr(),
-            params_wide
-                .as_ref()
-                .map(|v| v.as_ptr())
-                .unwrap_or(std::ptr::null()),
-            dir_wide
-                .as_ref()
-                .map(|v| v.as_ptr())
-                .unwrap_or(std::ptr::null()),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (res as isize) > 32 {
-        return Ok(());
-    }
-
-    // Dernier repli standard
-    let mut cmd = Command::new(executable);
-    cmd.args(args);
-    if let Some(dir) = working_dir {
-        cmd.current_dir(dir);
-    }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Échec de la relance de '{executable}' : {e}"))
+    let single = [(
+        executable.to_string(),
+        args.to_vec(),
+        aumid.map(str::to_string),
+    )];
+    spawn_user_apps_batch(&single)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Err("Résultat de lancement manquant".to_string()))
 }
 
 #[cfg(not(windows))]

@@ -3,7 +3,143 @@
 //! Toutes les comparaisons sont insensibles à la casse et normalisent les noms de processus
 //! (nom de fichier sans chemin, sans suffixe `.exe`).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+
+fn gpu_driver_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| gpu_drivers::DENIED_GPU_DRIVER_PROCESSES.iter().copied().collect())
+}
+
+fn denied_system_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| DENIED_SYSTEM_PROCESSES.iter().copied().collect())
+}
+
+fn denied_launcher_anticheat_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        DENIED_LAUNCHER_AND_ANTICHEAT_PROCESSES
+            .iter()
+            .copied()
+            .collect()
+    })
+}
+
+fn denied_services_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| DENIED_SERVICES.iter().copied().collect())
+}
+
+fn os_auto_respawn_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| OS_AUTO_RESPAWN_HELPERS.iter().copied().collect())
+}
+
+fn non_relaunchable_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        NON_RELAUNCHABLE_CONSOLE_AND_HELPERS
+            .iter()
+            .copied()
+            .collect()
+    })
+}
+
+fn windows_internal_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| WINDOWS_INTERNAL_PROCESSES.iter().copied().collect())
+}
+
+fn windows_service_backed_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| WINDOWS_SERVICE_BACKED_PROCESSES.iter().copied().collect())
+}
+
+fn safe_to_kill_process_map() -> &'static HashMap<&'static str, &'static SafeToKillEntry> {
+    static MAP: OnceLock<HashMap<&'static str, &'static SafeToKillEntry>> = OnceLock::new();
+    MAP.get_or_init(|| SAFE_TO_KILL_PROCESSES.iter().map(|e| (e.name, e)).collect())
+}
+
+fn safe_to_kill_service_map() -> &'static HashMap<String, &'static SafeToKillService> {
+    static MAP: OnceLock<HashMap<String, &'static SafeToKillService>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        SAFE_TO_KILL_SERVICES
+            .iter()
+            .map(|s| (normalize_service_name(s.name), s))
+            .collect()
+    })
+}
+
+fn friendly_apps_map() -> &'static HashMap<&'static str, (&'static str, &'static str)> {
+    static MAP: OnceLock<HashMap<&'static str, (&'static str, &'static str)>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        FRIENDLY_APPS
+            .iter()
+            .map(|&(k, d, r)| (k, (d, r)))
+            .collect()
+    })
+}
+
+fn voice_overlay_music_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| VOICE_OVERLAY_AND_MUSIC_APPS.iter().copied().collect())
+}
+
+#[inline]
+fn process_basename(name: &str) -> &str {
+    let trimmed = name.trim();
+    trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed)
+}
+
+#[inline]
+fn strip_exe_suffix_ci(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
+#[inline]
+fn eq_normalized_process_name(raw: &str, normalized_target: &str) -> bool {
+    strip_exe_suffix_ci(process_basename(raw)).eq_ignore_ascii_case(normalized_target)
+}
+
+#[inline]
+fn compact_starts_with(norm: &str, prefix: &str, skip: fn(char) -> bool) -> bool {
+    let mut it = norm.chars().filter(|&c| !skip(c));
+    for p in prefix.chars() {
+        match it.next() {
+            Some(c) if c == p => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[inline]
+fn compact_eq(norm: &str, target: &str, skip: fn(char) -> bool) -> bool {
+    let mut it = norm.chars().filter(|&c| !skip(c));
+    for t in target.chars() {
+        match it.next() {
+            Some(c) if c == t => {}
+            _ => return false,
+        }
+    }
+    it.next().is_none()
+}
+
+#[inline]
+fn skip_self_separators(c: char) -> bool {
+    matches!(c, ' ' | '-' | '_' | '.')
+}
+
+#[inline]
+fn skip_riot_separators(c: char) -> bool {
+    matches!(c, ' ' | '-' | '_')
+}
 
 /// Module dédié aux processus de pilotes GPU (NVIDIA, AMD, Intel).
 pub mod gpu_drivers {
@@ -128,13 +264,7 @@ pub const DENIED_SERVICES: &[&str] = &[
 /// Normalise un nom de processus : supprime les espaces, extrait le nom de fichier
 /// après le dernier `\` ou `/`, passe en minuscules ASCII et retire le suffixe `.exe`.
 pub fn normalize_process_name(name: &str) -> String {
-    let trimmed = name.trim();
-    let base = trimmed
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(trimmed);
-    let lower = base.to_ascii_lowercase();
-    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+    strip_exe_suffix_ci(process_basename(name)).to_ascii_lowercase()
 }
 
 /// Normalise un nom de service : supprime les espaces et passe en minuscules ASCII.
@@ -180,27 +310,28 @@ pub fn current_exe_canonical_path() -> Option<&'static str> {
         .as_deref()
 }
 
-/// Détecte DFWOptimizer / DFWOptimiser (y compris variantes `-cli`, `-updater`, `-setup`,
-/// binaires renommés et anciens noms `gamemode-rs` / `gamemode-gui`).
-/// Ne bloque pas `DFWAudio.exe` / `dfw-audio.exe`.
-pub fn is_self_process(name: &str) -> bool {
-    let norm = normalize_process_name(name);
+fn is_self_process_normalized(norm: &str) -> bool {
     if norm.is_empty() {
         return false;
     }
-    let compact: String = norm
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '_' | '.'))
-        .collect();
-    if compact.starts_with("dfwoptimizer")
-        || compact.starts_with("dfwoptimiser")
-        || matches!(compact.as_str(), "gamemoders" | "gamemodegui")
+    if compact_starts_with(norm, "dfwoptimizer", skip_self_separators)
+        || compact_starts_with(norm, "dfwoptimiser", skip_self_separators)
+        || compact_eq(norm, "gamemoders", skip_self_separators)
+        || compact_eq(norm, "gamemodegui", skip_self_separators)
     {
         return true;
     }
     current_exe_normalized_name()
         .map(|cur| cur == norm)
         .unwrap_or(false)
+}
+
+/// Détecte DFWOptimizer / DFWOptimiser (y compris variantes `-cli`, `-updater`, `-setup`,
+/// binaires renommés et anciens noms `gamemode-rs` / `gamemode-gui`).
+/// Ne bloque pas `DFWAudio.exe` / `dfw-audio.exe`.
+pub fn is_self_process(name: &str) -> bool {
+    let norm = normalize_process_name(name);
+    is_self_process_normalized(&norm)
 }
 
 /// Indique si un chemin d'exécutable pointe vers DFWOptimizer lui-même.
@@ -221,31 +352,26 @@ pub fn denylist_reason_process(name: &str) -> Option<&'static str> {
     if normalized.is_empty() {
         return Some("nom de processus vide");
     }
-    if is_self_process(name) {
+    if is_self_process_normalized(&normalized) {
         return Some("DFWOptimizer lui-même (auto-protection)");
     }
-    if DENIED_SYSTEM_PROCESSES.contains(&normalized.as_str()) {
+    let key = normalized.as_str();
+    if denied_system_set().contains(key) {
         return Some("processus système Windows ou sécurité protégé");
     }
-    if gpu_drivers::DENIED_GPU_DRIVER_PROCESSES.contains(&normalized.as_str()) {
+    if gpu_driver_set().contains(key) {
         return Some("processus de pilote GPU protégé");
     }
-    if DENIED_LAUNCHER_AND_ANTICHEAT_PROCESSES.contains(&normalized.as_str()) {
+    if denied_launcher_anticheat_set().contains(key) {
         return Some("launcher ou anti-cheat protégé");
     }
-    let compact: String = normalized
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '_'))
-        .collect();
-    if matches!(
-        compact.as_str(),
-        "riotclient"
-            | "riotclientservices"
-            | "riotclientux"
-            | "riotclientuxrender"
-            | "riotclientelectron"
-            | "riotclientcrashhandler"
-    ) {
+    if compact_eq(key, "riotclient", skip_riot_separators)
+        || compact_eq(key, "riotclientservices", skip_riot_separators)
+        || compact_eq(key, "riotclientux", skip_riot_separators)
+        || compact_eq(key, "riotclientuxrender", skip_riot_separators)
+        || compact_eq(key, "riotclientelectron", skip_riot_separators)
+        || compact_eq(key, "riotclientcrashhandler", skip_riot_separators)
+    {
         return Some("launcher ou anti-cheat protégé");
     }
     None
@@ -262,7 +388,7 @@ pub fn denylist_reason_service(name: &str) -> Option<&'static str> {
     if normalized.is_empty() {
         return Some("nom de service vide");
     }
-    if DENIED_SERVICES.contains(&normalized.as_str()) {
+    if denied_services_set().contains(normalized.as_str()) {
         return Some("service essentiel Windows, sécurité ou anti-cheat protégé");
     }
     None
@@ -282,7 +408,7 @@ pub fn is_watched_process(name: &str, watch_list: &[String]) -> bool {
     }
     watch_list
         .iter()
-        .any(|watched| normalize_process_name(watched) == target)
+        .any(|watched| eq_normalized_process_name(watched, &target))
 }
 
 /// Indique si `name` est protégé par la whitelist utilisateur (`whitelist_processes`).
@@ -293,7 +419,7 @@ pub fn is_whitelisted_process(name: &str, whitelist: &[String]) -> bool {
     }
     whitelist
         .iter()
-        .any(|entry| normalize_process_name(entry) == target)
+        .any(|entry| eq_normalized_process_name(entry, &target))
 }
 
 /// Processus compagnons Windows relancés automatiquement par l'OS à la demande
@@ -308,7 +434,7 @@ pub const OS_AUTO_RESPAWN_HELPERS: &[&str] = &[
 /// Indique si le processus est un helper Windows relancé automatiquement par l'OS.
 pub fn is_os_auto_respawn_helper(name: &str) -> bool {
     let norm = normalize_process_name(name);
-    OS_AUTO_RESPAWN_HELPERS.contains(&norm.as_str())
+    os_auto_respawn_set().contains(norm.as_str())
 }
 
 /// Interpréteurs CLI, shells, helpers et lanceurs intermédiaires à ne JAMAIS relancer
@@ -398,7 +524,7 @@ pub const NON_RELAUNCHABLE_CONSOLE_AND_HELPERS: &[&str] = &[
 /// qui ne doit jamais être relancé automatiquement à la fermeture du jeu.
 pub fn is_non_relaunchable_console_or_helper(name: &str) -> bool {
     let norm = normalize_process_name(name);
-    NON_RELAUNCHABLE_CONSOLE_AND_HELPERS.contains(&norm.as_str())
+    non_relaunchable_set().contains(norm.as_str())
 }
 
 /// Processus internes Windows (shell, tâches système, terminaux) à ne pas classer
@@ -475,7 +601,7 @@ pub const WINDOWS_INTERNAL_PROCESSES: &[&str] = &[
 /// Indique si un nom normalisé correspond à un processus interne Windows.
 pub fn is_windows_internal_process(name: &str) -> bool {
     let norm = normalize_process_name(name);
-    WINDOWS_INTERNAL_PROCESSES.contains(&norm.as_str())
+    windows_internal_set().contains(norm.as_str())
 }
 
 /// Catalogue d'identification lisible : `(nom normalisé, nom affiché, rôle court)`.
@@ -652,7 +778,7 @@ pub const WINDOWS_SERVICE_BACKED_PROCESSES: &[&str] = &[
 /// Indique si l'exécutable appartient à un service Windows natif géré dans `Système → Services`.
 pub fn is_windows_service_backed_process(name: &str) -> bool {
     let norm = normalize_process_name(name);
-    WINDOWS_SERVICE_BACKED_PROCESSES.contains(&norm.as_str())
+    windows_service_backed_set().contains(norm.as_str())
 }
 
 /// Entrée de la préliste `STK` (Safe To Kill) pour les processus / apps tiers sûrs à fermer
@@ -806,7 +932,7 @@ pub const SAFE_TO_KILL_SERVICES: &[SafeToKillService] = &[
 /// Retourne les métadonnées `STK` d'un processus s'il est dans la préliste sûre.
 pub fn safe_to_kill_process_info(name: &str) -> Option<&'static SafeToKillEntry> {
     let norm = normalize_process_name(name);
-    SAFE_TO_KILL_PROCESSES.iter().find(|e| e.name == norm)
+    safe_to_kill_process_map().get(norm.as_str()).copied()
 }
 
 /// Indique si le processus figure dans la préliste `STK` (Safe To Kill).
@@ -817,9 +943,7 @@ pub fn is_safe_to_kill_process(name: &str) -> bool {
 /// Retourne les métadonnées `STK` d'un service s'il est dans la préliste sûre.
 pub fn safe_to_kill_service_info(name: &str) -> Option<&'static SafeToKillService> {
     let norm = normalize_service_name(name);
-    SAFE_TO_KILL_SERVICES
-        .iter()
-        .find(|s| normalize_service_name(s.name) == norm)
+    safe_to_kill_service_map().get(norm.as_str()).copied()
 }
 
 /// Indique si le service figure dans la préliste `STK` (Safe To Kill).
@@ -831,10 +955,12 @@ pub fn is_safe_to_kill_service(name: &str) -> bool {
 /// ou dans la préliste `STK`.
 pub fn friendly_app_info(name: &str) -> Option<(&'static str, &'static str)> {
     let norm = normalize_process_name(name);
-    if let Some((_, display, role)) = FRIENDLY_APPS.iter().find(|(key, _, _)| *key == norm) {
-        return Some((*display, *role));
+    if let Some(&info) = friendly_apps_map().get(norm.as_str()) {
+        return Some(info);
     }
-    safe_to_kill_process_info(name).map(|e| (e.display_name, e.role))
+    safe_to_kill_process_map()
+        .get(norm.as_str())
+        .map(|e| (e.display_name, e.role))
 }
 
 /// Indique si le processus figure dans les applications utilisateur connues comme arrêtables.
@@ -973,7 +1099,7 @@ pub fn is_in_game_companion_app(name: &str) -> bool {
     if norm.is_empty() {
         return false;
     }
-    if VOICE_OVERLAY_AND_MUSIC_APPS.contains(&norm.as_str()) {
+    if voice_overlay_music_set().contains(norm.as_str()) {
         return true;
     }
     IN_GAME_COMPANION_SUBSTRINGS

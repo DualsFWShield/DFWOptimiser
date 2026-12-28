@@ -10,6 +10,10 @@ use crate::safety;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(windows)]
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 /// Zone mémoire Windows nettoyable.
@@ -547,8 +551,24 @@ mod win_impl {
     const SE_INCREASE_QUOTA_PRIVILEGE: &str = "SeIncreaseQuotaPrivilege";
     const SE_PROFILE_SINGLE_PROCESS_PRIVILEGE: &str = "SeProfileSingleProcessPrivilege";
 
+    static SE_DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
+    static SE_INCREASE_QUOTA_ENABLED: AtomicBool = AtomicBool::new(false);
+    static SE_PROFILE_SINGLE_PROCESS_ENABLED: AtomicBool = AtomicBool::new(false);
+
     type NtSetSystemInformationFn =
         unsafe extern "system" fn(i32, *mut c_void, u32) -> i32;
+
+    static NT_SET_SYSTEM_INFORMATION: OnceLock<Result<NtSetSystemInformationFn, String>> =
+        OnceLock::new();
+
+    fn cached_privilege_flag(privilege_name: &str) -> Option<&'static AtomicBool> {
+        match privilege_name {
+            SE_DEBUG_PRIVILEGE => Some(&SE_DEBUG_ENABLED),
+            SE_INCREASE_QUOTA_PRIVILEGE => Some(&SE_INCREASE_QUOTA_ENABLED),
+            SE_PROFILE_SINGLE_PROCESS_PRIVILEGE => Some(&SE_PROFILE_SINGLE_PROCESS_ENABLED),
+            _ => None,
+        }
+    }
 
     #[repr(C)]
     struct SystemFileCacheInformation {
@@ -572,9 +592,17 @@ mod win_impl {
 
     /// Active un privilège Windows dans le jeton du processus courant.
     /// Vérifie explicitement `ERROR_NOT_ALL_ASSIGNED` (1300) comme requis par Win32.
+    /// Met en cache les privilèges déjà activés avec succès pour éviter les appels répétés.
     pub fn enable_privilege(privilege_name: &str) -> Result<(), String> {
+        let cached_flag = cached_privilege_flag(privilege_name);
+        if let Some(flag) = cached_flag {
+            if flag.load(Ordering::Acquire) {
+                return Ok(());
+            }
+        }
+
         let wide_name = win_utils::to_wide_null(privilege_name);
-        unsafe {
+        let res = unsafe {
             let mut token: HANDLE = null_mut();
             if OpenProcessToken(
                 GetCurrentProcess(),
@@ -588,7 +616,7 @@ mod win_impl {
                 ));
             }
 
-            let res = (|| -> Result<(), String> {
+            let inner = (|| -> Result<(), String> {
                 let mut luid = LUID {
                     LowPart: 0,
                     HighPart: 0,
@@ -621,26 +649,40 @@ mod win_impl {
             })();
 
             CloseHandle(token);
-            res
+            inner
+        };
+
+        if res.is_ok() {
+            if let Some(flag) = cached_flag {
+                flag.store(true, Ordering::Release);
+            }
         }
+        res
     }
 
     fn load_nt_set_system_information() -> Result<NtSetSystemInformationFn, String> {
-        let ntdll_name = win_utils::to_wide_null("ntdll.dll");
-        unsafe {
-            let module = GetModuleHandleW(ntdll_name.as_ptr());
-            if module.is_null() {
-                return Err("Module ntdll.dll introuvable".to_string());
-            }
-            let proc = GetProcAddress(module, b"NtSetSystemInformation\0".as_ptr());
-            let Some(addr) = proc else {
-                return Err("Fonction NtSetSystemInformation introuvable dans ntdll.dll".to_string());
-            };
-            Ok(std::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
-                NtSetSystemInformationFn,
-            >(addr))
-        }
+        NT_SET_SYSTEM_INFORMATION
+            .get_or_init(|| {
+                let ntdll_name = win_utils::to_wide_null("ntdll.dll");
+                unsafe {
+                    let module = GetModuleHandleW(ntdll_name.as_ptr());
+                    if module.is_null() {
+                        return Err("Module ntdll.dll introuvable".to_string());
+                    }
+                    let proc = GetProcAddress(module, b"NtSetSystemInformation\0".as_ptr());
+                    let Some(addr) = proc else {
+                        return Err(
+                            "Fonction NtSetSystemInformation introuvable dans ntdll.dll"
+                                .to_string(),
+                        );
+                    };
+                    Ok(std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        NtSetSystemInformationFn,
+                    >(addr))
+                }
+            })
+            .clone()
     }
 
     fn call_memory_list_command(cmd: i32) -> Result<(), String> {
@@ -661,10 +703,68 @@ mod win_impl {
         }
     }
 
+    fn trim_working_sets_parallel(pids: &[u32], ignore_benign_errors: bool) -> usize {
+        if pids.is_empty() {
+            return 0;
+        }
+        let trim_one = |pid: u32| -> bool {
+            unsafe {
+                let handle = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+                    0,
+                    pid,
+                );
+                if handle.is_null() {
+                    return false;
+                }
+                let ok = K32EmptyWorkingSet(handle);
+                if ok == 0 && !ignore_benign_errors {
+                    let err = GetLastError();
+                    if err != ERROR_ACCESS_DENIED && err != ERROR_INVALID_PARAMETER {
+                        // On continue silencieusement pour ne pas bloquer le reste
+                    }
+                }
+                CloseHandle(handle);
+                ok != 0
+            }
+        };
+
+        if pids.len() <= 4 {
+            let mut trimmed = 0usize;
+            for &pid in pids {
+                if trim_one(pid) {
+                    trimmed += 1;
+                }
+            }
+            return trimmed;
+        }
+
+        let worker_count = pids.len().min(6);
+        let next_idx = AtomicUsize::new(0);
+        let trimmed_count = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                let next_idx = &next_idx;
+                let trimmed_count = &trimmed_count;
+                s.spawn(move || loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= pids.len() {
+                        break;
+                    }
+                    if trim_one(pids[idx]) {
+                        trimmed_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        trimmed_count.load(Ordering::Relaxed)
+    }
+
     fn clean_working_set(
         exclusions: &HashSet<String>,
         game_active: bool,
         protect_games_and_whitelist: bool,
+        pre_enumerated: Option<&[detect::RunningProcess]>,
     ) -> Result<Option<String>, String> {
         let use_per_process = !exclusions.is_empty() || (game_active && protect_games_and_whitelist);
         if !use_per_process {
@@ -675,11 +775,18 @@ mod win_impl {
         // Best-effort SeDebugPrivilege pour toucher plus de processus user-space
         let _ = enable_privilege(SE_DEBUG_PRIVILEGE);
         let self_pid = unsafe { GetCurrentProcessId() };
-        let processes = detect::enumerate_processes()?;
-        let self_tree = detect::collect_descendant_pids(&processes, &[self_pid]);
+        let owned_processes;
+        let processes = match pre_enumerated {
+            Some(slice) => slice,
+            None => {
+                owned_processes = detect::enumerate_processes()?;
+                owned_processes.as_slice()
+            }
+        };
+        let self_tree = detect::collect_descendant_pids(processes, &[self_pid]);
         // Protection passive anti-cheat (0 OpenProcess) : descendants des launchers + fenêtre premier plan
         let launcher_descendants = if game_active && protect_games_and_whitelist {
-            detect::collect_launcher_descendant_pids(&processes)
+            detect::collect_launcher_descendant_pids(processes)
         } else {
             HashSet::new()
         };
@@ -687,13 +794,13 @@ mod win_impl {
         let mut protected_wl_pids = HashSet::new();
         if protect_games_and_whitelist {
             let mut wl_roots: Vec<u32> = Vec::new();
-            for p in &processes {
+            for p in processes {
                 let n = safety::normalize_process_name(&p.name);
                 if exclusions.contains(&n) {
                     wl_roots.push(p.pid);
                 }
             }
-            protected_wl_pids = detect::collect_descendant_pids(&processes, &wl_roots);
+            protected_wl_pids = detect::collect_descendant_pids(processes, &wl_roots);
             for pid in wl_roots {
                 protected_wl_pids.insert(pid);
             }
@@ -703,8 +810,8 @@ mod win_impl {
         } else {
             None
         };
-        let mut trimmed_count: usize = 0;
 
+        let mut candidate_pids = Vec::with_capacity(processes.len());
         for proc_info in processes {
             if proc_info.pid <= 4
                 || proc_info.pid == self_pid
@@ -729,28 +836,10 @@ mod win_impl {
             {
                 continue;
             }
-
-            unsafe {
-                let handle = OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
-                    0,
-                    proc_info.pid,
-                );
-                if handle.is_null() {
-                    continue;
-                }
-                let ok = K32EmptyWorkingSet(handle);
-                if ok != 0 {
-                    trimmed_count += 1;
-                } else {
-                    let err = GetLastError();
-                    if err != ERROR_ACCESS_DENIED && err != ERROR_INVALID_PARAMETER {
-                        // On continue silencieusement pour ne pas bloquer le reste
-                    }
-                }
-                CloseHandle(handle);
-            }
+            candidate_pids.push(proc_info.pid);
         }
+
+        let trimmed_count = trim_working_sets_parallel(&candidate_pids, false);
 
         Ok(Some(format!(
             "{trimmed_count} processus nettoyé(s) (protections actives)"
@@ -830,45 +919,80 @@ mod win_impl {
         }
     }
 
+    fn flush_single_volume(root: &str) -> Result<(), String> {
+        let letter = root.trim_end_matches(['\\', ':']);
+        if letter.is_empty() {
+            return Err("Lettre de lecteur vide".to_string());
+        }
+        let volume_path = format!(r"\\.\{letter}:");
+        let wide_path = win_utils::to_wide_null(&volume_path);
+        unsafe {
+            let handle = CreateFileW(
+                wide_path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING,
+                null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                return Err(format!("{volume_path} (code {})", GetLastError()));
+            }
+            let res = if FlushFileBuffers(handle) != 0 {
+                Ok(())
+            } else {
+                Err(format!("{volume_path} flush code {}", GetLastError()))
+            };
+            CloseHandle(handle);
+            res
+        }
+    }
+
     fn clean_modified_file_cache() -> Result<Option<String>, String> {
         let drives = enumerate_fixed_drive_letters();
-        let mut flushed = 0usize;
-        let mut last_err = None;
+        let flushed = AtomicUsize::new(0);
+        let last_err: Mutex<Option<String>> = Mutex::new(None);
 
-        for root in &drives {
-            let letter = root.trim_end_matches(['\\', ':']);
-            if letter.is_empty() {
-                continue;
-            }
-            let volume_path = format!(r"\\.\{letter}:");
-            let wide_path = win_utils::to_wide_null(&volume_path);
-            unsafe {
-                let handle = CreateFileW(
-                    wide_path.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    null(),
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING,
-                    null_mut(),
-                );
-                if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-                    last_err = Some(format!("{volume_path} (code {})", GetLastError()));
-                    continue;
+        if drives.len() <= 1 {
+            for root in &drives {
+                match flush_single_volume(root) {
+                    Ok(()) => {
+                        flushed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        *last_err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                    }
                 }
-                if FlushFileBuffers(handle) != 0 {
-                    flushed += 1;
-                } else {
-                    last_err = Some(format!("{volume_path} flush code {}", GetLastError()));
-                }
-                CloseHandle(handle);
             }
+        } else {
+            std::thread::scope(|s| {
+                for root in &drives {
+                    let flushed = &flushed;
+                    let last_err = &last_err;
+                    s.spawn(move || match flush_single_volume(root) {
+                        Ok(()) => {
+                            flushed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            *last_err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                        }
+                    });
+                }
+            });
         }
 
-        if flushed > 0 || drives.is_empty() {
-            Ok(Some(format!("{flushed}/{} volume(s) fixe(s) vidé(s)", drives.len())))
+        let flushed_count = flushed.load(Ordering::Relaxed);
+        if flushed_count > 0 || drives.is_empty() {
+            Ok(Some(format!(
+                "{flushed_count}/{} volume(s) fixe(s) vidé(s)",
+                drives.len()
+            )))
         } else {
-            Err(last_err.unwrap_or_else(|| "Aucun volume fixe accessible".to_string()))
+            Err(last_err
+                .into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(|| "Aucun volume fixe accessible".to_string()))
         }
     }
 
@@ -949,7 +1073,7 @@ mod win_impl {
             .map(|p| p.pid)
             .collect();
         let protected_wl_tree = detect::collect_descendant_pids(&processes, &wl_roots);
-        let mut trimmed = 0usize;
+        let mut candidate_pids = Vec::new();
         for proc_info in processes {
             if proc_info.pid <= 4
                 || proc_info.pid == self_pid
@@ -970,34 +1094,25 @@ mod win_impl {
             {
                 continue;
             }
-            unsafe {
-                let handle = OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
-                    0,
-                    proc_info.pid,
-                );
-                if handle.is_null() {
-                    continue;
-                }
-                if K32EmptyWorkingSet(handle) != 0 {
-                    trimmed += 1;
-                }
-                CloseHandle(handle);
-            }
+            candidate_pids.push(proc_info.pid);
         }
-        Ok(trimmed)
+        Ok(trim_working_sets_parallel(&candidate_pids, true))
     }
 
-    pub fn clean_area(
+    pub fn clean_area_with_snapshot(
         area: MemoryArea,
         exclusions: &HashSet<String>,
         game_active: bool,
         protect_games_and_whitelist: bool,
+        pre_enumerated: Option<&[detect::RunningProcess]>,
     ) -> Result<Option<String>, String> {
         match area {
-            MemoryArea::WorkingSet => {
-                clean_working_set(exclusions, game_active, protect_games_and_whitelist)
-            }
+            MemoryArea::WorkingSet => clean_working_set(
+                exclusions,
+                game_active,
+                protect_games_and_whitelist,
+                pre_enumerated,
+            ),
             MemoryArea::SystemFileCache => clean_system_file_cache(),
             MemoryArea::ModifiedFileCache => clean_modified_file_cache(),
             MemoryArea::ModifiedPageList => {
@@ -1027,11 +1142,12 @@ mod stub_impl {
         Err("Optimisation VRAM disponible uniquement sous Windows".to_string())
     }
 
-    pub fn clean_area(
+    pub fn clean_area_with_snapshot(
         _area: MemoryArea,
         _exclusions: &HashSet<String>,
         _game_active: bool,
         _protect_games_and_whitelist: bool,
+        _pre_enumerated: Option<&[crate::detect::RunningProcess]>,
     ) -> Result<Option<String>, String> {
         Err("Nettoyage mémoire disponible uniquement sous Windows".to_string())
     }
@@ -1064,6 +1180,82 @@ pub fn in_game_standby_areas(base: &MemoryAreasConfig) -> MemoryAreasConfig {
 pub fn clean_memory_in_game_standby(config: &Config, reason: &str) -> MemoryCleanReport {
     let safe_areas = in_game_standby_areas(&config.memory_cleaner.areas);
     clean_memory(&safe_areas, config, true, reason)
+}
+
+/// Partitionne le pipeline de nettoyage en 4 phases ordonnées :
+/// - Phase A (parallèle) : `WorkingSet`, `SystemFileCache`, `ModifiedFileCache`
+/// - Phase B (séquentielle) : `ModifiedPageList`
+/// - Phase C (séquentielle) : `StandbyList` / `StandbyListLowPriority`
+/// - Phase D (parallèle) : `CombinedPageList`, `RegistryCache`
+fn partition_pipeline_phases(pipeline: &[MemoryArea]) -> [Vec<MemoryArea>; 4] {
+    let mut phases: [Vec<MemoryArea>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for &area in pipeline {
+        let phase_idx = match area {
+            MemoryArea::WorkingSet
+            | MemoryArea::SystemFileCache
+            | MemoryArea::ModifiedFileCache => 0,
+            MemoryArea::ModifiedPageList => 1,
+            MemoryArea::StandbyList | MemoryArea::StandbyListLowPriority => 2,
+            MemoryArea::CombinedPageList | MemoryArea::RegistryCache => 3,
+        };
+        phases[phase_idx].push(area);
+    }
+    phases
+}
+
+/// Réassemble les résultats dans l'ordre exact de `pipeline`.
+fn assemble_outcomes_in_order(
+    pipeline: &[MemoryArea],
+    mut collected: Vec<AreaCleanOutcome>,
+) -> Vec<AreaCleanOutcome> {
+    let mut ordered = Vec::with_capacity(pipeline.len());
+    for &area in pipeline {
+        if let Some(pos) = collected.iter().position(|o| o.area == area) {
+            ordered.push(collected.swap_remove(pos));
+        }
+    }
+    ordered
+}
+
+fn run_single_area_outcome(
+    area: MemoryArea,
+    exclusions: &HashSet<String>,
+    game_active: bool,
+    protect_games_and_whitelist: bool,
+    pre_enumerated: Option<&[crate::detect::RunningProcess]>,
+) -> AreaCleanOutcome {
+    let area_start = Instant::now();
+    #[cfg(windows)]
+    let res = win_impl::clean_area_with_snapshot(
+        area,
+        exclusions,
+        game_active,
+        protect_games_and_whitelist,
+        pre_enumerated,
+    );
+    #[cfg(not(windows))]
+    let res = stub_impl::clean_area_with_snapshot(
+        area,
+        exclusions,
+        game_active,
+        protect_games_and_whitelist,
+        pre_enumerated,
+    );
+    let duration_ms = area_start.elapsed().as_millis() as u64;
+    match res {
+        Ok(detail) => AreaCleanOutcome {
+            area,
+            duration_ms,
+            error: None,
+            detail,
+        },
+        Err(err) => AreaCleanOutcome {
+            area,
+            duration_ms,
+            error: Some(err),
+            detail: None,
+        },
+    }
 }
 
 /// Exécute le nettoyage mémoire sur les zones sélectionnées et retourne un rapport complet.
@@ -1100,47 +1292,65 @@ pub fn clean_memory(
     }
 
     let mut exclusions = build_working_set_exclusions(config);
-    if config.memory_cleaner.protect_games_and_whitelist {
-        if let Ok(procs) = crate::detect::enumerate_processes() {
-            let (_, game_wl) = crate::optimizer::active_game_whitelist(config, &procs);
+    let protect = config.memory_cleaner.protect_games_and_whitelist;
+    let needs_proc_enum = protect || pipeline.contains(&MemoryArea::WorkingSet);
+    let proc_snapshot = if needs_proc_enum {
+        crate::detect::enumerate_processes().ok()
+    } else {
+        None
+    };
+    if protect {
+        if let Some(ref procs) = proc_snapshot {
+            let (_, game_wl) = crate::optimizer::active_game_whitelist(config, procs);
             exclusions.extend(game_wl);
         }
     }
-    let mut outcomes = Vec::with_capacity(pipeline.len());
+    let pre_enum_slice = proc_snapshot.as_deref();
+    let phases = partition_pipeline_phases(&pipeline);
+    let mut collected = Vec::with_capacity(pipeline.len());
 
-    for area in pipeline {
-        let area_start = Instant::now();
-        #[cfg(windows)]
-        let res = win_impl::clean_area(
-            area,
-            &exclusions,
-            game_active,
-            config.memory_cleaner.protect_games_and_whitelist,
-        );
-        #[cfg(not(windows))]
-        let res = stub_impl::clean_area(
-            area,
-            &exclusions,
-            game_active,
-            config.memory_cleaner.protect_games_and_whitelist,
-        );
-        let duration_ms = area_start.elapsed().as_millis() as u64;
-        match res {
-            Ok(detail) => outcomes.push(AreaCleanOutcome {
-                area,
-                duration_ms,
-                error: None,
-                detail,
-            }),
-            Err(err) => outcomes.push(AreaCleanOutcome {
-                area,
-                duration_ms,
-                error: Some(err),
-                detail: None,
-            }),
+    for (phase_idx, phase_areas) in phases.iter().enumerate() {
+        if phase_areas.is_empty() {
+            continue;
+        }
+        let run_parallel = matches!(phase_idx, 0 | 3) && phase_areas.len() > 1;
+        if run_parallel {
+            let phase_results = std::thread::scope(|s| {
+                let handles: Vec<_> = phase_areas
+                    .iter()
+                    .map(|&area| {
+                        let exclusions = &exclusions;
+                        s.spawn(move || {
+                            run_single_area_outcome(
+                                area,
+                                exclusions,
+                                game_active,
+                                protect,
+                                pre_enum_slice,
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .collect::<Vec<_>>()
+            });
+            collected.extend(phase_results);
+        } else {
+            for &area in phase_areas {
+                collected.push(run_single_area_outcome(
+                    area,
+                    &exclusions,
+                    game_active,
+                    protect,
+                    pre_enum_slice,
+                ));
+            }
         }
     }
 
+    let outcomes = assemble_outcomes_in_order(&pipeline, collected);
     let after = metrics::read_memory_snapshot();
     MemoryCleanReport {
         reason: reason.to_string(),
@@ -1281,5 +1491,58 @@ mod tests {
         assert!(!safe_low.standby_list);
         assert!(safe_low.standby_list_low_priority);
         assert!(!safe_low.working_set);
+    }
+
+    #[test]
+    fn partitions_pipeline_into_ordered_phases() {
+        let all = MemoryAreasConfig::default();
+        let pipeline = all.enabled_in_pipeline_order();
+        let phases = partition_pipeline_phases(&pipeline);
+        assert_eq!(
+            phases[0],
+            vec![
+                MemoryArea::WorkingSet,
+                MemoryArea::SystemFileCache,
+                MemoryArea::ModifiedFileCache,
+            ]
+        );
+        assert_eq!(phases[1], vec![MemoryArea::ModifiedPageList]);
+        assert_eq!(phases[2], vec![MemoryArea::StandbyList]);
+        assert_eq!(
+            phases[3],
+            vec![MemoryArea::CombinedPageList, MemoryArea::RegistryCache]
+        );
+
+        let mut low = MemoryAreasConfig::default();
+        low.set_enabled(MemoryArea::StandbyListLowPriority, true);
+        let low_phases = partition_pipeline_phases(&low.enabled_in_pipeline_order());
+        assert_eq!(low_phases[2], vec![MemoryArea::StandbyListLowPriority]);
+    }
+
+    #[test]
+    fn assembles_outcomes_in_exact_pipeline_order() {
+        let pipeline = MemoryAreasConfig::default().enabled_in_pipeline_order();
+        let mut out_of_order: Vec<AreaCleanOutcome> = pipeline
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(i, &area)| AreaCleanOutcome {
+                area,
+                duration_ms: i as u64,
+                error: None,
+                detail: Some(area.cli_key().to_string()),
+            })
+            .collect();
+        // Also swap first two elements to make ordering non-trivial
+        if out_of_order.len() >= 2 {
+            out_of_order.swap(0, 1);
+        }
+
+        let ordered = assemble_outcomes_in_order(&pipeline, out_of_order);
+        let ordered_areas: Vec<MemoryArea> = ordered.iter().map(|o| o.area).collect();
+        assert_eq!(ordered_areas, pipeline);
+        for outcome in &ordered {
+            assert_eq!(outcome.detail.as_deref(), Some(outcome.area.cli_key()));
+        }
     }
 }

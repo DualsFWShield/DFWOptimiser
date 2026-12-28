@@ -4,7 +4,47 @@
 
 use crate::safety;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+fn known_game_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| KNOWN_GAME_PROCESSES.iter().copied().collect())
+}
+
+fn game_launcher_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| GAME_LAUNCHER_PROCESSES.iter().copied().collect())
+}
+
+fn launcher_parent_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| LAUNCHER_PARENT_PROCESSES.iter().copied().collect())
+}
+
+fn non_game_fullscreen_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| NON_GAME_FULLSCREEN_PROCESSES.iter().copied().collect())
+}
+
+fn non_game_steam_app_id_set() -> &'static HashSet<u32> {
+    static SET: OnceLock<HashSet<u32>> = OnceLock::new();
+    SET.get_or_init(|| NON_GAME_STEAM_APP_IDS.iter().copied().collect())
+}
+
+#[inline]
+fn compact_starts_with_no_alloc(norm: &str, prefix: &str) -> bool {
+    let mut it = norm
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_' | '.'));
+    for p in prefix.chars() {
+        match it.next() {
+            Some(c) if c == p => {}
+            _ => return false,
+        }
+    }
+    true
+}
 
 /// Principaux jeux PC (hors Steam et Steam) détectés automatiquement en mode passif.
 /// Noms normalisés en minuscules, sans `.exe`.
@@ -400,7 +440,7 @@ pub fn enumerate_processes() -> Result<Vec<RunningProcess>, String> {
 
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut processes = Vec::new();
+        let mut processes = Vec::with_capacity(256);
 
         if Process32FirstW(snapshot, &mut entry) != 0 {
             loop {
@@ -451,7 +491,7 @@ pub fn read_steam_running_app_id() -> Option<u32> {
         )
     };
 
-    if status == ERROR_SUCCESS && data != 0 && !NON_GAME_STEAM_APP_IDS.contains(&data) {
+    if status == ERROR_SUCCESS && data != 0 && !non_game_steam_app_id_set().contains(&data) {
         Some(data)
     } else {
         None
@@ -466,22 +506,20 @@ pub fn read_steam_running_app_id() -> Option<u32> {
 /// Indique si le processus est un launcher, un client compagnon, un overlay ou un outil
 /// non-jeu qui ne doit jamais être détecté comme jeu.
 pub fn is_game_launcher_or_non_game(name: &str) -> bool {
-    if is_known_game_process(name) {
+    let norm = safety::normalize_process_name(name);
+    if norm.is_empty() {
+        return true;
+    }
+    if known_game_set().contains(norm.as_str()) || LEAGUE_LAUNCHER_GAME_PROCESSES.contains(&norm.as_str()) {
         return false;
     }
-    let norm = safety::normalize_process_name(name);
-    if norm.is_empty()
-        || GAME_LAUNCHER_PROCESSES.contains(&norm.as_str())
-        || NON_GAME_FULLSCREEN_PROCESSES.contains(&norm.as_str())
+    if game_launcher_set().contains(norm.as_str())
+        || non_game_fullscreen_set().contains(norm.as_str())
         || safety::is_windows_internal_process(name)
         || safety::is_process_denied(name)
     {
         return true;
     }
-    let compact: String = norm
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '_' | '.'))
-        .collect();
     const PREFIXES: &[&str] = &[
         "riotclient",
         "leagueclient",
@@ -498,7 +536,7 @@ pub fn is_game_launcher_or_non_game(name: &str) -> bool {
     ];
     if PREFIXES
         .iter()
-        .any(|p| norm.starts_with(p) || compact.starts_with(p))
+        .any(|p| norm.starts_with(p) || compact_starts_with_no_alloc(&norm, p))
     {
         return true;
     }
@@ -526,10 +564,17 @@ pub fn find_watched_process(
     if watch_processes.is_empty() {
         return None;
     }
+    let watched_norm: HashSet<String> = watch_processes
+        .iter()
+        .map(|w| safety::normalize_process_name(w))
+        .filter(|n| !n.is_empty())
+        .collect();
+    if watched_norm.is_empty() {
+        return None;
+    }
     processes.iter().find_map(|p| {
-        if safety::is_watched_process(&p.name, watch_processes)
-            && !is_game_launcher_or_non_game(&p.name)
-        {
+        let norm = safety::normalize_process_name(&p.name);
+        if watched_norm.contains(&norm) && !is_game_launcher_or_non_game(&p.name) {
             Some(p.name.clone())
         } else {
             None
@@ -542,16 +587,17 @@ pub fn find_watched_process(
 pub fn is_known_game_process(name: &str) -> bool {
     let norm = safety::normalize_process_name(name);
     !norm.is_empty()
-        && (KNOWN_GAME_PROCESSES.contains(&norm.as_str()) || is_league_launcher_game(name))
+        && (known_game_set().contains(norm.as_str()) || LEAGUE_LAUNCHER_GAME_PROCESSES.contains(&norm.as_str()))
 }
 
 /// Recherche le premier jeu PC connu actif dans un snapshot.
 /// Priorité au vrai processus de jeu ; à défaut, le launcher League of Legends est
 /// retourné sous son nom canonique `League of Legends.exe`.
 pub fn find_known_game_process(processes: &[RunningProcess]) -> Option<String> {
+    let known = known_game_set();
     let real_game = processes.iter().find_map(|p| {
         let norm = safety::normalize_process_name(&p.name);
-        if !norm.is_empty() && KNOWN_GAME_PROCESSES.contains(&norm.as_str()) {
+        if !norm.is_empty() && known.contains(norm.as_str()) {
             Some(p.name.clone())
         } else {
             None
@@ -570,8 +616,9 @@ pub fn find_known_game_process(processes: &[RunningProcess]) -> Option<String> {
 
 /// PIDs possédant au moins une fenêtre principale visible, non-cloaked et de taille réelle
 /// (`EnumWindows` + `DwmGetWindowAttribute`, 0 `OpenProcess`).
+/// Vérifie `GetWindowThreadProcessId` contre `filter` AVANT les appels coûteux DWM/Rect.
 #[cfg(windows)]
-fn visible_window_pids() -> HashSet<u32> {
+fn visible_window_pids_filtered(filter: &HashSet<u32>) -> HashSet<u32> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -580,12 +627,22 @@ fn visible_window_pids() -> HashSet<u32> {
         IsWindowVisible, GW_OWNER,
     };
 
-    struct Ctx {
+    if filter.is_empty() {
+        return HashSet::new();
+    }
+
+    struct Ctx<'a> {
+        filter: &'a HashSet<u32>,
         pids: HashSet<u32>,
     }
 
     unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam as *mut Ctx);
+        let ctx = &mut *(lparam as *mut Ctx<'_>);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || !ctx.filter.contains(&pid) {
+            return 1;
+        }
         if IsWindowVisible(hwnd) == 0 {
             return 1;
         }
@@ -614,28 +671,22 @@ fn visible_window_pids() -> HashSet<u32> {
         if (rect.right - rect.left) <= 160 || (rect.bottom - rect.top) <= 120 {
             return 1;
         }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid != 0 {
-            ctx.pids.insert(pid);
-        }
+        ctx.pids.insert(pid);
         1
     }
 
     let mut ctx = Ctx {
+        filter,
         pids: HashSet::new(),
     };
     unsafe {
-        EnumWindows(
-            Some(callback),
-            (&mut ctx as *mut Ctx) as LPARAM,
-        );
+        EnumWindows(Some(callback), (&mut ctx as *mut Ctx<'_>) as LPARAM);
     }
     ctx.pids
 }
 
 #[cfg(not(windows))]
-fn visible_window_pids() -> HashSet<u32> {
+fn visible_window_pids_filtered(_filter: &HashSet<u32>) -> HashSet<u32> {
     HashSet::new()
 }
 
@@ -707,11 +758,12 @@ pub fn find_launcher_game_process_with_visible(
     processes: &[RunningProcess],
     visible: &HashSet<u32>,
 ) -> Option<String> {
+    let launcher_parents = launcher_parent_set();
     let root_pids: Vec<u32> = processes
         .iter()
         .filter(|p| {
             let norm = safety::normalize_process_name(&p.name);
-            LAUNCHER_PARENT_PROCESSES.contains(&norm.as_str())
+            launcher_parents.contains(norm.as_str())
         })
         .map(|p| p.pid)
         .collect();
@@ -738,18 +790,52 @@ pub fn find_launcher_game_process_with_visible(
 /// (Steam, Riot Client, Epic, Battle.net, EA, Ubisoft, Xbox…) possédant une fenêtre visible.
 /// Aucun catalogue de jeux n'est nécessaire et aucun `OpenProcess` n'est appelé.
 pub fn find_launcher_game_process(processes: &[RunningProcess]) -> Option<String> {
-    let visible = visible_window_pids();
-    find_launcher_game_process_with_visible(processes, &visible)
+    let launcher_parents = launcher_parent_set();
+    let root_pids: Vec<u32> = processes
+        .iter()
+        .filter(|p| {
+            let norm = safety::normalize_process_name(&p.name);
+            launcher_parents.contains(norm.as_str())
+        })
+        .map(|p| p.pid)
+        .collect();
+    if root_pids.is_empty() {
+        return None;
+    }
+
+    let descendants = collect_descendant_pids(processes, &root_pids);
+    let candidates: Vec<&RunningProcess> = processes
+        .iter()
+        .filter(|child| {
+            if !descendants.contains(&child.pid) {
+                return false;
+            }
+            let norm = safety::normalize_process_name(&child.name);
+            !is_game_launcher_or_non_game(&child.name)
+                && !LAUNCHER_HELPER_MARKERS.iter().any(|m| norm.contains(m))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let candidate_pids: HashSet<u32> = candidates.iter().map(|p| p.pid).collect();
+    let visible = visible_window_pids_filtered(&candidate_pids);
+    candidates
+        .into_iter()
+        .find(|child| visible.contains(&child.pid))
+        .map(|child| canonical_game_name(&child.name))
 }
 
 /// Collecte passivement (via `parent_pid`, sans `OpenProcess`) tous les PIDs descendants
 /// d'un launcher de jeux connu afin de ne jamais les toucher avec `EmptyWorkingSet`.
 pub fn collect_launcher_descendant_pids(processes: &[RunningProcess]) -> HashSet<u32> {
+    let launcher_parents = launcher_parent_set();
     let root_pids: Vec<u32> = processes
         .iter()
         .filter(|p| {
             let norm = safety::normalize_process_name(&p.name);
-            LAUNCHER_PARENT_PROCESSES.contains(&norm.as_str())
+            launcher_parents.contains(norm.as_str())
         })
         .map(|p| p.pid)
         .collect();

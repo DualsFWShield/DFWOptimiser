@@ -167,6 +167,7 @@ pub enum WorkerCommand {
     ToggleNetworkMtu,
     ToggleNetworkRelay,
     ReloadConfig,
+    PollDetectionNow,
     Shutdown,
 }
 
@@ -191,10 +192,37 @@ pub struct DiskEntryView {
     pub bytes: u64,
 }
 
+#[derive(Clone)]
+struct CachedDiskMeta {
+    category: String,
+    category_order: u16,
+    desc: disk_cleaner::EntryDescription,
+}
+
 #[derive(Default)]
 struct DiskRuntimeCache {
     entries: Vec<CleanerEntry>,
+    meta: Vec<CachedDiskMeta>,
     scans: HashMap<String, ScanResult>,
+}
+
+impl DiskRuntimeCache {
+    fn set_entries(&mut self, entries: Vec<CleanerEntry>) {
+        self.meta = entries
+            .iter()
+            .map(|entry| {
+                let (category, category_order) = disk_cleaner::resolve_category(entry);
+                let desc = disk_cleaner::describe_entry(entry);
+                CachedDiskMeta {
+                    category,
+                    category_order,
+                    desc,
+                }
+            })
+            .collect();
+        self.entries = entries;
+        self.scans.clear();
+    }
 }
 
 /// État courant de la recherche / du téléchargement de mise à jour.
@@ -234,6 +262,10 @@ pub struct UiSnapshot {
     pub last_counts: ActionCounts,
     pub last_power_plan: Option<String>,
     pub config: Config,
+    pub config_rev: u64,
+    pub apps_rev: u64,
+    pub services_rev: u64,
+    pub games_rev: u64,
     pub blocked_warnings: Vec<String>,
     pub analyzed_apps: Arc<Vec<AnalyzedApp>>,
     pub auto_config_plan: Option<Arc<crate::auto_config::AutoConfigurePlan>>,
@@ -287,6 +319,10 @@ impl UiSnapshot {
             last_counts: ActionCounts::default(),
             last_power_plan: None,
             config,
+            config_rev: 0,
+            apps_rev: 0,
+            services_rev: 0,
+            games_rev: 0,
             blocked_warnings: Vec::new(),
             analyzed_apps: Arc::new(Vec::new()),
             auto_config_plan: None,
@@ -1441,6 +1477,7 @@ fn run_memory_clean(
     reason: &str,
     manual: bool,
     stats_path: &Path,
+    live_sampler: &mut metrics::LiveMetricsSampler,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &(dyn Fn() + Send + 'static),
 ) {
@@ -1460,7 +1497,7 @@ fn run_memory_clean(
     let report = memory_cleaner::clean_memory(&cfg.memory_cleaner.areas, cfg, game_active, reason);
     let summary_line = report.format_compact_summary();
     let freed_mb = report.physical_freed_mb().max(0) as u64;
-    let after_metrics = metrics::capture_metrics();
+    let after_metrics = live_sampler.sample_live();
     let all_failed =
         !report.outcomes.is_empty() && report.failed_count() == report.outcomes.len();
     let notif_body = if all_failed {
@@ -1504,13 +1541,14 @@ fn run_in_game_standby_clean(
     cfg: &Config,
     reason: &str,
     stats_path: &Path,
+    live_sampler: &mut metrics::LiveMetricsSampler,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &(dyn Fn() + Send + 'static),
 ) {
     let report = memory_cleaner::clean_memory_in_game_standby(cfg, reason);
     let summary_line = report.format_compact_summary();
     let freed_mb = report.physical_freed_mb().max(0) as u64;
-    let after_metrics = metrics::capture_metrics();
+    let after_metrics = live_sampler.sample_live();
     let send_notif = cfg.memory_cleaner.show_notifications;
 
     update_and_notify(shared, notify, |s| {
@@ -1560,6 +1598,7 @@ fn run_activation_with(
     close_apps: bool,
     manual: bool,
     stats_path: &Path,
+    live_sampler: &mut metrics::LiveMetricsSampler,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &(dyn Fn() + Send + 'static),
 ) -> (u64, usize, usize) {
@@ -1573,7 +1612,7 @@ fn run_activation_with(
     } else {
         "DFWOptimizer — Optimisé"
     };
-    let before = metrics::capture_metrics();
+    let before = live_sampler.sample_live();
     update_and_notify(shared, notify, |s| {
         s.optimize_in_progress = true;
         s.metrics = before.clone();
@@ -1595,7 +1634,7 @@ fn run_activation_with(
 
     match optimizer::apply_optimization_with_options(cfg, state_path, reason, false, close_apps) {
         Ok(summary) => {
-            let after = metrics::capture_metrics();
+            let after = live_sampler.sample_live();
             let line = metrics::format_compact_delta(
                 &before,
                 &after,
@@ -1709,6 +1748,7 @@ fn run_game_mode(
     net_runtime: &Arc<Mutex<NetworkRuntime>>,
     reason: &str,
     auto_trigger: bool,
+    live_sampler: &mut metrics::LiveMetricsSampler,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &Arc<dyn Fn() + Send + Sync + 'static>,
 ) -> ActiveSessionMeta {
@@ -1739,6 +1779,7 @@ fn run_game_mode(
         true,
         !auto_trigger,
         stats_path,
+        live_sampler,
         shared,
         notify.as_ref(),
     );
@@ -1799,6 +1840,7 @@ fn run_optimize_system(
     state_path: &Path,
     stats_path: &Path,
     net_runtime: &Arc<Mutex<NetworkRuntime>>,
+    live_sampler: &mut metrics::LiveMetricsSampler,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &Arc<dyn Fn() + Send + Sync + 'static>,
 ) {
@@ -1812,6 +1854,7 @@ fn run_optimize_system(
         false,
         true,
         stats_path,
+        live_sampler,
         shared,
         notify.as_ref(),
     );
@@ -1837,6 +1880,7 @@ fn run_restore(
     history_path: &Path,
     session_meta: Option<ActiveSessionMeta>,
     cfg: &Config,
+    live_sampler: &mut metrics::LiveMetricsSampler,
     shared: &Arc<Mutex<UiSnapshot>>,
     notify: &(dyn Fn() + Send + 'static),
     label: &str,
@@ -1848,7 +1892,7 @@ fn run_restore(
         Ok(Some(report)) => {
             let summary = report.format_summary();
             let relaunched_names = report.relaunched_names.clone();
-            let after = metrics::capture_metrics();
+            let after = live_sampler.sample_live();
             let failures = report.failures.len();
             let failure_lines: Vec<String> = report
                 .failures
@@ -1982,9 +2026,15 @@ fn build_disk_views(
     let active_preset = cfg.disk_cleaner.active_preset(&cache.entries);
     let mut views = Vec::with_capacity(cache.entries.len());
     let mut total = 0u64;
-    for entry in &cache.entries {
-        let (category, category_order) = disk_cleaner::resolve_category(entry);
-        let desc = disk_cleaner::describe_entry(entry);
+    for (idx, entry) in cache.entries.iter().enumerate() {
+        let (category, category_order, desc) = match cache.meta.get(idx) {
+            Some(m) => (m.category.clone(), m.category_order, m.desc.clone()),
+            None => {
+                let (cat, order) = disk_cleaner::resolve_category(entry);
+                let d = disk_cleaner::describe_entry(entry);
+                (cat, order, d)
+            }
+        };
         let selected = cfg.disk_cleaner.is_selected(entry);
         let scan = cache.scans.get(&entry.name.to_ascii_lowercase());
         let (scanned, file_count, reg_count, bytes) = match scan {
@@ -2045,8 +2095,7 @@ fn spawn_disk_load(
             let db = disk_cleaner::load_installed_entries(&cfg.disk_cleaner, win_utils::is_elevated());
             let (views, total, active_preset) = {
                 let mut c = cache.lock().unwrap();
-                c.entries = db.entries;
-                c.scans.clear();
+                c.set_entries(db.entries);
                 build_disk_views(&c, &cfg)
             };
             let count = views.len();
@@ -2135,7 +2184,7 @@ fn spawn_disk_scan(
                         &cfg.disk_cleaner,
                         win_utils::is_elevated(),
                     );
-                    c.entries = db.entries;
+                    c.set_entries(db.entries);
                     let mut s = shared.lock().unwrap();
                     s.disk_loaded = true;
                     s.disk_source_summary = db.source_summary;
@@ -2173,28 +2222,40 @@ fn spawn_disk_scan(
                 notify();
                 return;
             }
-            let mut processed = 0usize;
-            for entry in entries {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                processed += 1;
-                {
-                    let mut s = shared.lock().unwrap();
-                    s.disk_status = format!(
-                        "Analyse ({processed}/{total_entries}) : {}",
-                        entry.name
-                    );
-                }
-                notify();
-
-                let result = disk_cleaner::analyze_entry(
-                    &entry,
-                    &cfg.disk_cleaner.global_exclusions,
-                    &cancel,
-                );
+            let last_notify = Mutex::new(Instant::now() - Duration::from_millis(100));
+            let shared_prog = Arc::clone(&shared);
+            let notify_prog = Arc::clone(&notify);
+            let results = disk_cleaner::analyze_entries_parallel(
+                &entries,
+                &cfg.disk_cleaner.global_exclusions,
+                &cancel,
+                |done, total, name| {
+                    let should_notify = {
+                        if let Ok(mut last) = last_notify.lock() {
+                            if done >= total || last.elapsed() >= Duration::from_millis(80) {
+                                *last = Instant::now();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if should_notify {
+                        if let Ok(mut s) = shared_prog.lock() {
+                            s.disk_status = format!("Analyse ({done}/{total}) : {name}");
+                        }
+                        notify_prog();
+                    }
+                },
+            );
+            let processed = results.len();
+            {
                 let mut c = cache.lock().unwrap();
-                c.scans.insert(entry.name.to_ascii_lowercase(), result);
+                for (name_lower, sr) in results {
+                    c.scans.insert(name_lower, sr);
+                }
             }
 
             let cancelled = cancel.load(Ordering::Relaxed);
@@ -2301,8 +2362,7 @@ fn spawn_disk_clean(
                 );
                 let (views, total, active_preset) = {
                     let mut c = cache.lock().unwrap();
-                    c.entries = db.entries;
-                    c.scans.clear();
+                    c.set_entries(db.entries);
                     build_disk_views(&c, &cfg)
                 };
                 let count = views.len();
@@ -2363,49 +2423,43 @@ fn spawn_disk_clean(
                 notify();
                 return;
             }
-            let mut freed_total = 0u64;
-            let mut files_total = 0usize;
-            let mut regs_total = 0usize;
-            let mut done = 0usize;
-
-            for (entry, existing_scan) in targets {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                done += 1;
-                {
-                    let mut s = shared.lock().unwrap();
-                    s.disk_status = format!("Nettoyage ({done}/{total_targets}) : {}", entry.name);
-                }
-                notify();
-
-                let scan = match existing_scan {
-                    Some(sr) => sr,
-                    None => disk_cleaner::analyze_entry(
-                        &entry,
-                        &cfg.disk_cleaner.global_exclusions,
-                        &cancel,
-                    ),
-                };
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                if scan.total_bytes == 0 && scan.item_count() == 0 {
-                    continue;
-                }
-                let outcome = disk_cleaner::clean_entry(
-                    &scan,
-                    &entry,
-                    &cfg.disk_cleaner.global_exclusions,
-                    &cfg.disk_cleaner.cookie_domains_to_keep,
-                    &cancel,
-                );
-                freed_total = freed_total.saturating_add(outcome.bytes_freed);
-                files_total += outcome.files_deleted;
-                regs_total += outcome.registry_deleted;
-
+            let last_notify = Mutex::new(Instant::now() - Duration::from_millis(100));
+            let shared_prog = Arc::clone(&shared);
+            let notify_prog = Arc::clone(&notify);
+            let (outcome, cleaned_names) = disk_cleaner::clean_entries_parallel(
+                &targets,
+                &cfg.disk_cleaner.global_exclusions,
+                &cfg.disk_cleaner.cookie_domains_to_keep,
+                &cancel,
+                |done, total, name| {
+                    let should_notify = {
+                        if let Ok(mut last) = last_notify.lock() {
+                            if done >= total || last.elapsed() >= Duration::from_millis(80) {
+                                *last = Instant::now();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if should_notify {
+                        if let Ok(mut s) = shared_prog.lock() {
+                            s.disk_status = format!("Nettoyage ({done}/{total}) : {name}");
+                        }
+                        notify_prog();
+                    }
+                },
+            );
+            let freed_total = outcome.bytes_freed;
+            let files_total = outcome.files_deleted;
+            let regs_total = outcome.registry_deleted;
+            {
                 let mut c = cache.lock().unwrap();
-                c.scans.remove(&entry.name.to_ascii_lowercase());
+                for name_lower in cleaned_names {
+                    c.scans.remove(&name_lower);
+                }
             }
 
             let cancelled = cancel.load(Ordering::Relaxed);
@@ -2764,8 +2818,9 @@ fn worker_loop(
     let mut last_analyzer_tick = Instant::now();
     let mut last_services_tick = Instant::now();
     let mut last_bg_poll = Instant::now();
+    let mut last_fg_detection_poll: Option<Instant> = None;
     let mut last_observed_game: Option<String> = None;
-    let mut analyzer = ProcessAnalyzer::new();
+    let mut analyzer = ProcessAnalyzer::new_lazy();
     let mut active_config = match initial_load {
         Ok((mut cfg, report)) => {
             if cfg.sanitize_detected_games()
@@ -2777,6 +2832,7 @@ fn worker_loop(
             let warnings = warnings_from_report(&report);
             update_and_notify(&shared, notify.as_ref(), |s| {
                 s.config = cfg.clone();
+                s.config_rev = s.config_rev.wrapping_add(1);
                 s.blocked_warnings = warnings.clone();
                 s.push_log(format!(
                     "Configuration chargée : {}",
@@ -2815,6 +2871,7 @@ fn worker_loop(
             &history_path,
             None,
             &active_config,
+            &mut live_sampler,
             &shared,
             notify.as_ref(),
             "Récupération",
@@ -2826,16 +2883,25 @@ fn worker_loop(
         });
         win_utils::trim_current_process_working_set();
     } else {
-        let initial_metrics = live_sampler.sample_live();
-        let initial_apps = analyzer.sample(&active_config);
-        let initial_services = Arc::new(optimizer::enumerate_windows_services());
+        let (initial_metrics, initial_apps, initial_services) = std::thread::scope(|scope| {
+            let h_apps = scope.spawn(|| analyzer.sample(&active_config));
+            let h_svcs = scope.spawn(|| Arc::new(optimizer::enumerate_windows_services()));
+            let initial_metrics = live_sampler.sample_live();
+            (
+                initial_metrics,
+                h_apps.join().unwrap_or_default(),
+                h_svcs.join().unwrap_or_else(|_| Arc::new(Vec::new())),
+            )
+        });
         last_live_tick = Instant::now();
         last_analyzer_tick = last_live_tick;
         last_services_tick = last_live_tick;
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.metrics = initial_metrics;
             s.analyzed_apps = Arc::new(initial_apps);
+            s.apps_rev = s.apps_rev.wrapping_add(1);
             s.live_services = initial_services;
+            s.services_rev = s.services_rev.wrapping_add(1);
             s.push_log("Surveillance passive et analyseur temps réel prêts.");
         });
     }
@@ -2879,16 +2945,167 @@ fn worker_loop(
                     if now_fg && !was_foreground {
                         was_foreground = true;
                         let live_metrics = live_sampler.sample_live();
-                        let live_apps = analyzer.sample(&active_config);
                         last_live_tick = Instant::now();
-                        last_analyzer_tick = last_live_tick;
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.metrics = live_metrics;
+                        });
+                        let need_services = {
+                            let s = shared.lock().unwrap();
+                            s.live_services.is_empty()
+                        };
+                        let live_apps = analyzer.sample(&active_config);
+                        let live_svcs = if need_services {
+                            last_services_tick = Instant::now();
+                            Some(Arc::new(optimizer::enumerate_windows_services()))
+                        } else {
+                            None
+                        };
+                        last_analyzer_tick = Instant::now();
+                        update_and_notify(&shared, notify.as_ref(), |s| {
                             s.analyzed_apps = Arc::new(live_apps);
+                            s.apps_rev = s.apps_rev.wrapping_add(1);
+                            if let Some(svcs) = live_svcs {
+                                s.live_services = svcs;
+                                s.services_rev = s.services_rev.wrapping_add(1);
+                            }
                         });
                     } else if !now_fg && was_foreground {
                         was_foreground = false;
                         live_sampler.reset_baselines();
+                    }
+                }
+                WorkerCommand::PollDetectionNow => {
+                    if !watching || manual_active {
+                        continue;
+                    }
+                    let rate_ok = last_fg_detection_poll
+                        .map(|t| t.elapsed() >= Duration::from_millis(300))
+                        .unwrap_or(true);
+                    if !rate_ok {
+                        continue;
+                    }
+                    last_fg_detection_poll = Some(Instant::now());
+                    let detection = detect::detect_game_with_options(
+                        &active_config.watch_processes,
+                        active_config.detect_known_games,
+                        active_config.detect_fullscreen_d3d,
+                    );
+                    let current_session_key = if detection.is_detected() {
+                        Some(detection.session_key())
+                    } else {
+                        None
+                    };
+                    let detected_label = if detection.is_detected() {
+                        detection.describe()
+                    } else {
+                        "Aucun jeu détecté".to_string()
+                    };
+                    let detected_process = detection
+                        .matched_process
+                        .clone()
+                        .or_else(|| detection.fullscreen_game.clone());
+                    let signal = if detection.is_detected() {
+                        Some(detection)
+                    } else {
+                        None
+                    };
+                    match debounce.update(signal, Instant::now()) {
+                        DebounceAction::None => {
+                            if debounce.is_active() {
+                                if let Some(ref key) = current_session_key {
+                                    if last_cleaned_game_key.as_deref() != Some(key.as_str()) {
+                                        last_cleaned_game_key = Some(key.clone());
+                                        if win_utils::is_elevated()
+                                            && active_config.memory_cleaner.clean_on_game_start
+                                            && active_config.memory_cleaner.areas.any_enabled()
+                                        {
+                                            run_memory_clean(
+                                                &active_config,
+                                                true,
+                                                &format!("lancement jeu : {detected_label}"),
+                                                false,
+                                                &stats_path,
+                                                &mut live_sampler,
+                                                &shared,
+                                                notify.as_ref(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        DebounceAction::Activate(sig) => {
+                            let reason = sig.describe();
+                            last_cleaned_game_key = Some(sig.session_key());
+                            if active_config.auto_optimize_on_game_start {
+                                active_session_meta = Some(run_game_mode(
+                                    &active_config,
+                                    &opts.state_path,
+                                    &stats_path,
+                                    &net_runtime,
+                                    &reason,
+                                    true,
+                                    &mut live_sampler,
+                                    &shared,
+                                    &notify,
+                                ));
+                                auto_session_active = true;
+                            } else {
+                                auto_session_active = false;
+                                update_and_notify(&shared, notify.as_ref(), |s| {
+                                    s.push_log(format!(
+                                        "Jeu détecté ({reason}) : mode jeu automatique désactivé dans Paramètres."
+                                    ));
+                                });
+                            }
+                        }
+                        DebounceAction::Deactivate(sig) => {
+                            last_cleaned_game_key = None;
+                            if auto_session_active {
+                                auto_session_active = false;
+                                if let Ok(mut rt) = net_runtime.lock() {
+                                    rt.stop_all();
+                                }
+                                update_and_notify(&shared, notify.as_ref(), |s| {
+                                    s.net_active = false;
+                                    s.push_log(format!(
+                                        "Jeu fermé ({}) : restauration automatique...",
+                                        sig.describe()
+                                    ));
+                                });
+                                run_restore(
+                                    &opts.state_path,
+                                    &history_path,
+                                    active_session_meta.take(),
+                                    &active_config,
+                                    &mut live_sampler,
+                                    &shared,
+                                    notify.as_ref(),
+                                    "Fin de session",
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    let next_debounce = debounce.state_label();
+                    let mut changed = false;
+                    {
+                        let mut s = shared.lock().unwrap();
+                        if s.detected_game != detected_label {
+                            s.detected_game = detected_label;
+                            changed = true;
+                        }
+                        if s.detected_game_process != detected_process {
+                            s.detected_game_process = detected_process;
+                            changed = true;
+                        }
+                        if s.debounce_state != next_debounce {
+                            s.debounce_state = next_debounce;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        notify();
                     }
                 }
                 WorkerCommand::Shutdown => {
@@ -2912,6 +3129,7 @@ fn worker_loop(
                             &history_path,
                             active_session_meta.take(),
                             &active_config,
+                            &mut live_sampler,
                             &shared,
                             notify.as_ref(),
                             "Fermeture",
@@ -3022,6 +3240,7 @@ fn worker_loop(
                         };
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.config = active_config.clone();
+                            s.config_rev = s.config_rev.wrapping_add(1);
                             s.disk_entries = Arc::new(views);
                             s.disk_version = s.disk_version.wrapping_add(1);
                             s.disk_active_preset = active_preset;
@@ -3053,6 +3272,7 @@ fn worker_loop(
                         let selected = views.iter().filter(|v| v.selected).count();
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.config = active_config.clone();
+                            s.config_rev = s.config_rev.wrapping_add(1);
                             s.disk_entries = Arc::new(views);
                             s.disk_version = s.disk_version.wrapping_add(1);
                             s.disk_active_preset = active_preset;
@@ -3080,6 +3300,7 @@ fn worker_loop(
                     };
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.config = active_config.clone();
+                        s.config_rev = s.config_rev.wrapping_add(1);
                         s.disk_entries = Arc::new(views);
                         s.disk_version = s.disk_version.wrapping_add(1);
                         s.disk_active_preset = active_preset;
@@ -3117,18 +3338,23 @@ fn worker_loop(
                         &net_runtime,
                         "mode jeu manuel (GUI)",
                         false,
+                        &mut live_sampler,
                         &shared,
                         &notify,
                     ));
                     manual_active = true;
                     auto_session_active = false;
-                    let refreshed = analyzer.sample(&active_config);
-                    let refreshed_svcs = Arc::new(optimizer::enumerate_windows_services());
-                    last_services_tick = Instant::now();
-                    update_and_notify(&shared, notify.as_ref(), |s| {
-                        s.analyzed_apps = Arc::new(refreshed);
-                        s.live_services = refreshed_svcs;
-                    });
+                    if ui_hwnd != 0 {
+                        let refreshed = analyzer.sample(&active_config);
+                        let refreshed_svcs = Arc::new(optimizer::enumerate_windows_services());
+                        last_services_tick = Instant::now();
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            s.analyzed_apps = Arc::new(refreshed);
+                            s.apps_rev = s.apps_rev.wrapping_add(1);
+                            s.live_services = refreshed_svcs;
+                            s.services_rev = s.services_rev.wrapping_add(1);
+                        });
+                    }
                 }
                 WorkerCommand::OptimizeAll => {
                     // Optimisation SANS fermer d'app : RAM, VRAM, CPU (services + alim.),
@@ -3138,6 +3364,7 @@ fn worker_loop(
                         &opts.state_path,
                         &stats_path,
                         &net_runtime,
+                        &mut live_sampler,
                         &shared,
                         &notify,
                     );
@@ -3149,13 +3376,17 @@ fn worker_loop(
                         Arc::clone(&disk_cache),
                         Arc::clone(&disk_cancel),
                     );
-                    let refreshed = analyzer.sample(&active_config);
-                    let refreshed_svcs = Arc::new(optimizer::enumerate_windows_services());
-                    last_services_tick = Instant::now();
-                    update_and_notify(&shared, notify.as_ref(), |s| {
-                        s.analyzed_apps = Arc::new(refreshed);
-                        s.live_services = refreshed_svcs;
-                    });
+                    if ui_hwnd != 0 {
+                        let refreshed = analyzer.sample(&active_config);
+                        let refreshed_svcs = Arc::new(optimizer::enumerate_windows_services());
+                        last_services_tick = Instant::now();
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            s.analyzed_apps = Arc::new(refreshed);
+                            s.apps_rev = s.apps_rev.wrapping_add(1);
+                            s.live_services = refreshed_svcs;
+                            s.services_rev = s.services_rev.wrapping_add(1);
+                        });
+                    }
                 }
                 WorkerCommand::RestoreNow => {
                     if let Ok(mut rt) = net_runtime.lock() {
@@ -3166,6 +3397,7 @@ fn worker_loop(
                         &history_path,
                         active_session_meta.take(),
                         &active_config,
+                        &mut live_sampler,
                         &shared,
                         notify.as_ref(),
                         "Restauration",
@@ -3177,19 +3409,32 @@ fn worker_loop(
                         active_config.start_delay_secs,
                         active_config.stop_grace_secs,
                     );
-                    let refreshed = analyzer.sample(&active_config);
-                    let refreshed_svcs = Arc::new(optimizer::enumerate_windows_services());
-                    last_services_tick = Instant::now();
-                    update_and_notify(&shared, notify.as_ref(), |s| {
-                        s.net_active = false;
-                        s.analyzed_apps = Arc::new(refreshed);
-                        s.live_services = refreshed_svcs;
-                        s.debounce_state = if watching {
-                            debounce.state_label()
-                        } else {
-                            "paused"
-                        };
-                    });
+                    if ui_hwnd != 0 {
+                        let refreshed = analyzer.sample(&active_config);
+                        let refreshed_svcs = Arc::new(optimizer::enumerate_windows_services());
+                        last_services_tick = Instant::now();
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            s.net_active = false;
+                            s.analyzed_apps = Arc::new(refreshed);
+                            s.apps_rev = s.apps_rev.wrapping_add(1);
+                            s.live_services = refreshed_svcs;
+                            s.services_rev = s.services_rev.wrapping_add(1);
+                            s.debounce_state = if watching {
+                                debounce.state_label()
+                            } else {
+                                "paused"
+                            };
+                        });
+                    } else {
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            s.net_active = false;
+                            s.debounce_state = if watching {
+                                debounce.state_label()
+                            } else {
+                                "paused"
+                            };
+                        });
+                    }
                 }
                 WorkerCommand::DismissPendingRestore => {
                     if !manual_active && !auto_session_active {
@@ -3222,6 +3467,7 @@ fn worker_loop(
                         &reason,
                         true,
                         &stats_path,
+                        &mut live_sampler,
                         &shared,
                         notify.as_ref(),
                     );
@@ -3299,7 +3545,9 @@ fn worker_loop(
                     last_services_tick = Instant::now();
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.analyzed_apps = Arc::new(apps);
+                        s.apps_rev = s.apps_rev.wrapping_add(1);
                         s.live_services = svcs_arc;
+                        s.services_rev = s.services_rev.wrapping_add(1);
                         s.auto_config_plan = Some(Arc::new(plan));
                     });
                 }
@@ -3342,9 +3590,12 @@ fn worker_loop(
                             .to_string();
                             update_and_notify(&shared, notify.as_ref(), |s| {
                                 s.config = active_config.clone();
+                                s.config_rev = s.config_rev.wrapping_add(1);
                                 s.blocked_warnings = warnings;
                                 s.analyzed_apps = Arc::new(apps);
+                                s.apps_rev = s.apps_rev.wrapping_add(1);
                                 s.live_services = svcs_arc;
+                                s.services_rev = s.services_rev.wrapping_add(1);
                                 s.auto_config_plan = Some(Arc::new(plan));
                                 s.last_auto_config_summary = Some(summary);
                                 s.push_log(format!("[OPTI] {msg}"));
@@ -3365,6 +3616,8 @@ fn worker_loop(
                     }
                 }
                 WorkerCommand::ReleaseUiMemory => {
+                    analyzer.release_resources();
+                    live_sampler.release_resources();
                     let released_disk = {
                         let s = shared.lock().unwrap();
                         !s.disk_busy
@@ -3373,12 +3626,16 @@ fn worker_loop(
                         let mut c = disk_cache.lock().unwrap();
                         c.entries.clear();
                         c.entries.shrink_to_fit();
+                        c.meta.clear();
+                        c.meta.shrink_to_fit();
                         c.scans.clear();
                         c.scans.shrink_to_fit();
                     }
                     update_and_notify(&shared, notify.as_ref(), |s| {
                         s.analyzed_apps = Arc::new(Vec::new());
+                        s.apps_rev = s.apps_rev.wrapping_add(1);
                         s.live_services = Arc::new(Vec::new());
+                        s.services_rev = s.services_rev.wrapping_add(1);
                         s.auto_config_plan = None;
                         if released_disk {
                             s.disk_entries = Arc::new(Vec::new());
@@ -3455,8 +3712,10 @@ fn worker_loop(
                                 let label = src.display().to_string();
                                 update_and_notify(&shared, notify.as_ref(), |s| {
                                     s.config = active_config.clone();
+                                    s.config_rev = s.config_rev.wrapping_add(1);
                                     s.blocked_warnings = warnings.clone();
                                     s.analyzed_apps = Arc::new(refreshed);
+                                    s.apps_rev = s.apps_rev.wrapping_add(1);
                                     s.push_log(format!("[CONFIG] Importée depuis {label}"));
                                     for w in warnings {
                                         s.push_log(format!("[SECURITE] {w}"));
@@ -3563,8 +3822,10 @@ fn worker_loop(
                                     };
                                 update_and_notify(&shared, notify.as_ref(), |s| {
                                     s.config = active_config.clone();
+                                    s.config_rev = s.config_rev.wrapping_add(1);
                                     s.blocked_warnings = warnings;
                                     s.analyzed_apps = Arc::new(refreshed);
+                                    s.apps_rev = s.apps_rev.wrapping_add(1);
                                     s.push_log(format!("Config enregistrée — {note}"));
                                     if is_arm_stk {
                                         notify_user(
@@ -3622,8 +3883,10 @@ fn worker_loop(
                         let refreshed = analyzer.sample(&active_config);
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.config = active_config.clone();
+                            s.config_rev = s.config_rev.wrapping_add(1);
                             s.blocked_warnings = warnings.clone();
                             s.analyzed_apps = Arc::new(refreshed);
+                            s.apps_rev = s.apps_rev.wrapping_add(1);
                             s.push_log("Configuration rechargée depuis le disque.");
                             for w in warnings {
                                 s.push_log(format!("[SECURITE] {w}"));
@@ -3708,6 +3971,7 @@ fn worker_loop(
                                                     &format!("lancement jeu : {detected_label}"),
                                                     false,
                                                     &stats_path,
+                                                    &mut live_sampler,
                                                     &shared,
                                                     notify.as_ref(),
                                                 );
@@ -3727,6 +3991,7 @@ fn worker_loop(
                                         &net_runtime,
                                         &reason,
                                         true,
+                                        &mut live_sampler,
                                         &shared,
                                         &notify,
                                     ));
@@ -3759,6 +4024,7 @@ fn worker_loop(
                                         &history_path,
                                         active_session_meta.take(),
                                         &active_config,
+                                        &mut live_sampler,
                                         &shared,
                                         notify.as_ref(),
                                         "Fin de session",
@@ -3813,6 +4079,7 @@ fn worker_loop(
                                     &active_config,
                                     &format!("anti-stutter en jeu (RAM libre {free_pct:.0}%)"),
                                     &stats_path,
+                                    &mut live_sampler,
                                     &shared,
                                     notify.as_ref(),
                                 );
@@ -3825,6 +4092,7 @@ fn worker_loop(
                                     "auto (intervalle)",
                                     false,
                                     &stats_path,
+                                    &mut live_sampler,
                                     &shared,
                                     notify.as_ref(),
                                 );
@@ -3837,6 +4105,7 @@ fn worker_loop(
                                     &format!("auto (RAM libre {free_pct:.0}% < {threshold}%)"),
                                     false,
                                     &stats_path,
+                                    &mut live_sampler,
                                     &shared,
                                     notify.as_ref(),
                                 );
@@ -3908,6 +4177,7 @@ fn worker_loop(
                         }
                         if let Some(ref cfg_snapshot) = learned_snapshot {
                             s.config = cfg_snapshot.clone();
+                            s.config_rev = s.config_rev.wrapping_add(1);
                             bg_changed = true;
                         }
                     }
@@ -3941,9 +4211,11 @@ fn worker_loop(
                             s.metrics = live_metrics;
                             if let Some(apps) = live_apps {
                                 s.analyzed_apps = Arc::new(apps);
+                                s.apps_rev = s.apps_rev.wrapping_add(1);
                             }
                             if let Some(svcs) = live_svcs {
                                 s.live_services = svcs;
+                                s.services_rev = s.services_rev.wrapping_add(1);
                             }
                         });
                     } else {
@@ -4078,6 +4350,7 @@ fn spawn_installed_games_scan(
             update_and_notify(&shared, notify.as_ref(), |s| {
                 s.games_scanning = false;
                 s.installed_games = Arc::new(list);
+                s.games_rev = s.games_rev.wrapping_add(1);
                 s.push_log(format!("[JEUX] {count} jeu(x) détecté(s) sur ce PC."));
             });
             win_utils::trim_current_process_working_set();
@@ -5082,11 +5355,13 @@ mod tests {
         snap.active_snapshot = Some(state::SessionSnapshot::default());
         let shared = Arc::new(Mutex::new(snap));
 
+        let mut live_sampler = metrics::LiveMetricsSampler::new();
         run_restore(
             &state_path,
             &history_path,
             None,
             &cfg,
+            &mut live_sampler,
             &shared,
             &|| {},
             "Test",

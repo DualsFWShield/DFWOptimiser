@@ -43,7 +43,7 @@ use iced::{window, Alignment, Element, Font, Length, Size, Subscription, Task, T
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MIN_WINDOW_SIZE: Size = Size::new(480.0, 520.0);
@@ -54,9 +54,79 @@ const MAX_CONTENT_WIDTH: f32 = 1200.0;
 enum AppEvent {
     StateUpdated,
     ExpireToasts,
+    GameIconsLoaded(Vec<(String, Option<Vec<u8>>)>),
     Tray(TrayEvent),
     ExportPathPicked(Option<PathBuf>),
     ImportPathPicked(Option<PathBuf>),
+}
+
+struct ToastTimerState {
+    next_deadline: Option<Instant>,
+    shutdown: bool,
+}
+
+struct ToastTimer {
+    shared: Arc<(Mutex<ToastTimerState>, Condvar)>,
+}
+
+impl ToastTimer {
+    fn new(tx: UnboundedSender<AppEvent>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(ToastTimerState {
+                next_deadline: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let shared_thread = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("dfw-toast-timer".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*shared_thread;
+                let mut guard = lock.lock().unwrap();
+                loop {
+                    if guard.shutdown {
+                        break;
+                    }
+                    let Some(deadline) = guard.next_deadline else {
+                        guard = cvar.wait(guard).unwrap();
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
+                        guard.next_deadline = None;
+                        drop(guard);
+                        let _ = tx.unbounded_send(AppEvent::ExpireToasts);
+                        guard = lock.lock().unwrap();
+                        continue;
+                    }
+                    let wait = deadline.saturating_duration_since(now);
+                    let (next_guard, _) = cvar.wait_timeout(guard, wait).unwrap();
+                    guard = next_guard;
+                }
+            });
+        Self { shared }
+    }
+
+    fn schedule(&self, deadline: Option<Instant>) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            if guard.next_deadline != deadline {
+                guard.next_deadline = deadline;
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
+impl Drop for ToastTimer {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            cvar.notify_one();
+        }
+    }
 }
 
 static EVENT_RX: OnceLock<Mutex<Option<UnboundedReceiver<AppEvent>>>> = OnceLock::new();
@@ -116,7 +186,7 @@ fn save_prefs(config_path: &Path, dark: bool) {
 }
 
 fn make_window_icon(active: bool) -> Option<window::Icon> {
-    let rgba = icon::render_logo_rgba_top_down(32, active);
+    let rgba = icon::render_logo_rgba_top_down_cached(32, active).to_vec();
     window::icon::from_rgba(rgba, 32, 32).ok()
 }
 
@@ -269,6 +339,15 @@ struct DfwApp {
     cached_analyzer_catalog: Vec<AnalyzedApp>,
     seen_apps: HashMap<String, AnalyzedApp>,
     game_icons: HashMap<String, Option<iced::widget::image::Handle>>,
+    game_icons_in_flight: HashSet<String>,
+    draft_games_rev: u64,
+    cache_games_key: Option<(u64, u64, u64)>,
+    cache_protectable_key: Option<(u64, u64, u64)>,
+    cache_kill_key: Option<(u64, u64)>,
+    cache_services_key: Option<(u64, u64)>,
+    cache_analyzer_key: Option<(u64, u64, u64)>,
+    last_built_tab: Option<NavTab>,
+    toast_timer: Option<ToastTimer>,
     games_scan_requested: bool,
     games_search: String,
     games_apps_mode: GamesAppsMode,
@@ -336,6 +415,16 @@ impl DfwApp {
         }
     }
 
+    fn sync_toast_timer(&mut self) {
+        let next_deadline = self.toasts.iter().map(|t| t.expires_at).min();
+        if next_deadline.is_some() && self.toast_timer.is_none() {
+            self.toast_timer = Some(ToastTimer::new(self.event_tx.clone()));
+        }
+        if let Some(ref timer) = self.toast_timer {
+            timer.schedule(next_deadline);
+        }
+    }
+
     fn push_toast(&mut self, msg: impl Into<String>, tone: Tone) {
         self.toasts.push(Toast {
             text: msg.into(),
@@ -345,11 +434,7 @@ impl DfwApp {
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
-        let tx = self.event_tx.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(4100));
-            let _ = tx.unbounded_send(AppEvent::ExpireToasts);
-        });
+        self.sync_toast_timer();
     }
 
     fn sync_tray(&self) {
@@ -366,18 +451,37 @@ impl DfwApp {
         if self.tab != NavTab::Games {
             return;
         }
+        let mut pending: Vec<(String, Option<String>)> = Vec::new();
         for g in &self.cached_games {
-            if self.game_icons.contains_key(&g.norm) {
+            if self.game_icons.contains_key(&g.norm)
+                || self.game_icons_in_flight.contains(&g.norm)
+            {
                 continue;
             }
-            let handle = g
-                .icon_source
-                .as_deref()
-                .and_then(games_library::extract_icon_rgba_32)
-                .filter(|rgba| rgba.len() == 32 * 32 * 4)
-                .map(|rgba| iced::widget::image::Handle::from_rgba(32, 32, rgba));
-            self.game_icons.insert(g.norm.clone(), handle);
+            if g.icon_source.is_none() {
+                self.game_icons.insert(g.norm.clone(), None);
+                continue;
+            }
+            self.game_icons_in_flight.insert(g.norm.clone());
+            pending.push((g.norm.clone(), g.icon_source.clone()));
         }
+        if pending.is_empty() {
+            return;
+        }
+        let tx = self.event_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("dfw-game-icons".to_string())
+            .spawn(move || {
+                let mut results = Vec::with_capacity(pending.len());
+                for (norm, src) in pending {
+                    let rgba = src
+                        .as_deref()
+                        .and_then(games_library::extract_icon_rgba_32)
+                        .filter(|b| b.len() == 32 * 32 * 4);
+                    results.push((norm, rgba));
+                }
+                let _ = tx.unbounded_send(AppEvent::GameIconsLoaded(results));
+            });
     }
 
     fn release_hidden_ui_caches(&mut self) {
@@ -391,6 +495,13 @@ impl DfwApp {
         self.pinned_order.shrink_to_fit();
         self.game_icons.clear();
         self.game_icons.shrink_to_fit();
+        self.game_icons_in_flight.clear();
+        self.cache_games_key = None;
+        self.cache_protectable_key = None;
+        self.cache_kill_key = None;
+        self.cache_services_key = None;
+        self.cache_analyzer_key = None;
+        self.last_built_tab = None;
         self.disk_requested = false;
         if !self.onboarding_open {
             self.onboarding_selected_apps.clear();
@@ -429,28 +540,84 @@ impl DfwApp {
         self.controller.send(WorkerCommand::PreviewAutoConfigure);
     }
 
-    fn refresh_view_caches(&mut self) {
+    fn refresh_view_caches(&mut self) -> bool {
         if self.window_id.is_none() {
-            return;
+            return false;
         }
-        for app in self.snap.analyzed_apps.iter() {
-            if !matches!(app.status, AppStopStatus::Protected(_)) {
-                self.seen_apps
-                    .insert(app.normalized_name.clone(), app.clone());
+        let cfg_rev = self.snap.config_rev;
+        let apps_rev = self.snap.apps_rev;
+        let svcs_rev = self.snap.services_rev;
+        let games_rev = self.snap.games_rev;
+        let draft_rev = self.draft_games_rev;
+        self.last_built_tab = Some(self.tab);
+
+        let mut analyzer_changed = false;
+
+        // Kill rules + compteur armé (toujours tenu à jour sur config_rev pour le Dashboard)
+        let want_kill_key = (cfg_rev, apps_rev);
+        let kill_cfg_changed = self
+            .cache_kill_key
+            .map(|(c, _)| c != cfg_rev)
+            .unwrap_or(true);
+        let kill_apps_needed = self.tab == NavTab::Apps && self.sub_apps == AppsSubTab::Kill;
+        if kill_cfg_changed || (kill_apps_needed && self.cache_kill_key != Some(want_kill_key)) {
+            self.cached_kill_rules = view_model::build_kill_rules_meta(&self.snap);
+            self.cached_armed_kill = self
+                .cached_kill_rules
+                .iter()
+                .filter(|r| r.enabled && !r.denied && !r.whitelisted)
+                .count();
+            self.cache_kill_key = Some(want_kill_key);
+        }
+
+        // Jeux installés / configurés (onglet Jeux ou premier chargement)
+        let games_key = (games_rev, cfg_rev, draft_rev);
+        if (self.tab == NavTab::Games || self.cache_games_key.is_none())
+            && self.cache_games_key != Some(games_key)
+        {
+            self.cached_games = view_model::build_game_list(&self.snap, &self.draft_games);
+            self.cache_games_key = Some(games_key);
+            self.sync_game_icons();
+        } else if self.tab == NavTab::Games {
+            self.sync_game_icons();
+        }
+
+        // Applications protégeables (onglet Jeux)
+        let prot_key = (apps_rev, cfg_rev, svcs_rev);
+        if self.tab == NavTab::Games && self.cache_protectable_key != Some(prot_key) {
+            self.cached_protectable = view_model::build_protectable_apps(&self.snap);
+            self.cache_protectable_key = Some(prot_key);
+        }
+
+        // Services Windows (onglet Système -> Services)
+        let svc_key = (svcs_rev, cfg_rev);
+        if self.tab == NavTab::System
+            && self.sub_system == SystemSubTab::Services
+            && self.cache_services_key != Some(svc_key)
+        {
+            self.cached_service_rules = view_model::build_service_rules_meta(&self.snap);
+            self.cache_services_key = Some(svc_key);
+        }
+
+        // Catalogue Analyseur temps réel (onglet Apps -> Analyse)
+        let an_key = (apps_rev, cfg_rev, svcs_rev);
+        if self.tab == NavTab::Apps
+            && self.sub_apps == AppsSubTab::Analyze
+            && self.cache_analyzer_key != Some(an_key)
+        {
+            for app in self.snap.analyzed_apps.iter() {
+                if !matches!(app.status, AppStopStatus::Protected(_)) {
+                    self.seen_apps
+                        .insert(app.normalized_name.clone(), app.clone());
+                }
             }
+            self.cached_analyzer_catalog =
+                view_model::build_analyzer_catalog(&self.snap, &self.seen_apps);
+            self.cache_analyzer_key = Some(an_key);
+            analyzer_changed = true;
         }
-        self.cached_games = view_model::build_game_list(&self.snap, &self.draft_games);
-        self.sync_game_icons();
-        self.cached_protectable = view_model::build_protectable_apps(&self.snap);
-        self.cached_kill_rules = view_model::build_kill_rules_meta(&self.snap);
-        self.cached_service_rules = view_model::build_service_rules_meta(&self.snap);
-        self.cached_analyzer_catalog =
-            view_model::build_analyzer_catalog(&self.snap, &self.seen_apps);
-        self.cached_armed_kill = self
-            .cached_kill_rules
-            .iter()
-            .filter(|r| r.enabled && !r.denied && !r.whitelisted)
-            .count();
+
+        analyzer_changed
     }
 
     fn ensure_selected_game(&mut self) -> Option<GameEntry> {
@@ -555,6 +722,20 @@ impl DfwApp {
 
     fn open_or_focus_window(&mut self) -> Task<Message> {
         if let Some(id) = self.window_id {
+            #[cfg(windows)]
+            if self.window_raw_hwnd != 0 {
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+                };
+                unsafe {
+                    let hwnd = self.window_raw_hwnd as HWND;
+                    if IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+            }
             return Task::batch([
                 window::minimize(id, false),
                 window::gain_focus(id),
@@ -668,6 +849,15 @@ fn boot() -> (DfwApp, Task<Message>) {
         cached_analyzer_catalog: Vec::new(),
         seen_apps: HashMap::new(),
         game_icons: HashMap::new(),
+        game_icons_in_flight: HashSet::new(),
+        draft_games_rev: 0,
+        cache_games_key: None,
+        cache_protectable_key: None,
+        cache_kill_key: None,
+        cache_services_key: None,
+        cache_analyzer_key: None,
+        last_built_tab: None,
+        toast_timer: None,
         games_scan_requested: false,
         games_search: String::new(),
         games_apps_mode: GamesAppsMode::Protect,
@@ -754,6 +944,16 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         Message::External(AppEvent::ExpireToasts) => {
             let now = Instant::now();
             app.toasts.retain(|t| t.expires_at > now);
+            app.sync_toast_timer();
+            Task::none()
+        }
+        Message::External(AppEvent::GameIconsLoaded(results)) => {
+            for (norm, maybe_rgba) in results {
+                app.game_icons_in_flight.remove(&norm);
+                let handle = maybe_rgba
+                    .map(|rgba| iced::widget::image::Handle::from_rgba(32, 32, rgba));
+                app.game_icons.insert(norm, handle);
+            }
             Task::none()
         }
         Message::External(AppEvent::ExportPathPicked(maybe_path)) => {
@@ -772,7 +972,11 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         }
         Message::External(AppEvent::StateUpdated) => {
             let now = Instant::now();
+            let prev_toasts = app.toasts.len();
             app.toasts.retain(|t| t.expires_at > now);
+            if app.toasts.len() != prev_toasts {
+                app.sync_toast_timer();
+            }
             app.snap = app.controller.snapshot();
             if app.snap.update_restart_pending {
                 return app.shutdown_and_exit();
@@ -797,8 +1001,9 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                     return window::close(id);
                 }
             }
-            app.refresh_view_caches();
-            app.sync_pinned_order(false);
+            if app.refresh_view_caches() {
+                app.sync_pinned_order(false);
+            }
             if app.onboarding_open {
                 app.sync_onboarding_selection_from_plan();
             }
@@ -832,6 +1037,10 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                 Task::none()
             }
             TrayEvent::OpenConfig => Task::none(),
+            TrayEvent::ForegroundChanged => {
+                app.controller.send(WorkerCommand::PollDetectionNow);
+                Task::none()
+            }
             TrayEvent::Quit => app.shutdown_and_exit(),
         },
         Message::WindowOpened(id) => {
@@ -896,6 +1105,9 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         }
         Message::SelectTab(tab) => {
             app.tab = tab;
+            if app.refresh_view_caches() {
+                app.sync_pinned_order(false);
+            }
             if tab == NavTab::Games {
                 let _ = app.ensure_selected_game();
                 app.sync_game_icons();
@@ -912,6 +1124,9 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         }
         Message::SelectAppsSub(sub) => {
             app.sub_apps = sub;
+            if app.refresh_view_caches() {
+                app.sync_pinned_order(false);
+            }
             Task::none()
         }
         Message::SelectCleanSub(sub) => {
@@ -921,6 +1136,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         }
         Message::SelectSystemSub(sub) => {
             app.sub_system = sub;
+            let _ = app.refresh_view_caches();
             if sub == SystemSubTab::GamerCheck
                 && app.snap.gamer_report.is_none()
                 && !app.snap.gamer_busy
@@ -939,6 +1155,9 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             }
             if let Some(v) = ss {
                 app.sub_system = v;
+            }
+            if app.refresh_view_caches() {
+                app.sync_pinned_order(false);
             }
             if tab == NavTab::Games {
                 let _ = app.ensure_selected_game();
@@ -1000,6 +1219,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         Message::SendWorker(cmd) => {
             if matches!(cmd, WorkerCommand::ScanInstalledGames) {
                 app.game_icons.clear();
+                app.game_icons_in_flight.clear();
             }
             app.controller.send(cmd);
             Task::none()
@@ -1071,10 +1291,11 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             let norm = safety::normalize_process_name(&g);
             app.draft_games
                 .retain(|d| safety::normalize_process_name(d) != norm);
+            app.draft_games_rev = app.draft_games_rev.wrapping_add(1);
             if safety::normalize_process_name(&app.selected_game_wl) == norm {
                 app.selected_game_wl.clear();
             }
-            app.refresh_view_caches();
+            let _ = app.refresh_view_caches();
             app.controller.send(WorkerCommand::RemoveDetectedGame(g));
             Task::none()
         }
@@ -1101,10 +1322,11 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                 .any(|g| safety::normalize_process_name(g) == norm)
             {
                 app.draft_games.push(raw.clone());
+                app.draft_games_rev = app.draft_games_rev.wrapping_add(1);
             }
             app.selected_game_wl = raw.clone();
             app.new_wl_game.clear();
-            app.refresh_view_caches();
+            let _ = app.refresh_view_caches();
             app.push_toast(
                 format!(
                     "Jeu « {} » sélectionné — choisissez les apps à protéger.",
@@ -6769,6 +6991,11 @@ fn view_logs_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 }
 
 pub fn run(mut opts: GuiOptions) -> Result<(), String> {
+    // Doit être appelé avant de démarrer le moindre thread (garantie sound de set_var).
+    if std::env::var_os("ICED_BACKEND").is_none() {
+        std::env::set_var("ICED_BACKEND", "tiny-skia");
+    }
+
     let (sink, headless_rx, initial_iced): (
         Arc<Mutex<EventSink>>,
         Option<std::sync::mpsc::Receiver<AppEvent>>,
@@ -6862,12 +7089,16 @@ pub fn run(mut opts: GuiOptions) -> Result<(), String> {
                     controller.send(WorkerCommand::SetWatching(!watching));
                 }
                 AppEvent::Tray(TrayEvent::OpenConfig) => {}
+                AppEvent::Tray(TrayEvent::ForegroundChanged) => {
+                    controller.send(WorkerCommand::PollDetectionNow);
+                }
                 AppEvent::Tray(TrayEvent::Quit) => {
                     controller.shutdown();
                     tray.shutdown();
                     return Ok(());
                 }
                 AppEvent::ExpireToasts
+                | AppEvent::GameIconsLoaded(_)
                 | AppEvent::ExportPathPicked(_)
                 | AppEvent::ImportPathPicked(_) => {}
             }

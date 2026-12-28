@@ -81,6 +81,9 @@ pub fn ensure_tcp_autotuning_normal() -> Result<(), String> {
 }
 
 pub fn flush_dns() -> Result<(), String> {
+    if win_impl::flush_dns_native() {
+        return Ok(());
+    }
     let out = win_utils::run_hidden_command("ipconfig", &["/flushdns"])?;
     if out.status.success() {
         Ok(())
@@ -116,12 +119,101 @@ pub fn set_interface_mtu(alias: &str, mtu: u32) -> Result<(), String> {
     }
 }
 
-pub fn set_interface_metric_auto(if_index: u32) -> Result<(), String> {
-    let ps = format!(
+fn run_powershell_batch(statements: &[String]) -> Result<String, String> {
+    if statements.is_empty() {
+        return Ok(String::new());
+    }
+    let script = statements.join("; ");
+    let out = win_utils::run_hidden_command("powershell.exe", &["-NoProfile", "-Command", &script])?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+fn build_interface_metric_auto_ps(if_index: u32) -> String {
+    format!(
         "Set-NetRoute -InterfaceIndex {if_index} -DestinationPrefix '0.0.0.0/0' -RouteMetric 0 -ErrorAction SilentlyContinue | Out-Null; \
          Set-NetIPInterface -InterfaceIndex {if_index} -AutomaticMetric Enabled -ErrorAction SilentlyContinue | Out-Null"
-    );
-    let _ = win_utils::run_hidden_command("powershell.exe", &["-NoProfile", "-Command", &ps])?;
+    )
+}
+
+fn build_interface_metric_ps(if_index: u32, if_metric: u32, route_metric: u32) -> String {
+    format!(
+        "Set-NetIPInterface -InterfaceIndex {if_index} -InterfaceMetric {if_metric} -ErrorAction Stop | Out-Null; \
+         Set-NetRoute -InterfaceIndex {if_index} -DestinationPrefix '0.0.0.0/0' -RouteMetric {route_metric} -ErrorAction SilentlyContinue | Out-Null"
+    )
+}
+
+fn build_nic_power_ps(alias: &str, enabled: bool) -> String {
+    let val = if enabled { "Enabled" } else { "Disabled" };
+    let safe_alias = alias.replace('\'', "''");
+    format!(
+        "Set-NetAdapterPowerManagement -Name '{safe_alias}' -AllowComputerToTurnOffDevice {val} -ErrorAction Stop | Out-Null"
+    )
+}
+
+fn build_adapter_lso_ps(alias: &str, enabled: bool) -> String {
+    let cmdlet = if enabled {
+        "Enable-NetAdapterLso"
+    } else {
+        "Disable-NetAdapterLso"
+    };
+    let safe_alias = alias.replace('\'', "''");
+    format!("{cmdlet} -Name '{safe_alias}' -IPv4 -ErrorAction Stop | Out-Null")
+}
+
+/// Applique les options PowerShell NIC (économie d'énergie et/ou LSO IPv4) en UNE seule
+/// invocation `powershell.exe` et retourne les alias effectivement modifiés pour chaque option.
+pub fn apply_nic_powershell_options_batch(
+    power_aliases: &[String],
+    power_enabled: bool,
+    lso_aliases: &[String],
+    lso_enabled: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut statements = Vec::with_capacity(power_aliases.len() + lso_aliases.len());
+    for (idx, alias) in power_aliases.iter().enumerate() {
+        let inner = build_nic_power_ps(alias, power_enabled);
+        statements.push(format!(
+            "try {{ {inner}; [Console]::Out.WriteLine('OK_PWR:{idx}') }} catch {{}}"
+        ));
+    }
+    for (idx, alias) in lso_aliases.iter().enumerate() {
+        let inner = build_adapter_lso_ps(alias, lso_enabled);
+        statements.push(format!(
+            "try {{ {inner}; [Console]::Out.WriteLine('OK_LSO:{idx}') }} catch {{}}"
+        ));
+    }
+    if statements.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(stdout) = run_powershell_batch(&statements) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut ok_power = Vec::new();
+    let mut ok_lso = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("OK_PWR:") {
+            if let Ok(idx) = rest.parse::<usize>() {
+                if let Some(alias) = power_aliases.get(idx) {
+                    ok_power.push(alias.clone());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("OK_LSO:") {
+            if let Ok(idx) = rest.parse::<usize>() {
+                if let Some(alias) = lso_aliases.get(idx) {
+                    ok_lso.push(alias.clone());
+                }
+            }
+        }
+    }
+    (ok_power, ok_lso)
+}
+
+pub fn set_interface_metric_auto(if_index: u32) -> Result<(), String> {
+    let _ = run_powershell_batch(&[build_interface_metric_auto_ps(if_index)])?;
     Ok(())
 }
 
@@ -130,46 +222,43 @@ pub fn set_interface_and_default_metric(
     if_metric: u32,
     route_metric: u32,
 ) -> Result<(), String> {
-    let ps = format!(
-        "Set-NetIPInterface -InterfaceIndex {if_index} -InterfaceMetric {if_metric} -ErrorAction Stop | Out-Null; \
-         Set-NetRoute -InterfaceIndex {if_index} -DestinationPrefix '0.0.0.0/0' -RouteMetric {route_metric} -ErrorAction SilentlyContinue | Out-Null"
-    );
-    let out = win_utils::run_hidden_command("powershell.exe", &["-NoProfile", "-Command", &ps])?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    let _ = run_powershell_batch(&[build_interface_metric_ps(if_index, if_metric, route_metric)])?;
+    Ok(())
+}
+
+fn set_interface_metrics_batch(specs: &[(u32, u32, u32)]) -> Vec<u32> {
+    if specs.is_empty() {
+        return Vec::new();
     }
+    let statements: Vec<String> = specs
+        .iter()
+        .map(|&(if_index, if_metric, route_metric)| {
+            let inner = build_interface_metric_ps(if_index, if_metric, route_metric);
+            format!("try {{ {inner}; [Console]::Out.WriteLine('OK_METRIC:{if_index}') }} catch {{}}")
+        })
+        .collect();
+    let Ok(stdout) = run_powershell_batch(&statements) else {
+        return Vec::new();
+    };
+    let mut succeeded = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("OK_METRIC:") {
+            if let Ok(idx) = rest.parse::<u32>() {
+                succeeded.push(idx);
+            }
+        }
+    }
+    succeeded
 }
 
 pub fn set_nic_power_saving(alias: &str, enabled: bool) -> Result<(), String> {
-    let val = if enabled { "Enabled" } else { "Disabled" };
-    let safe_alias = alias.replace('\'', "''");
-    let ps = format!(
-        "Set-NetAdapterPowerManagement -Name '{safe_alias}' -AllowComputerToTurnOffDevice {val} -ErrorAction Stop | Out-Null"
-    );
-    let out = win_utils::run_hidden_command("powershell.exe", &["-NoProfile", "-Command", &ps])?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+    let _ = run_powershell_batch(&[build_nic_power_ps(alias, enabled)])?;
+    Ok(())
 }
 
 pub fn set_adapter_lso_ipv4(alias: &str, enabled: bool) -> Result<(), String> {
-    let cmdlet = if enabled {
-        "Enable-NetAdapterLso"
-    } else {
-        "Disable-NetAdapterLso"
-    };
-    let safe_alias = alias.replace('\'', "''");
-    let ps = format!("{cmdlet} -Name '{safe_alias}' -IPv4 -ErrorAction Stop | Out-Null");
-    let out = win_utils::run_hidden_command("powershell.exe", &["-NoProfile", "-Command", &ps])?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+    let _ = run_powershell_batch(&[build_adapter_lso_ps(alias, enabled)])?;
+    Ok(())
 }
 
 pub fn add_unlatch_firewall_rule(usb_ip: Ipv4Addr, remote_ip: Ipv4Addr) -> Result<String, String> {
@@ -214,16 +303,39 @@ mod win_impl {
     use super::*;
     use crate::win_utils::{from_wide_null, to_wide_null};
     use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         CreateIpForwardEntry2, DeleteIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
         RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
         KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
+
+    type DnsFlushResolverCacheFn = unsafe extern "system" fn() -> i32;
+    static DNS_FLUSH_CACHE: OnceLock<Option<DnsFlushResolverCacheFn>> = OnceLock::new();
+
+    pub fn flush_dns_native() -> bool {
+        let Some(func) = *DNS_FLUSH_CACHE.get_or_init(|| unsafe {
+            let lib_name = to_wide_null("dnsapi.dll");
+            let module = LoadLibraryW(lib_name.as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(module, b"DnsFlushResolverCache\0".as_ptr())?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                DnsFlushResolverCacheFn,
+            >(proc))
+        }) else {
+            return false;
+        };
+        unsafe { func() != 0 }
+    }
 
     const MMCSS_SUBKEY: &str =
         r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
@@ -579,6 +691,9 @@ mod win_impl {
 mod win_impl {
     use super::*;
 
+    pub fn flush_dns_native() -> bool {
+        false
+    }
     pub fn add_ipv4_route(_p: &str, _idx: u32, _nh: Ipv4Addr, _m: u32) -> Result<(), String> {
         Err("Routes IPv4 disponibles uniquement sous Windows.".to_string())
     }
@@ -712,10 +827,16 @@ pub fn apply_routing_mode(
                 .gateway_v4
                 .ok_or_else(|| "Passerelle IPv4 Wi-Fi introuvable.".to_string())?;
 
-            set_interface_and_default_metric(wifi.interface_index, 5, 500)?;
-            rollback.modified_metric_interfaces.push(wifi.interface_index);
-            set_interface_and_default_metric(eth.interface_index, 20, 5)?;
-            rollback.modified_metric_interfaces.push(eth.interface_index);
+            let ok = set_interface_metrics_batch(&[
+                (wifi.interface_index, 5, 500),
+                (eth.interface_index, 20, 5),
+            ]);
+            for idx in &ok {
+                rollback.modified_metric_interfaces.push(*idx);
+            }
+            if !ok.contains(&wifi.interface_index) || !ok.contains(&eth.interface_index) {
+                return Err("Impossible de configurer les métriques Wi-Fi / Ethernet.".to_string());
+            }
             rollback.routing_mode_applied = mode;
 
             let mut routed = 0usize;
@@ -738,11 +859,16 @@ pub fn apply_routing_mode(
         NetworkRoutingMode::WifiOnly => {
             let wifi = wifi_opt
                 .ok_or_else(|| "Mode Wi-Fi Only : adaptateur Wi-Fi actif requis.".to_string())?;
-            set_interface_and_default_metric(wifi.interface_index, 5, 5)?;
-            rollback.modified_metric_interfaces.push(wifi.interface_index);
+            let mut specs = vec![(wifi.interface_index, 5, 5)];
             if let Some(eth) = eth_opt {
-                let _ = set_interface_and_default_metric(eth.interface_index, 500, 500);
-                rollback.modified_metric_interfaces.push(eth.interface_index);
+                specs.push((eth.interface_index, 500, 500));
+            }
+            let ok = set_interface_metrics_batch(&specs);
+            for idx in &ok {
+                rollback.modified_metric_interfaces.push(*idx);
+            }
+            if !ok.contains(&wifi.interface_index) {
+                return Err("Impossible de configurer la métrique Wi-Fi.".to_string());
             }
             rollback.routing_mode_applied = mode;
             notes.push(format!("[RÉSEAU] Mode Wi-Fi Only actif ({}).", wifi.alias));
@@ -752,11 +878,16 @@ pub fn apply_routing_mode(
             let eth = eth_opt.ok_or_else(|| {
                 "Mode Ethernet Only : adaptateur Ethernet/USB actif requis.".to_string()
             })?;
-            set_interface_and_default_metric(eth.interface_index, 5, 5)?;
-            rollback.modified_metric_interfaces.push(eth.interface_index);
+            let mut specs = vec![(eth.interface_index, 5, 5)];
             if let Some(wifi) = wifi_opt {
-                let _ = set_interface_and_default_metric(wifi.interface_index, 500, 500);
-                rollback.modified_metric_interfaces.push(wifi.interface_index);
+                specs.push((wifi.interface_index, 500, 500));
+            }
+            let ok = set_interface_metrics_batch(&specs);
+            for idx in &ok {
+                rollback.modified_metric_interfaces.push(*idx);
+            }
+            if !ok.contains(&eth.interface_index) {
+                return Err("Impossible de configurer la métrique Ethernet/USB.".to_string());
             }
             rollback.routing_mode_applied = mode;
             notes.push(format!("[RÉSEAU] Mode Eth/USB Only actif ({}).", eth.alias));
@@ -766,66 +897,96 @@ pub fn apply_routing_mode(
 }
 
 /// Restaure intégralement toutes les modifications réseau enregistrées dans `rollback`.
+/// Parallélise les groupes indépendants (DNS, pare-feu/routes, batch PowerShell, netsh, registre).
 pub fn restore_network_state(rollback: &NetworkRollbackState) -> Result<Vec<String>, String> {
-    let mut notes = Vec::new();
-
-    // 1. DNS (ordre inverse, restaure DHCP si old_static est None)
-    for dns in &rollback.dns_backups {
-        let _ = set_netsh_dns(&dns.interface_alias, false, dns.ipv4_static.as_deref());
-        if dns.ipv6_changed {
-            let _ = set_netsh_dns(&dns.interface_alias, true, dns.ipv6_static.as_deref());
-        }
-        notes.push(format!("DNS restauré ({})", dns.interface_alias));
-    }
-
-    // 2. Règles pare-feu unlatch UDP
-    for rule in &rollback.firewall_rules {
-        delete_firewall_rule(rule);
-    }
-
-    // 3. Routes IPv4 ajoutées
-    for route in &rollback.added_routes {
-        if let Ok(nh) = route.next_hop.parse::<Ipv4Addr>() {
-            let _ = delete_ipv4_route(&route.prefix_cidr, route.interface_index, nh);
-        }
-    }
-
-    // 4. Métriques d'interface automatiques
+    let mut ps_statements = Vec::with_capacity(
+        rollback.modified_metric_interfaces.len()
+            + rollback.lso_disabled_aliases.len()
+            + rollback.nic_power_modified_aliases.len(),
+    );
     for &if_index in &rollback.modified_metric_interfaces {
-        let _ = set_interface_metric_auto(if_index);
-    }
-
-    // 5. WLAN autoconfig, LSO, économie d'énergie NIC, MTU
-    for alias in &rollback.wlan_autoconfig_disabled_aliases {
-        let _ = set_wlan_autoconfig(alias, true);
+        ps_statements.push(build_interface_metric_auto_ps(if_index));
     }
     for alias in &rollback.lso_disabled_aliases {
-        let _ = set_adapter_lso_ipv4(alias, true);
+        ps_statements.push(format!(
+            "try {{ {} }} catch {{}}",
+            build_adapter_lso_ps(alias, true)
+        ));
     }
     for alias in &rollback.nic_power_modified_aliases {
-        let _ = set_nic_power_saving(alias, true);
-    }
-    for mtu in &rollback.mtu_backups {
-        let _ = set_interface_mtu(&mtu.interface_alias, mtu.old_mtu);
-    }
-
-    // 6. Politiques QoS DSCP
-    for policy in &rollback.qos_policy_names {
-        delete_qos_policy(policy);
+        ps_statements.push(format!(
+            "try {{ {} }} catch {{}}",
+            build_nic_power_ps(alias, true)
+        ));
     }
 
-    // 7. Registre Nagle & MMCSS
-    for nb in &rollback.nagle_backups {
-        restore_nagle(nb);
-    }
-    if let Some(ref mb) = rollback.mmcss_backup {
-        restore_mmcss(mb);
-    }
+    let dns_notes = std::thread::scope(|s| {
+        // 1. DNS (ordre inverse, restaure DHCP si old_static est None)
+        let dns_handle = s.spawn(|| {
+            let mut local_notes = Vec::with_capacity(rollback.dns_backups.len());
+            for dns in &rollback.dns_backups {
+                let _ = set_netsh_dns(&dns.interface_alias, false, dns.ipv4_static.as_deref());
+                if dns.ipv6_changed {
+                    let _ = set_netsh_dns(&dns.interface_alias, true, dns.ipv6_static.as_deref());
+                }
+                local_notes.push(format!("DNS restauré ({})", dns.interface_alias));
+            }
+            if !rollback.dns_backups.is_empty() {
+                let _ = flush_dns();
+            }
+            local_notes
+        });
 
-    if !rollback.dns_backups.is_empty() {
-        let _ = flush_dns();
-    }
+        // 2. Règles pare-feu unlatch UDP + Routes IPv4 ajoutées
+        let routes_fw_handle = s.spawn(|| {
+            for rule in &rollback.firewall_rules {
+                delete_firewall_rule(rule);
+            }
+            for route in &rollback.added_routes {
+                if let Ok(nh) = route.next_hop.parse::<Ipv4Addr>() {
+                    let _ = delete_ipv4_route(&route.prefix_cidr, route.interface_index, nh);
+                }
+            }
+        });
 
+        // 3. Batch PowerShell unique (métriques auto, LSO, économie d'énergie NIC)
+        let ps_handle = s.spawn(|| {
+            if !ps_statements.is_empty() {
+                let _ = run_powershell_batch(&ps_statements);
+            }
+        });
+
+        // 4. WLAN autoconfig & MTU (netsh)
+        let netsh_handle = s.spawn(|| {
+            for alias in &rollback.wlan_autoconfig_disabled_aliases {
+                let _ = set_wlan_autoconfig(alias, true);
+            }
+            for mtu in &rollback.mtu_backups {
+                let _ = set_interface_mtu(&mtu.interface_alias, mtu.old_mtu);
+            }
+        });
+
+        // 5. Politiques QoS DSCP + Registre Nagle & MMCSS (appels Win32 rapides)
+        let reg_handle = s.spawn(|| {
+            for policy in &rollback.qos_policy_names {
+                delete_qos_policy(policy);
+            }
+            for nb in &rollback.nagle_backups {
+                restore_nagle(nb);
+            }
+            if let Some(ref mb) = rollback.mmcss_backup {
+                restore_mmcss(mb);
+            }
+        });
+
+        let _ = routes_fw_handle.join();
+        let _ = ps_handle.join();
+        let _ = netsh_handle.join();
+        let _ = reg_handle.join();
+        dns_handle.join().unwrap_or_default()
+    });
+
+    let mut notes = dns_notes;
     if rollback.is_empty() {
         notes.push("Aucune modification réseau active à restaurer.".to_string());
     } else {
@@ -870,5 +1031,26 @@ mod tests {
         assert_eq!(parse_ip_csv("1.1.1.1,8.8.8.8"), vec!["1.1.1.1", "8.8.8.8"]);
         assert_eq!(parse_ip_csv("1.1.1.1 1.0.0.1"), vec!["1.1.1.1", "1.0.0.1"]);
         assert!(parse_ip_csv("").is_empty());
+    }
+
+    #[test]
+    fn builds_batched_powershell_statements_with_escaping() {
+        let pwr = build_nic_power_ps("Wi-Fi d'essai", false);
+        assert!(pwr.contains("Wi-Fi d''essai"));
+        assert!(pwr.contains("Disabled"));
+
+        let lso_off = build_adapter_lso_ps("Ethernet", false);
+        assert!(lso_off.starts_with("Disable-NetAdapterLso -Name 'Ethernet' -IPv4"));
+        let lso_on = build_adapter_lso_ps("Ethernet", true);
+        assert!(lso_on.starts_with("Enable-NetAdapterLso -Name 'Ethernet' -IPv4"));
+
+        let metric = build_interface_metric_ps(7, 5, 500);
+        assert!(metric.contains("-InterfaceIndex 7"));
+        assert!(metric.contains("-InterfaceMetric 5"));
+        assert!(metric.contains("-RouteMetric 500"));
+
+        let auto = build_interface_metric_auto_ps(7);
+        assert!(auto.contains("-InterfaceIndex 7"));
+        assert!(auto.contains("-AutomaticMetric Enabled"));
     }
 }

@@ -518,6 +518,8 @@ pub struct LiveMetricsSampler {
     pdh_tried: bool,
     #[cfg(windows)]
     pdh_ready: bool,
+    #[cfg(windows)]
+    pdh_buffer: Vec<windows_sys::Win32::System::Performance::PDH_FMT_COUNTERVALUE_ITEM_W>,
     last_nvidia_smi: Option<(Instant, Option<u64>)>,
     net_monitor: NetworkThroughputMonitor,
     last_ping_ms: Arc<Mutex<Option<f64>>>,
@@ -543,6 +545,8 @@ impl LiveMetricsSampler {
             pdh_tried: false,
             #[cfg(windows)]
             pdh_ready: false,
+            #[cfg(windows)]
+            pdh_buffer: Vec::new(),
             last_nvidia_smi: None,
             net_monitor: NetworkThroughputMonitor::new(),
             last_ping_ms: Arc::new(Mutex::new(None)),
@@ -557,6 +561,25 @@ impl LiveMetricsSampler {
         self.prev_cpu = read_raw_cpu_times();
         self.net_monitor = NetworkThroughputMonitor::new();
         self.last_ping_started = None;
+    }
+
+    /// Libère les handles PDH persistants et le tampon scratch (ex. masquage dans le tray).
+    /// La prochaine invocation de [`Self::sample_live`] réinitialisera PDH paresseusement.
+    pub fn release_resources(&mut self) {
+        #[cfg(windows)]
+        {
+            if self.pdh_query != 0 {
+                unsafe {
+                    windows_sys::Win32::System::Performance::PdhCloseQuery(self.pdh_query);
+                }
+            }
+            self.pdh_query = 0;
+            self.pdh_counter = 0;
+            self.pdh_tried = false;
+            self.pdh_ready = false;
+            self.pdh_buffer.clear();
+            self.pdh_buffer.shrink_to_fit();
+        }
     }
 
     #[cfg(windows)]
@@ -615,21 +638,23 @@ impl LiveMetricsSampler {
             }
             let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
             let capacity = (buf_size as usize).div_ceil(item_size).max(1);
-            let mut buffer: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = Vec::with_capacity(capacity);
-            buffer.resize(capacity, std::mem::zeroed());
+            if self.pdh_buffer.len() < capacity {
+                self.pdh_buffer.resize(capacity, std::mem::zeroed());
+            }
+            let mut actual_buf_size = (self.pdh_buffer.len() * item_size) as u32;
 
             let status = PdhGetFormattedCounterArrayW(
                 self.pdh_counter,
                 PDH_FMT_LARGE,
-                &mut buf_size,
+                &mut actual_buf_size,
                 &mut item_count,
-                buffer.as_mut_ptr(),
+                self.pdh_buffer.as_mut_ptr(),
             );
             if status != ERROR_SUCCESS_U32 || item_count == 0 {
                 return None;
             }
             let mut total_bytes: u64 = 0;
-            for item in &buffer[..item_count as usize] {
+            for item in &self.pdh_buffer[..item_count as usize] {
                 if item.FmtValue.CStatus == ERROR_SUCCESS_U32 {
                     let val = item.FmtValue.Anonymous.largeValue;
                     if val > 0 {
@@ -739,12 +764,7 @@ impl LiveMetricsSampler {
 #[cfg(windows)]
 impl Drop for LiveMetricsSampler {
     fn drop(&mut self) {
-        if self.pdh_query != 0 {
-            unsafe {
-                windows_sys::Win32::System::Performance::PdhCloseQuery(self.pdh_query);
-            }
-            self.pdh_query = 0;
-        }
+        self.release_resources();
     }
 }
 

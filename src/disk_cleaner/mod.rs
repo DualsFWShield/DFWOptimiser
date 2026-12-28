@@ -10,7 +10,10 @@ pub mod parser;
 pub mod winsys;
 
 pub use describe::{describe_entry, EntryDescription};
-pub use engine::{analyze_entry, clean_entry, CleanOutcome, DetectionService, PathExpander, ScanResult};
+pub use engine::{
+    analyze_entries_parallel, analyze_entry, clean_entries_parallel, clean_entry, CleanOutcome,
+    DetectionService, PathExpander, ScanResult,
+};
 pub use parser::{parse_winapp2, resolve_category, CleanerEntry};
 
 use crate::cli;
@@ -146,8 +149,11 @@ fn is_anticheat_entry(entry: &CleanerEntry) -> bool {
     })
 }
 
-fn preset_selects(entry: &CleanerEntry, preset: DiskCleanPreset) -> bool {
-    let desc = describe_entry(entry);
+fn preset_selects_with_desc(
+    entry: &CleanerEntry,
+    desc: &EntryDescription,
+    preset: DiskCleanPreset,
+) -> bool {
     match preset {
         DiskCleanPreset::Safe => {
             if !desc.safe_default {
@@ -167,7 +173,7 @@ fn preset_selects(entry: &CleanerEntry, preset: DiskCleanPreset) -> bool {
         }
         DiskCleanPreset::Default => desc.safe_default,
         DiskCleanPreset::LogoffRisk => {
-            desc.safe_default || is_logoff_risk_entry(entry, &desc)
+            desc.safe_default || is_logoff_risk_entry(entry, desc)
         }
         DiskCleanPreset::Aggressive => {
             entry.warning.is_none()
@@ -201,18 +207,17 @@ pub struct DiskCleanerConfig {
 impl DiskCleanerConfig {
     /// Détermine si une règle est sélectionnée (défaut strictement sûr + overrides utilisateur).
     pub fn is_selected(&self, entry: &CleanerEntry) -> bool {
-        let key = entry.name.to_ascii_lowercase();
         if self
             .disabled_entries
             .iter()
-            .any(|s| s.eq_ignore_ascii_case(&key))
+            .any(|s| s.eq_ignore_ascii_case(&entry.name))
         {
             return false;
         }
         if self
             .enabled_entries
             .iter()
-            .any(|s| s.eq_ignore_ascii_case(&key))
+            .any(|s| s.eq_ignore_ascii_case(&entry.name))
         {
             return true;
         }
@@ -251,11 +256,47 @@ impl DiskCleanerConfig {
         if entries.is_empty() {
             return None;
         }
-        DiskCleanPreset::all().into_iter().find(|preset| {
-            entries
-                .iter()
-                .all(|entry| self.is_selected(entry) == preset_selects(entry, *preset))
-        })
+        let presets = DiskCleanPreset::all();
+        let mut matches = [true; 5];
+        let disabled: HashSet<String> = self
+            .disabled_entries
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let enabled: HashSet<String> = self
+            .enabled_entries
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+
+        for entry in entries {
+            let desc = describe_entry(entry);
+            let key = entry.name.to_ascii_lowercase();
+            let selected = if disabled.contains(&key) {
+                false
+            } else if enabled.contains(&key) {
+                true
+            } else {
+                desc.safe_default
+            };
+            let mut any_left = false;
+            for (idx, preset) in presets.iter().enumerate() {
+                if matches[idx] {
+                    if selected != preset_selects_with_desc(entry, &desc, *preset) {
+                        matches[idx] = false;
+                    } else {
+                        any_left = true;
+                    }
+                }
+            }
+            if !any_left {
+                return None;
+            }
+        }
+        presets
+            .into_iter()
+            .enumerate()
+            .find_map(|(idx, preset)| matches[idx].then_some(preset))
     }
 
     /// Applique un préréglage de sélection sur l'ensemble des règles chargées.
@@ -264,10 +305,14 @@ impl DiskCleanerConfig {
     pub fn apply_preset(&mut self, entries: &[CleanerEntry], preset: DiskCleanPreset) {
         self.reset_to_defaults();
         for entry in entries {
-            let want = preset_selects(entry, preset);
-            let default_on = describe_entry(entry).safe_default;
-            if want != default_on {
-                self.set_entry_selected(entry, want);
+            let desc = describe_entry(entry);
+            let want = preset_selects_with_desc(entry, &desc, preset);
+            if want != desc.safe_default {
+                if want {
+                    self.enabled_entries.push(entry.name.clone());
+                } else {
+                    self.disabled_entries.push(entry.name.clone());
+                }
             }
         }
     }
@@ -373,28 +418,29 @@ pub fn load_installed_entries(config: &DiskCleanerConfig, elevated: bool) -> Loa
     }
 
     let total_rules_parsed = raw_entries.len();
-    let mut detector = DetectionService::new();
-    let mut seen_names = HashSet::new();
-    let mut installed = Vec::new();
+    let detected = engine::filter_installed_parallel(raw_entries);
+    let mut seen_names = HashSet::with_capacity(detected.len());
+    let mut installed_with_key = Vec::with_capacity(detected.len());
 
-    for entry in raw_entries {
-        if !detector.is_installed(&entry) {
-            continue;
-        }
+    for entry in detected {
         let key = entry.name.to_ascii_lowercase();
-        if !seen_names.insert(key) {
+        if !seen_names.insert(key.clone()) {
             continue;
         }
-        installed.push(entry);
+        let (cat, order) = resolve_category(&entry);
+        installed_with_key.push((order, cat.to_ascii_lowercase(), key, entry));
     }
 
-    installed.sort_by(|a, b| {
-        let (ca, oa) = resolve_category(a);
-        let (cb, ob) = resolve_category(b);
-        oa.cmp(&ob)
-            .then_with(|| ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase()))
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    installed_with_key.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
     });
+
+    let installed = installed_with_key
+        .into_iter()
+        .map(|(_, _, _, entry)| entry)
+        .collect();
 
     LoadedDatabase {
         entries: installed,
