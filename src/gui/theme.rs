@@ -810,11 +810,7 @@ pub fn modal_card(p: Palette) -> container::Style {
             width: 1.0,
             radius: 18.0.into(),
         },
-        shadow: Shadow {
-            color: rgba(0x000000, if p.dark { 0.55 } else { 0.22 }),
-            offset: iced::Vector::new(0.0, 12.0),
-            blur_radius: 32.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(p.text),
         ..Default::default()
     }
