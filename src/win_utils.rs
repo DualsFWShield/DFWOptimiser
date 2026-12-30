@@ -1767,6 +1767,15 @@ fn delete_startup_task(task_name: &str) -> Result<bool, String> {
     Err(if !stderr.is_empty() { stderr } else { stdout })
 }
 
+pub(crate) fn startup_task_xml_matches_exe(xml: &str, exe_path: &std::path::Path) -> bool {
+    let xml_lower = xml.to_ascii_lowercase();
+    let exe_lower = escape_xml(&exe_path.to_string_lossy()).to_ascii_lowercase();
+    let raw_exe_lower = exe_path.to_string_lossy().to_ascii_lowercase();
+    (xml_lower.contains(&exe_lower) || xml_lower.contains(&raw_exe_lower))
+        && xml_lower.contains("--minimized")
+        && xml_lower.contains("<priority>4</priority>")
+}
+
 /// Vérifie si le démarrage automatique Windows correspond déjà à cet exécutable (`--minimized`, sans doublon).
 #[cfg(windows)]
 pub fn is_windows_startup_registered_for(exe_path: &std::path::Path) -> bool {
@@ -1774,14 +1783,14 @@ pub fn is_windows_startup_registered_for(exe_path: &std::path::Path) -> bool {
         let Some(xml) = query_startup_task_xml() else {
             return false;
         };
-        let xml_lower = xml.to_ascii_lowercase();
-        let exe_lower = escape_xml(&exe_path.to_string_lossy()).to_ascii_lowercase();
-        let raw_exe_lower = exe_path.to_string_lossy().to_ascii_lowercase();
-        (xml_lower.contains(&exe_lower) || xml_lower.contains(&raw_exe_lower))
-            && xml_lower.contains("--minimized")
-            && xml_lower.contains("<priority>4</priority>")
-            && read_hkcu_run_value().is_none()
+        startup_task_xml_matches_exe(&xml, exe_path) && read_hkcu_run_value().is_none()
     } else {
+        if let Some(xml) = query_startup_task_xml() {
+            if startup_task_xml_matches_exe(&xml, exe_path) {
+                let _ = delete_hkcu_run_value();
+                return true;
+            }
+        }
         let expected = format_startup_run_value(exe_path);
         read_hkcu_run_value()
             .map(|v| v.trim().eq_ignore_ascii_case(expected.trim()))
@@ -1812,6 +1821,15 @@ pub fn sync_windows_startup(enabled: bool, exe_path: &std::path::Path) -> Result
                 }
             }
         } else {
+            if let Some(xml) = query_startup_task_xml() {
+                if startup_task_xml_matches_exe(&xml, exe_path) {
+                    let _ = delete_hkcu_run_value();
+                    return Ok(
+                        "Démarrage automatique Windows déjà actif (tâche planifiée administrateur)."
+                            .to_string(),
+                    );
+                }
+            }
             write_hkcu_run_value(&format_startup_run_value(exe_path))?;
             Ok("Démarrage automatique Windows activé (session utilisateur, minimisé).".to_string())
         }
@@ -2041,5 +2059,34 @@ Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)
             format_startup_run_value(std::path::Path::new(r"C:\Apps\DFWOptimizer.exe")),
             r#""C:\Apps\DFWOptimizer.exe" --minimized"#
         );
+        assert!(startup_task_xml_matches_exe(
+            &xml,
+            std::path::Path::new(r"C:\Program Files\A & B <Apps>\DFWOptimizer.exe")
+        ));
+        assert!(!startup_task_xml_matches_exe(
+            &xml,
+            std::path::Path::new(r"C:\Other\DFWOptimizer.exe")
+        ));
+    }
+
+    #[test]
+    fn startup_task_xml_matches_standard_and_escaped_paths() {
+        let standard_path = std::path::Path::new(r"C:\Program Files\gamemode-rs\DFWOptimizer.exe");
+        let standard_xml =
+            build_startup_task_xml(r"C:\Program Files\gamemode-rs\DFWOptimizer.exe", "--minimized", r"PC\user");
+        assert!(startup_task_xml_matches_exe(&standard_xml, standard_path));
+        assert!(!startup_task_xml_matches_exe(
+            &standard_xml.replace("--minimized", ""),
+            standard_path
+        ));
+        assert!(!startup_task_xml_matches_exe(
+            &standard_xml.replace("<Priority>4</Priority>", "<Priority>7</Priority>"),
+            standard_path
+        ));
+
+        let escaped_path = std::path::Path::new(r"C:\Apps\A & B\DFWOptimizer.exe");
+        let escaped_xml =
+            build_startup_task_xml(r"C:\Apps\A & B\DFWOptimizer.exe", "--minimized", "");
+        assert!(startup_task_xml_matches_exe(&escaped_xml, escaped_path));
     }
 }

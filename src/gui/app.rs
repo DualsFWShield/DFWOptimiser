@@ -723,19 +723,7 @@ impl DfwApp {
     fn open_or_focus_window(&mut self) -> Task<Message> {
         if let Some(id) = self.window_id {
             #[cfg(windows)]
-            if self.window_raw_hwnd != 0 {
-                use windows_sys::Win32::Foundation::HWND;
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
-                };
-                unsafe {
-                    let hwnd = self.window_raw_hwnd as HWND;
-                    if IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 {
-                        ShowWindow(hwnd, SW_RESTORE);
-                    }
-                    SetForegroundWindow(hwnd);
-                }
-            }
+            tray::bring_window_to_front(self.window_raw_hwnd);
             return Task::batch([
                 window::minimize(id, false),
                 window::gain_focus(id),
@@ -1059,6 +1047,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.window_raw_hwnd = raw;
             app.window_focused = true;
             tray::apply_dwm_dark_mode(raw, app.dark);
+            tray::bring_window_to_front(raw);
             app.controller.send(WorkerCommand::UpdateUiFocus {
                 hwnd: raw,
                 foreground: true,

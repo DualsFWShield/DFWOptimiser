@@ -14,7 +14,8 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
+    LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -31,15 +32,17 @@ use windows_sys::Win32::UI::Shell::{
     NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, GetWindowLongPtrW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA,
-    HICON, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, SW_SHOW,
+    AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    FindWindowW, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
+    TrackPopupMenu, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, HICON, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, SM_CXSMICON, SM_CYSMICON, SW_RESTORE, SW_SHOW,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_OVERLAPPED,
+    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 type HWineEventHook = *mut c_void;
@@ -139,6 +142,7 @@ const WM_APP_QUIT_THREAD: u32 = WM_APP + 13;
 const WM_APP_WAKE_EXISTING: u32 = WM_APP + 14;
 
 const TRAY_ICON_ID: u32 = 1;
+const TIMER_RETRY_TRAY_ICON: usize = 1;
 const MENU_OPEN: usize = 1001;
 const MENU_ACTIVATE: usize = 1002;
 const MENU_RESTORE: usize = 1003;
@@ -193,12 +197,18 @@ struct TrayShared {
     pending_balloon: Option<(String, String)>,
 }
 
+#[inline]
+fn is_existing_instance_mutex(mutex_is_null: bool, last_error: u32) -> bool {
+    last_error == ERROR_ALREADY_EXISTS || (mutex_is_null && last_error == ERROR_ACCESS_DENIED)
+}
+
 struct TrayWndState {
     hwnd: HWND,
     msg_taskbar_created: u32,
     icon_size: i32,
     icon_idle: HICON,
     icon_active: HICON,
+    icon_added: bool,
     win_event_hook: HWineEventHook,
     unhook_win_event: Option<UnhookWinEventFn>,
     active_state: bool,
@@ -220,7 +230,7 @@ impl TrayWndState {
         }
     }
 
-    fn add_icon(&mut self) {
+    fn add_icon(&mut self) -> bool {
         let icon = if self.active_state {
             self.ensure_active_icon()
         } else {
@@ -236,9 +246,9 @@ impl TrayWndState {
         nid.hIcon = icon;
         let len = (nid.szTip.len() - 1).min(tip.len());
         nid.szTip[..len].copy_from_slice(&tip[..len]);
-        unsafe {
-            Shell_NotifyIconW(NIM_ADD, &nid);
-        }
+        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 };
+        self.icon_added = ok;
+        ok
     }
 
     fn apply_update(&mut self) {
@@ -263,15 +273,33 @@ impl TrayWndState {
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = self.hwnd;
         nid.uID = TRAY_ICON_ID;
-        nid.uFlags = NIF_ICON | NIF_TIP;
         nid.hIcon = icon;
         let len = (nid.szTip.len() - 1).min(tip_wide.len());
         nid.szTip[..len].copy_from_slice(&tip_wide[..len]);
         unsafe {
-            if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+            if !self.icon_added {
                 nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.uCallbackMessage = WM_APP_TRAY;
-                Shell_NotifyIconW(NIM_ADD, &nid);
+                let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+                self.icon_added = added;
+                if added {
+                    KillTimer(self.hwnd, TIMER_RETRY_TRAY_ICON);
+                } else {
+                    SetTimer(self.hwnd, TIMER_RETRY_TRAY_ICON, 1000, None);
+                }
+            } else {
+                nid.uFlags = NIF_ICON | NIF_TIP;
+                if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+                    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                    nid.uCallbackMessage = WM_APP_TRAY;
+                    let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+                    self.icon_added = added;
+                    if added {
+                        KillTimer(self.hwnd, TIMER_RETRY_TRAY_ICON);
+                    } else {
+                        SetTimer(self.hwnd, TIMER_RETRY_TRAY_ICON, 1000, None);
+                    }
+                }
             }
         }
         self.sync_hotkey(snap.hotkey_enabled);
@@ -399,6 +427,9 @@ impl Drop for TrayWndState {
             unsafe { UnregisterHotKey(self.hwnd, HOTKEY_CLEAN_RAM_ID) };
             self.hotkey_registered = false;
         }
+        unsafe {
+            KillTimer(self.hwnd, TIMER_RETRY_TRAY_ICON);
+        }
         self.remove_icon();
         if !self.icon_idle.is_null() {
             unsafe { DestroyIcon(self.icon_idle) };
@@ -426,12 +457,28 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> LRESULT {
     if let Some(state) = tray_state(hwnd) {
         if state.msg_taskbar_created != 0 && msg == state.msg_taskbar_created {
-            state.add_icon();
+            if state.add_icon() {
+                KillTimer(hwnd, TIMER_RETRY_TRAY_ICON);
+                state.apply_update();
+            } else {
+                SetTimer(hwnd, TIMER_RETRY_TRAY_ICON, 1000, None);
+            }
             return 0;
         }
     }
 
     match msg {
+        WM_TIMER => {
+            if wparam == TIMER_RETRY_TRAY_ICON {
+                if let Some(state) = tray_state(hwnd) {
+                    if state.add_icon() {
+                        KillTimer(hwnd, TIMER_RETRY_TRAY_ICON);
+                        state.apply_update();
+                    }
+                }
+            }
+            0
+        }
         WM_APP_UPDATE => {
             if let Some(state) = tray_state(hwnd) {
                 state.apply_update();
@@ -539,11 +586,29 @@ impl TrayHandle {
 
             let mutex_name = to_wide_null(SINGLE_INSTANCE_MUTEX);
             let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
-            if GetLastError() == ERROR_ALREADY_EXISTS {
+            let last_err = GetLastError();
+            if is_existing_instance_mutex(mutex.is_null(), last_err) {
                 if wake_existing {
                     let cls = to_wide_null(TRAY_WINDOW_CLASS);
-                    let existing = FindWindowW(cls.as_ptr(), null());
+                    let mut existing = FindWindowW(cls.as_ptr(), null());
+                    if existing.is_null() {
+                        for _ in 0..10 {
+                            thread::sleep(std::time::Duration::from_millis(50));
+                            existing = FindWindowW(cls.as_ptr(), null());
+                            if !existing.is_null() {
+                                break;
+                            }
+                        }
+                    }
                     if !existing.is_null() {
+                        let mut existing_pid: u32 = 0;
+                        GetWindowThreadProcessId(existing, &mut existing_pid);
+                        let target = if existing_pid != 0 {
+                            existing_pid
+                        } else {
+                            u32::MAX
+                        };
+                        let _ = AllowSetForegroundWindow(target);
                         PostMessageW(existing, WM_APP_WAKE_EXISTING, 0, 0);
                     }
                 }
@@ -615,6 +680,20 @@ impl TrayHandle {
                     let icon_idle = icon::create_hicon(sm_size, false);
                     let msg_taskbar_created =
                         RegisterWindowMessageW(to_wide_null("TaskbarCreated").as_ptr());
+                    if msg_taskbar_created != 0 {
+                        let _ = ChangeWindowMessageFilterEx(
+                            hwnd,
+                            msg_taskbar_created,
+                            MSGFLT_ALLOW,
+                            null_mut(),
+                        );
+                    }
+                    let _ = ChangeWindowMessageFilterEx(
+                        hwnd,
+                        WM_APP_WAKE_EXISTING,
+                        MSGFLT_ALLOW,
+                        null_mut(),
+                    );
 
                     let (win_event_hook, unhook_win_event) =
                         if let Some((set_hook, unhook)) = load_win_event_fns() {
@@ -646,6 +725,7 @@ impl TrayHandle {
                         icon_size: sm_size,
                         icon_idle,
                         icon_active: null_mut(),
+                        icon_added: false,
                         win_event_hook,
                         unhook_win_event,
                         active_state: false,
@@ -654,7 +734,9 @@ impl TrayHandle {
                         shared: shared_thread,
                         callback: cb_arc,
                     });
-                    st.add_icon();
+                    if !st.add_icon() {
+                        SetTimer(hwnd, TIMER_RETRY_TRAY_ICON, 1000, None);
+                    }
                     st.sync_hotkey(initial_hotkey);
 
                     let raw_ptr = Box::into_raw(st);
@@ -765,6 +847,20 @@ impl Drop for TrayHandle {
     }
 }
 
+/// Restaure et place une fenêtre au premier plan sous Windows.
+pub fn bring_window_to_front(hwnd_raw: u64) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = hwnd_raw as HWND;
+        if IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
 /// Synchronise la barre de titre Windows (DWM) avec le thème sombre/clair.
 pub fn apply_dwm_dark_mode(hwnd_raw: u64, dark: bool) {
     if hwnd_raw == 0 {
@@ -872,5 +968,14 @@ mod tests {
         assert!(!fg_hook_should_emit(100, 1));
         assert!(!fg_hook_should_emit(250, 1));
         assert!(fg_hook_should_emit(251, 1));
+    }
+
+    #[test]
+    fn is_mutex_already_running_handles_exists_and_access_denied() {
+        assert!(is_existing_instance_mutex(false, ERROR_ALREADY_EXISTS));
+        assert!(is_existing_instance_mutex(true, ERROR_ALREADY_EXISTS));
+        assert!(is_existing_instance_mutex(true, ERROR_ACCESS_DENIED));
+        assert!(!is_existing_instance_mutex(false, ERROR_ACCESS_DENIED));
+        assert!(!is_existing_instance_mutex(false, 0));
     }
 }
