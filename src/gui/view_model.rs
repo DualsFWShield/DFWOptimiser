@@ -1064,12 +1064,12 @@ mod tests {
             baseline_ram_used_mb: None,
             last_counts: ActionCounts::default(),
             last_power_plan: None,
-            config: cfg,
+            config: std::sync::Arc::new(cfg),
             config_rev: 0,
             apps_rev: 0,
             services_rev: 0,
             games_rev: 0,
-            blocked_warnings: Vec::new(),
+            blocked_warnings: std::sync::Arc::new(Vec::new()),
             analyzed_apps: std::sync::Arc::new(analyzed_apps),
             auto_config_plan: None,
             last_auto_config_summary: None,
@@ -1098,10 +1098,10 @@ mod tests {
             installed_games: std::sync::Arc::new(Vec::new()),
             games_scanning: false,
             notification_seq: 0,
-            notices: Default::default(),
+            notices: std::sync::Arc::new(Default::default()),
             update_status: crate::gui::controller::UpdateStatus::Idle,
             update_restart_pending: false,
-            logs: Default::default(),
+            logs: std::sync::Arc::new(Default::default()),
         }
     }
 

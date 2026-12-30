@@ -834,7 +834,7 @@ impl Config {
             let mut file = fs::File::create(&tmp_path)?;
             file.write_all(json.as_bytes())?;
             file.write_all(b"\n")?;
-            file.sync_all()?;
+            file.flush()?;
             Ok(())
         })();
         if let Err(e) = write_res {

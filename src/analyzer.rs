@@ -351,6 +351,110 @@ pub fn aggregate_and_classify(
     apps
 }
 
+/// Reclassifie instantanément une liste d'applications déjà mesurées après modification de `config`
+/// (zéro appel système, zéro PDH, zéro `EnumWindows`).
+pub fn reclassify_apps(apps: &[AnalyzedApp], config: &Config) -> Vec<AnalyzedApp> {
+    let watch_set: HashSet<String> = config
+        .watch_processes
+        .iter()
+        .map(|w| safety::normalize_process_name(w))
+        .filter(|n| !n.is_empty())
+        .collect();
+    let whitelist_set: HashSet<String> = config
+        .whitelist_processes
+        .iter()
+        .map(|w| safety::normalize_process_name(w))
+        .filter(|n| !n.is_empty())
+        .collect();
+    let mut kill_rules_map: HashMap<String, &crate::config::ProcessRule> =
+        HashMap::with_capacity(config.kill_processes.len());
+    for rule in &config.kill_processes {
+        let norm = safety::normalize_process_name(&rule.name);
+        if !norm.is_empty() {
+            kill_rules_map.entry(norm).or_insert(rule);
+        }
+    }
+
+    let mut out = Vec::with_capacity(apps.len());
+    for prev in apps {
+        let mut next = prev.clone();
+        let friendly = safety::friendly_app_info(&next.name);
+        let status = if next.normalized_name == "idle" {
+            AppStopStatus::Protected("processus système inactif")
+        } else if let Some(reason) = safety::denylist_reason_process(&next.name) {
+            AppStopStatus::Protected(reason)
+        } else if watch_set.contains(&next.normalized_name) {
+            AppStopStatus::Protected("jeu surveillé (watch_processes)")
+        } else if whitelist_set.contains(&next.normalized_name) {
+            AppStopStatus::Whitelisted
+        } else if let Some(rule) = kill_rules_map.get(&next.normalized_name) {
+            if rule.enabled {
+                AppStopStatus::KillEnabled
+            } else {
+                AppStopStatus::KillDisabled
+            }
+        } else if next.safe_to_kill {
+            AppStopStatus::StoppableCandidate
+        } else if next.is_windows_internal {
+            AppStopStatus::BackgroundOther
+        } else if next.has_visible_window
+            || next.window_title.is_some()
+            || friendly.is_some()
+            || next.ram_mb >= 25
+            || next.cpu_percent >= 1.0
+            || next.gpu_percent >= 1.0
+            || next.vram_mb >= 15
+        {
+            AppStopStatus::StoppableCandidate
+        } else {
+            AppStopStatus::BackgroundOther
+        };
+
+        let was_protected = matches!(prev.status, AppStopStatus::Protected(_));
+        let now_protected = matches!(status, AppStopStatus::Protected(_));
+        if friendly.is_none() && was_protected != now_protected {
+            if now_protected {
+                next.display_name = prettify_exe_name(&next.name);
+                next.app_role = "Protégé".to_string();
+            } else if next.is_windows_internal {
+                next.display_name = prettify_exe_name(&next.name);
+                next.app_role = "Système Windows".to_string();
+            } else if let Some(ref title) = next.window_title {
+                let role = if next.has_visible_window {
+                    "App ouverte"
+                } else {
+                    "App tray"
+                };
+                next.display_name = truncate_title(title, 34);
+                next.app_role = role.to_string();
+            } else {
+                next.display_name = prettify_exe_name(&next.name);
+                next.app_role = if matches!(status, AppStopStatus::StoppableCandidate) {
+                    "App arrière-plan".to_string()
+                } else {
+                    "Processus fond".to_string()
+                };
+            }
+        } else if friendly.is_none() && !now_protected && !next.is_windows_internal && next.window_title.is_none() {
+            next.app_role = if matches!(status, AppStopStatus::StoppableCandidate) {
+                "App arrière-plan".to_string()
+            } else {
+                "Processus fond".to_string()
+            };
+        }
+
+        next.stoppable = matches!(
+            status,
+            AppStopStatus::KillEnabled
+                | AppStopStatus::KillDisabled
+                | AppStopStatus::StoppableCandidate
+        );
+        next.status = status;
+        out.push(next);
+    }
+    out
+}
+
 /// Trie la liste d'applications selon le critère choisi.
 pub fn sort_apps(apps: &mut [AnalyzedApp], mode: SortMode) {
     apps.sort_by(|a, b| {
@@ -1458,5 +1562,66 @@ mod tests {
         let apps = aggregate_and_classify(&processes, &HashMap::new(), &HashMap::new(), &cfg);
         let chrome = apps.iter().find(|a| a.normalized_name == "chrome").unwrap();
         assert_eq!(chrome.status, AppStopStatus::KillDisabled);
+    }
+
+    #[test]
+    fn reclassify_apps_updates_statuses_instantly_without_os_calls() {
+        let mut cfg = Config::default();
+        cfg.kill_processes.retain(|r| safety::normalize_process_name(&r.name) != "chrome");
+        let processes = vec![
+            RunningProcess {
+                pid: 100,
+                parent_pid: 1,
+                name: "chrome.exe".to_string(),
+            },
+            RunningProcess {
+                pid: 101,
+                parent_pid: 1,
+                name: "MyCustomApp.exe".to_string(),
+            },
+        ];
+        let base = aggregate_and_classify(&processes, &HashMap::new(), &HashMap::new(), &cfg);
+        assert_eq!(
+            base.iter().find(|a| a.normalized_name == "chrome").unwrap().status,
+            AppStopStatus::StoppableCandidate
+        );
+
+        // Toggle kill ON
+        cfg.kill_processes.push(crate::config::ProcessRule {
+            name: "chrome.exe".to_string(),
+            category: ResourceCategory::Ram,
+            enabled: true,
+            force_kill: false,
+            relaunch_on_exit: true,
+            note: String::new(),
+        });
+        let r1 = reclassify_apps(&base, &cfg);
+        assert_eq!(
+            r1.iter().find(|a| a.normalized_name == "chrome").unwrap().status,
+            AppStopStatus::KillEnabled
+        );
+
+        // Toggle kill OFF
+        cfg.kill_processes.last_mut().unwrap().enabled = false;
+        let r2 = reclassify_apps(&r1, &cfg);
+        assert_eq!(
+            r2.iter().find(|a| a.normalized_name == "chrome").unwrap().status,
+            AppStopStatus::KillDisabled
+        );
+
+        // Add to whitelist
+        cfg.whitelist_processes.push("chrome.exe".to_string());
+        let r3 = reclassify_apps(&r2, &cfg);
+        let c3 = r3.iter().find(|a| a.normalized_name == "chrome").unwrap();
+        assert_eq!(c3.status, AppStopStatus::Whitelisted);
+        assert!(!c3.stoppable);
+
+        // Watch process marks as Protected
+        cfg.watch_processes.push("MyCustomApp.exe".to_string());
+        let r4 = reclassify_apps(&r3, &cfg);
+        let m4 = r4.iter().find(|a| a.normalized_name == "mycustomapp").unwrap();
+        assert!(matches!(m4.status, AppStopStatus::Protected(_)));
+        assert_eq!(m4.app_role, "Protégé");
+        assert!(!m4.stoppable);
     }
 }

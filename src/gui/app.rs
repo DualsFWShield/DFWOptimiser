@@ -205,11 +205,22 @@ fn event_stream() -> impl Stream<Item = Message> {
     let rx = EVENT_RX
         .get()
         .and_then(|m| m.lock().ok().and_then(|mut g| g.take()));
-    iced::futures::stream::unfold(rx, |mut maybe_rx| async move {
+    iced::futures::stream::unfold((rx, None::<AppEvent>), |(mut maybe_rx, mut pending)| async move {
         use iced::futures::StreamExt;
+        if let Some(ev) = pending.take() {
+            return Some((Message::External(ev), (maybe_rx, None)));
+        }
         let rx = maybe_rx.as_mut()?;
         let ev = rx.next().await?;
-        Some((Message::External(ev), maybe_rx))
+        if matches!(ev, AppEvent::StateUpdated) {
+            while let Ok(next_ev) = rx.try_recv() {
+                if !matches!(next_ev, AppEvent::StateUpdated) {
+                    pending = Some(next_ev);
+                    break;
+                }
+            }
+        }
+        Some((Message::External(ev), (maybe_rx, pending)))
     })
 }
 
@@ -232,6 +243,7 @@ enum Message {
     WindowOpened(window::Id),
     RawWindowId(window::Id, u64),
     WindowFocusChanged(window::Id, bool),
+    WindowResized(Size),
     WindowClosed(window::Id),
     CloseRequested(window::Id),
     SelectTab(NavTab),
@@ -317,6 +329,8 @@ struct DfwApp {
     window_id: Option<window::Id>,
     window_raw_hwnd: u64,
     window_focused: bool,
+    window_size: Size,
+    last_view_needs: (bool, bool),
     last_active_icon: bool,
     last_notif_seq: u64,
     logo_idle: svg::Handle,
@@ -532,11 +546,28 @@ impl DfwApp {
         }
     }
 
+    fn sync_active_view_needs(&mut self) {
+        let needs_apps =
+            self.tab == NavTab::Apps || self.tab == NavTab::Games || self.onboarding_open;
+        let needs_services = (self.tab == NavTab::System
+            && self.sub_system == SystemSubTab::Services)
+            || self.onboarding_open;
+        let pair = (needs_apps, needs_services);
+        if pair != self.last_view_needs {
+            self.last_view_needs = pair;
+            self.controller.send(WorkerCommand::SetActiveView {
+                needs_apps,
+                needs_services,
+            });
+        }
+    }
+
     fn open_onboarding_at(&mut self, step: usize) {
         self.onboarding_open = true;
         self.onboarding_step = step.min(opti::onboarding_step_count().saturating_sub(1));
         self.onboarding_applied_now = false;
         self.onboarding_plan_synced = false;
+        self.sync_active_view_needs();
         self.controller.send(WorkerCommand::PreviewAutoConfigure);
     }
 
@@ -815,6 +846,8 @@ fn boot() -> (DfwApp, Task<Message>) {
         window_id: None,
         window_raw_hwnd: 0,
         window_focused: false,
+        window_size: DEFAULT_WINDOW_SIZE,
+        last_view_needs: (false, false),
         last_active_icon: false,
         last_notif_seq: payload.initial_notif_seq.max(initial_notif_seq),
         logo_idle,
@@ -920,6 +953,9 @@ fn subscription(_app: &DfwApp) -> Subscription<Message> {
             }
             iced::Event::Window(window::Event::Unfocused) => {
                 Some(Message::WindowFocusChanged(id, false))
+            }
+            iced::Event::Window(window::Event::Resized(size)) => {
+                Some(Message::WindowResized(size))
             }
             iced::Event::Window(window::Event::Closed) => Some(Message::WindowClosed(id)),
             _ => None,
@@ -1038,6 +1074,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.sync_tray();
             app.refresh_view_caches();
             app.sync_pinned_order(true);
+            app.sync_active_view_needs();
             if !app.snap.config.onboarding_completed && !app.onboarding_dismissed_session {
                 app.open_onboarding_at(0);
             }
@@ -1061,6 +1098,14 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                     hwnd: app.window_raw_hwnd,
                     foreground: focused,
                 });
+            }
+            Task::none()
+        }
+        Message::WindowResized(size) => {
+            if (size.width - app.window_size.width).abs() > 0.5
+                || (size.height - app.window_size.height).abs() > 0.5
+            {
+                app.window_size = size;
             }
             Task::none()
         }
@@ -1094,6 +1139,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         }
         Message::SelectTab(tab) => {
             app.tab = tab;
+            app.sync_active_view_needs();
             if app.refresh_view_caches() {
                 app.sync_pinned_order(false);
             }
@@ -1113,6 +1159,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         }
         Message::SelectAppsSub(sub) => {
             app.sub_apps = sub;
+            app.sync_active_view_needs();
             if app.refresh_view_caches() {
                 app.sync_pinned_order(false);
             }
@@ -1120,11 +1167,13 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         }
         Message::SelectCleanSub(sub) => {
             app.sub_clean = sub;
+            app.sync_active_view_needs();
             app.maybe_load_disk();
             Task::none()
         }
         Message::SelectSystemSub(sub) => {
             app.sub_system = sub;
+            app.sync_active_view_needs();
             let _ = app.refresh_view_caches();
             if sub == SystemSubTab::GamerCheck
                 && app.snap.gamer_report.is_none()
@@ -1145,6 +1194,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             if let Some(v) = ss {
                 app.sub_system = v;
             }
+            app.sync_active_view_needs();
             if app.refresh_view_caches() {
                 app.sync_pinned_order(false);
             }
@@ -1538,6 +1588,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.onboarding_selected_apps.shrink_to_fit();
             app.onboarding_selected_services.clear();
             app.onboarding_selected_services.shrink_to_fit();
+            app.sync_active_view_needs();
             app.controller.send(WorkerCommand::SetOnboardingCompleted(true));
             Task::none()
         }
@@ -1548,6 +1599,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.onboarding_selected_apps.shrink_to_fit();
             app.onboarding_selected_services.clear();
             app.onboarding_selected_services.shrink_to_fit();
+            app.sync_active_view_needs();
             app.controller.send(WorkerCommand::SetOnboardingCompleted(true));
             Task::none()
         }
@@ -1561,6 +1613,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.controller.send(WorkerCommand::SetOnboardingCompleted(true));
             app.tab = NavTab::Apps;
             app.sub_apps = AppsSubTab::Analyze;
+            app.sync_active_view_needs();
             Task::none()
         }
         Message::OnboardingRescan => {
@@ -1620,7 +1673,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
 
 fn view<'a>(app: &'a DfwApp, _id: window::Id) -> Element<'a, Message> {
     let p = app.palette();
-    let root = iced::widget::responsive(move |size| view_for_size(app, p, size));
+    let root = view_for_size(app, p, app.window_size);
     let base = container(root)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -5302,17 +5355,6 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
     .padding(3)
     .style(move |_| theme::segmented_wrap(p));
 
-    let is_win = |cat: &str| {
-        let l = cat.to_ascii_lowercase();
-        l == "windows" || l.contains("storage (by windows)")
-    };
-    let is_browser = |cat: &str| {
-        let l = cat.to_ascii_lowercase();
-        ["chrome", "edge", "firefox", "brave", "opera", "vivaldi", "arc", "safari"]
-            .iter()
-            .any(|k| l.contains(k))
-    };
-
     let q = app.disk_search.trim().to_ascii_lowercase();
     let list_el: Element<'a, Message> = if !app.snap.disk_loaded && app.snap.disk_busy {
         widgets::empty_state(
@@ -5340,16 +5382,12 @@ fn view_disk<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                 {
                     continue
                 }
-                DiskFilter::Windows if !is_win(&e.category) => continue,
-                DiskFilter::Browsers if !is_browser(&e.category) => continue,
-                DiskFilter::Apps if is_win(&e.category) || is_browser(&e.category) => continue,
+                DiskFilter::Windows if !e.is_windows => continue,
+                DiskFilter::Browsers if !e.is_browser => continue,
+                DiskFilter::Apps if e.is_windows || e.is_browser => continue,
                 _ => {}
             }
-            if !q.is_empty()
-                && !e.name.to_ascii_lowercase().contains(&q)
-                && !e.category.to_ascii_lowercase().contains(&q)
-                && !e.summary_fr.to_ascii_lowercase().contains(&q)
-            {
+            if !q.is_empty() && !e.search_haystack_lower.contains(&q) {
                 continue;
             }
             count += 1;
@@ -6928,7 +6966,7 @@ fn view_logs_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
                     .color(p.text_faint),
             );
         } else {
-            for line in &app.snap.logs {
+            for line in app.snap.logs.iter() {
                 let color = if line.contains("[ERREUR]") || line.contains(" ERR]") {
                     p.danger
                 } else if line.contains("[SECURITE]") || line.contains("[AVERTISSEMENT]") {
@@ -6981,8 +7019,8 @@ fn view_logs_card<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
 
 pub fn run(mut opts: GuiOptions) -> Result<(), String> {
     // Doit être appelé avant de démarrer le moindre thread (garantie sound de set_var).
-    if std::env::var_os("ICED_BACKEND").is_none() {
-        std::env::set_var("ICED_BACKEND", "tiny-skia");
+    if std::env::var_os("ICED_BACKEND").is_none() && std::env::var_os("WGPU_BACKEND").is_none() {
+        std::env::set_var("WGPU_BACKEND", "dx12");
     }
 
     let (sink, headless_rx, initial_iced): (

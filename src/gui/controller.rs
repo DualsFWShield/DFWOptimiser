@@ -168,6 +168,10 @@ pub enum WorkerCommand {
     ToggleNetworkRelay,
     ReloadConfig,
     PollDetectionNow,
+    SetActiveView {
+        needs_apps: bool,
+        needs_services: bool,
+    },
     Shutdown,
 }
 
@@ -180,6 +184,9 @@ pub struct DiskEntryView {
     pub warning: Option<String>,
     pub source_label: String,
     pub is_volume_cache: bool,
+    pub is_windows: bool,
+    pub is_browser: bool,
+    pub search_haystack_lower: String,
     pub default_checked: bool,
     pub safe_default: bool,
     pub summary_fr: String,
@@ -261,16 +268,16 @@ pub struct UiSnapshot {
     pub baseline_ram_used_mb: Option<u64>,
     pub last_counts: ActionCounts,
     pub last_power_plan: Option<String>,
-    pub config: Config,
+    pub config: Arc<Config>,
     pub config_rev: u64,
     pub apps_rev: u64,
     pub services_rev: u64,
     pub games_rev: u64,
-    pub blocked_warnings: Vec<String>,
+    pub blocked_warnings: Arc<Vec<String>>,
     pub analyzed_apps: Arc<Vec<AnalyzedApp>>,
     pub auto_config_plan: Option<Arc<crate::auto_config::AutoConfigurePlan>>,
     pub last_auto_config_summary: Option<crate::auto_config::AutoConfigureSummary>,
-    pub last_memory_clean: Option<MemoryCleanReport>,
+    pub last_memory_clean: Option<Arc<MemoryCleanReport>>,
     pub memory_clean_in_progress: bool,
     pub disk_entries: Arc<Vec<DiskEntryView>>,
     /// Incrémenté à chaque modification de `disk_entries` pour limiter la taille des payloads IPC.
@@ -298,10 +305,10 @@ pub struct UiSnapshot {
     pub games_scanning: bool,
     pub notification_seq: u64,
     /// File ordonnée des notifications émises depuis le dernier rafraîchissement UI.
-    pub notices: VecDeque<UiNotice>,
+    pub notices: Arc<VecDeque<UiNotice>>,
     pub update_status: UpdateStatus,
     pub update_restart_pending: bool,
-    pub logs: VecDeque<String>,
+    pub logs: Arc<VecDeque<String>>,
 }
 
 impl UiSnapshot {
@@ -318,12 +325,12 @@ impl UiSnapshot {
             baseline_ram_used_mb: None,
             last_counts: ActionCounts::default(),
             last_power_plan: None,
-            config,
+            config: Arc::new(config),
             config_rev: 0,
             apps_rev: 0,
             services_rev: 0,
             games_rev: 0,
-            blocked_warnings: Vec::new(),
+            blocked_warnings: Arc::new(Vec::new()),
             analyzed_apps: Arc::new(Vec::new()),
             auto_config_plan: None,
             last_auto_config_summary: None,
@@ -352,10 +359,10 @@ impl UiSnapshot {
             installed_games: Arc::new(Vec::new()),
             games_scanning: false,
             notification_seq: 0,
-            notices: VecDeque::new(),
+            notices: Arc::new(VecDeque::new()),
             update_status: UpdateStatus::Idle,
             update_restart_pending: false,
-            logs: VecDeque::with_capacity(MAX_LOG_LINES),
+            logs: Arc::new(VecDeque::with_capacity(MAX_LOG_LINES)),
         }
     }
 
@@ -365,10 +372,11 @@ impl UiSnapshot {
         let m = (secs / 60) % 60;
         let s = secs % 60;
         let line = format!("[{h:02}:{m:02}:{s:02}] {}", msg.into());
-        if self.logs.len() >= MAX_LOG_LINES {
-            self.logs.pop_front();
+        let logs = Arc::make_mut(&mut self.logs);
+        if logs.len() >= MAX_LOG_LINES {
+            logs.pop_front();
         }
-        self.logs.push_back(line);
+        logs.push_back(line);
     }
 
     pub fn formatted_logs_crlf(&self) -> String {
@@ -495,10 +503,11 @@ fn notify_user(
         title: title.into(),
         body: body.into(),
     };
-    if s.notices.len() >= MAX_NOTICES {
-        s.notices.pop_front();
+    let notices = Arc::make_mut(&mut s.notices);
+    if notices.len() >= MAX_NOTICES {
+        notices.pop_front();
     }
-    s.notices.push_back(notice);
+    notices.push_back(notice);
 }
 
 /// Met à jour les statistiques cumulées dans le snapshot et les persiste sur disque.
@@ -1521,7 +1530,7 @@ fn run_memory_clean(
                 s.push_log(format!("[RAM ERR] {} : {err}", outcome.area.label_fr()));
             }
         }
-        s.last_memory_clean = Some(report);
+        s.last_memory_clean = Some(Arc::new(report));
         if send_notif {
             if all_failed {
                 notify_user(s, NoticeTone::Error, "DFWOptimizer — Nettoyage RAM", notif_body);
@@ -1559,7 +1568,7 @@ fn run_in_game_standby_clean(
                 s.push_log(format!("[RAM ERR] {} : {err}", outcome.area.label_fr()));
             }
         }
-        s.last_memory_clean = Some(report);
+        s.last_memory_clean = Some(Arc::new(report));
         if send_notif {
             notify_user(
                 s,
@@ -1687,7 +1696,7 @@ fn run_activation_with(
                         }
                     }
                     notif_body = mc_line;
-                    s.last_memory_clean = Some(mc);
+                    s.last_memory_clean = Some(Arc::new(mc));
                 }
                 if send_notif {
                     notify_user(s, NoticeTone::Success, done_title, notif_body);
@@ -2049,6 +2058,20 @@ fn build_disk_views(
         if selected {
             total = total.saturating_add(bytes);
         }
+        let cat_lower = category.to_ascii_lowercase();
+        let is_windows = cat_lower == "windows" || cat_lower.contains("storage (by windows)");
+        let is_browser = ["chrome", "edge", "firefox", "brave", "opera", "vivaldi", "arc", "safari"]
+            .iter()
+            .any(|k| cat_lower.contains(k));
+        let mut search_haystack_lower = String::with_capacity(
+            entry.name.len() + category.len() + desc.summary_fr.len() + 2,
+        );
+        search_haystack_lower.push_str(&entry.name);
+        search_haystack_lower.push('\0');
+        search_haystack_lower.push_str(&category);
+        search_haystack_lower.push('\0');
+        search_haystack_lower.push_str(&desc.summary_fr);
+        search_haystack_lower.make_ascii_lowercase();
         views.push(DiskEntryView {
             name: entry.name.clone(),
             category,
@@ -2056,6 +2079,9 @@ fn build_disk_views(
             warning: entry.warning.clone(),
             source_label: entry.source_label.clone(),
             is_volume_cache: entry.volume_cache.is_some(),
+            is_windows,
+            is_browser,
+            search_haystack_lower,
             default_checked: desc.safe_default,
             safe_default: desc.safe_default,
             summary_fr: desc.summary_fr,
@@ -2813,6 +2839,8 @@ fn worker_loop(
     let mut live_sampler = metrics::LiveMetricsSampler::new();
     let mut ui_hwnd: u64 = 0;
     let mut ui_focused_hint: bool = !opts.start_minimized;
+    let mut ui_needs_apps: bool = false;
+    let mut ui_needs_services: bool = false;
     let mut was_foreground = false;
     let mut last_live_tick = Instant::now();
     let mut last_analyzer_tick = Instant::now();
@@ -2831,9 +2859,9 @@ fn worker_loop(
             }
             let warnings = warnings_from_report(&report);
             update_and_notify(&shared, notify.as_ref(), |s| {
-                s.config = cfg.clone();
+                s.config = Arc::new(cfg.clone());
                 s.config_rev = s.config_rev.wrapping_add(1);
-                s.blocked_warnings = warnings.clone();
+                s.blocked_warnings = Arc::new(warnings.clone());
                 s.push_log(format!(
                     "Configuration chargée : {}",
                     opts.config_path.display()
@@ -2883,25 +2911,10 @@ fn worker_loop(
         });
         win_utils::trim_current_process_working_set();
     } else {
-        let (initial_metrics, initial_apps, initial_services) = std::thread::scope(|scope| {
-            let h_apps = scope.spawn(|| analyzer.sample(&active_config));
-            let h_svcs = scope.spawn(|| Arc::new(optimizer::enumerate_windows_services()));
-            let initial_metrics = live_sampler.sample_live();
-            (
-                initial_metrics,
-                h_apps.join().unwrap_or_default(),
-                h_svcs.join().unwrap_or_else(|_| Arc::new(Vec::new())),
-            )
-        });
+        let initial_metrics = live_sampler.sample_live();
         last_live_tick = Instant::now();
-        last_analyzer_tick = last_live_tick;
-        last_services_tick = last_live_tick;
         update_and_notify(&shared, notify.as_ref(), |s| {
             s.metrics = initial_metrics;
-            s.analyzed_apps = Arc::new(initial_apps);
-            s.apps_rev = s.apps_rev.wrapping_add(1);
-            s.live_services = initial_services;
-            s.services_rev = s.services_rev.wrapping_add(1);
             s.push_log("Surveillance passive et analyseur temps réel prêts.");
         });
     }
@@ -2949,29 +2962,79 @@ fn worker_loop(
                         update_and_notify(&shared, notify.as_ref(), |s| {
                             s.metrics = live_metrics;
                         });
-                        let need_services = {
-                            let s = shared.lock().unwrap();
-                            s.live_services.is_empty()
-                        };
-                        let live_apps = analyzer.sample(&active_config);
-                        let live_svcs = if need_services {
-                            last_services_tick = Instant::now();
-                            Some(Arc::new(optimizer::enumerate_windows_services()))
-                        } else {
-                            None
-                        };
-                        last_analyzer_tick = Instant::now();
-                        update_and_notify(&shared, notify.as_ref(), |s| {
-                            s.analyzed_apps = Arc::new(live_apps);
-                            s.apps_rev = s.apps_rev.wrapping_add(1);
-                            if let Some(svcs) = live_svcs {
-                                s.live_services = svcs;
-                                s.services_rev = s.services_rev.wrapping_add(1);
-                            }
-                        });
+                        if ui_needs_apps || ui_needs_services {
+                            let need_services = ui_needs_services && {
+                                let s = shared.lock().unwrap();
+                                s.live_services.is_empty()
+                            };
+                            let live_apps = if ui_needs_apps {
+                                last_analyzer_tick = Instant::now();
+                                Some(analyzer.sample(&active_config))
+                            } else {
+                                None
+                            };
+                            let live_svcs = if need_services {
+                                last_services_tick = Instant::now();
+                                Some(Arc::new(optimizer::enumerate_windows_services()))
+                            } else {
+                                None
+                            };
+                            update_and_notify(&shared, notify.as_ref(), |s| {
+                                if let Some(apps) = live_apps {
+                                    s.analyzed_apps = Arc::new(apps);
+                                    s.apps_rev = s.apps_rev.wrapping_add(1);
+                                }
+                                if let Some(svcs) = live_svcs {
+                                    s.live_services = svcs;
+                                    s.services_rev = s.services_rev.wrapping_add(1);
+                                }
+                            });
+                        }
                     } else if !now_fg && was_foreground {
                         was_foreground = false;
                         live_sampler.reset_baselines();
+                    }
+                }
+                WorkerCommand::SetActiveView {
+                    needs_apps,
+                    needs_services,
+                } => {
+                    ui_needs_apps = needs_apps;
+                    ui_needs_services = needs_services;
+                    let now_fg = is_window_open_and_foreground(ui_hwnd, ui_focused_hint);
+                    if now_fg {
+                        let (apps_empty, svcs_empty) = {
+                            let s = shared.lock().unwrap();
+                            (s.analyzed_apps.is_empty(), s.live_services.is_empty())
+                        };
+                        let do_apps = needs_apps
+                            && (apps_empty || last_analyzer_tick.elapsed() >= Duration::from_secs(2));
+                        let do_svcs = needs_services
+                            && (svcs_empty || last_services_tick.elapsed() >= Duration::from_secs(5));
+                        if do_apps || do_svcs {
+                            let live_apps = if do_apps {
+                                last_analyzer_tick = Instant::now();
+                                Some(analyzer.sample(&active_config))
+                            } else {
+                                None
+                            };
+                            let live_svcs = if do_svcs {
+                                last_services_tick = Instant::now();
+                                Some(Arc::new(optimizer::enumerate_windows_services()))
+                            } else {
+                                None
+                            };
+                            update_and_notify(&shared, notify.as_ref(), |s| {
+                                if let Some(apps) = live_apps {
+                                    s.analyzed_apps = Arc::new(apps);
+                                    s.apps_rev = s.apps_rev.wrapping_add(1);
+                                }
+                                if let Some(svcs) = live_svcs {
+                                    s.live_services = svcs;
+                                    s.services_rev = s.services_rev.wrapping_add(1);
+                                }
+                            });
+                        }
                     }
                 }
                 WorkerCommand::PollDetectionNow => {
@@ -3224,30 +3287,41 @@ fn worker_loop(
                     });
                 }
                 WorkerCommand::ToggleDiskEntry(name) => {
-                    let target_opt = {
+                    let toggle_res = {
                         let c = disk_cache.lock().unwrap();
                         c.entries
                             .iter()
-                            .find(|e| e.name.eq_ignore_ascii_case(&name))
-                            .cloned()
+                            .position(|e| e.name.eq_ignore_ascii_case(&name))
+                            .map(|idx| {
+                                let entry_name = c.entries[idx].name.clone();
+                                let next_sel = active_config.disk_cleaner.toggle_entry(&c.entries[idx]);
+                                let active_preset = active_config.disk_cleaner.active_preset(&c.entries);
+                                (idx, entry_name, next_sel, active_preset)
+                            })
                     };
-                    if let Some(entry) = target_opt {
-                        let next_sel = active_config.disk_cleaner.toggle_entry(&entry);
+                    if let Some((idx, entry_name, next_sel, active_preset)) = toggle_res {
                         let _ = active_config.save_to_path(&opts.config_path);
-                        let (views, total, active_preset) = {
-                            let c = disk_cache.lock().unwrap();
-                            build_disk_views(&c, &active_config)
-                        };
                         update_and_notify(&shared, notify.as_ref(), |s| {
-                            s.config = active_config.clone();
+                            s.config = Arc::new(active_config.clone());
                             s.config_rev = s.config_rev.wrapping_add(1);
-                            s.disk_entries = Arc::new(views);
+                            let entries_mut = Arc::make_mut(&mut s.disk_entries);
+                            if let Some(view) = entries_mut.get_mut(idx) {
+                                if view.selected != next_sel {
+                                    view.selected = next_sel;
+                                    if next_sel {
+                                        s.disk_reclaimable_bytes =
+                                            s.disk_reclaimable_bytes.saturating_add(view.bytes);
+                                    } else {
+                                        s.disk_reclaimable_bytes =
+                                            s.disk_reclaimable_bytes.saturating_sub(view.bytes);
+                                    }
+                                }
+                            }
                             s.disk_version = s.disk_version.wrapping_add(1);
                             s.disk_active_preset = active_preset;
-                            s.disk_reclaimable_bytes = total;
                             s.push_log(format!(
                                 "[DISQUE] '{}' : {}",
-                                entry.name,
+                                entry_name,
                                 if next_sel { "sélectionné" } else { "désélectionné" }
                             ));
                         });
@@ -3271,7 +3345,7 @@ fn worker_loop(
                         };
                         let selected = views.iter().filter(|v| v.selected).count();
                         update_and_notify(&shared, notify.as_ref(), |s| {
-                            s.config = active_config.clone();
+                            s.config = Arc::new(active_config.clone());
                             s.config_rev = s.config_rev.wrapping_add(1);
                             s.disk_entries = Arc::new(views);
                             s.disk_version = s.disk_version.wrapping_add(1);
@@ -3299,7 +3373,7 @@ fn worker_loop(
                         build_disk_views(&c, &active_config)
                     };
                     update_and_notify(&shared, notify.as_ref(), |s| {
-                        s.config = active_config.clone();
+                        s.config = Arc::new(active_config.clone());
                         s.config_rev = s.config_rev.wrapping_add(1);
                         s.disk_entries = Arc::new(views);
                         s.disk_version = s.disk_version.wrapping_add(1);
@@ -3589,9 +3663,9 @@ fn worker_loop(
                             )
                             .to_string();
                             update_and_notify(&shared, notify.as_ref(), |s| {
-                                s.config = active_config.clone();
+                                s.config = Arc::new(active_config.clone());
                                 s.config_rev = s.config_rev.wrapping_add(1);
-                                s.blocked_warnings = warnings;
+                                s.blocked_warnings = Arc::new(warnings);
                                 s.analyzed_apps = Arc::new(apps);
                                 s.apps_rev = s.apps_rev.wrapping_add(1);
                                 s.live_services = svcs_arc;
@@ -3711,9 +3785,9 @@ fn worker_loop(
                                 let refreshed = analyzer.sample(&active_config);
                                 let label = src.display().to_string();
                                 update_and_notify(&shared, notify.as_ref(), |s| {
-                                    s.config = active_config.clone();
+                                    s.config = Arc::new(active_config.clone());
                                     s.config_rev = s.config_rev.wrapping_add(1);
-                                    s.blocked_warnings = warnings.clone();
+                                    s.blocked_warnings = Arc::new(warnings.clone());
                                     s.analyzed_apps = Arc::new(refreshed);
                                     s.apps_rev = s.apps_rev.wrapping_add(1);
                                     s.push_log(format!("[CONFIG] Importée depuis {label}"));
@@ -3811,7 +3885,25 @@ fn worker_loop(
                                     .validate()
                                     .map(|r| warnings_from_report(&r))
                                     .unwrap_or_default();
-                                let refreshed = analyzer.sample(&active_config);
+                                let needs_reclassify = matches!(
+                                    cmd,
+                                    WorkerCommand::ToggleProcess(_)
+                                        | WorkerCommand::ToggleForceKill(_)
+                                        | WorkerCommand::ToggleRelaunch(_)
+                                        | WorkerCommand::ToggleAutoRelaunchAll
+                                        | WorkerCommand::SetAllRelaunch(_)
+                                        | WorkerCommand::AddRelaunchExclusion(_)
+                                        | WorkerCommand::RemoveRelaunchExclusion(_)
+                                        | WorkerCommand::RemoveKillProcess(_)
+                                        | WorkerCommand::ToggleKillByName { .. }
+                                        | WorkerCommand::ArmAllStk { .. }
+                                        | WorkerCommand::AddToWhitelist { .. }
+                                        | WorkerCommand::RemoveFromWhitelist { .. }
+                                        | WorkerCommand::AddGameWhitelist { .. }
+                                        | WorkerCommand::RemoveGameWhitelist { .. }
+                                        | WorkerCommand::AddGameKill { .. }
+                                        | WorkerCommand::RemoveGameKill { .. }
+                                );
                                 let is_arm_stk = matches!(cmd, WorkerCommand::ArmAllStk { .. });
                                 let is_toggle_startup =
                                     matches!(cmd, WorkerCommand::ToggleStartWithWindows);
@@ -3821,11 +3913,17 @@ fn worker_loop(
                                         s.gamer_report.is_some() && !s.gamer_busy
                                     };
                                 update_and_notify(&shared, notify.as_ref(), |s| {
-                                    s.config = active_config.clone();
+                                    s.config = Arc::new(active_config.clone());
                                     s.config_rev = s.config_rev.wrapping_add(1);
-                                    s.blocked_warnings = warnings;
-                                    s.analyzed_apps = Arc::new(refreshed);
-                                    s.apps_rev = s.apps_rev.wrapping_add(1);
+                                    s.blocked_warnings = Arc::new(warnings);
+                                    if needs_reclassify && !s.analyzed_apps.is_empty() {
+                                        let reclassified = crate::analyzer::reclassify_apps(
+                                            &s.analyzed_apps,
+                                            &active_config,
+                                        );
+                                        s.analyzed_apps = Arc::new(reclassified);
+                                        s.apps_rev = s.apps_rev.wrapping_add(1);
+                                    }
                                     s.push_log(format!("Config enregistrée — {note}"));
                                     if is_arm_stk {
                                         notify_user(
@@ -3880,13 +3978,18 @@ fn worker_loop(
                             active_config.stop_grace_secs,
                         );
                         let warnings = warnings_from_report(&report);
-                        let refreshed = analyzer.sample(&active_config);
                         update_and_notify(&shared, notify.as_ref(), |s| {
-                            s.config = active_config.clone();
+                            s.config = Arc::new(active_config.clone());
                             s.config_rev = s.config_rev.wrapping_add(1);
-                            s.blocked_warnings = warnings.clone();
-                            s.analyzed_apps = Arc::new(refreshed);
-                            s.apps_rev = s.apps_rev.wrapping_add(1);
+                            s.blocked_warnings = Arc::new(warnings.clone());
+                            if !s.analyzed_apps.is_empty() {
+                                let reclassified = crate::analyzer::reclassify_apps(
+                                    &s.analyzed_apps,
+                                    &active_config,
+                                );
+                                s.analyzed_apps = Arc::new(reclassified);
+                                s.apps_rev = s.apps_rev.wrapping_add(1);
+                            }
                             s.push_log("Configuration rechargée depuis le disque.");
                             for w in warnings {
                                 s.push_log(format!("[SECURITE] {w}"));
@@ -4176,7 +4279,7 @@ fn worker_loop(
                             bg_changed = true;
                         }
                         if let Some(ref cfg_snapshot) = learned_snapshot {
-                            s.config = cfg_snapshot.clone();
+                            s.config = Arc::new(cfg_snapshot.clone());
                             s.config_rev = s.config_rev.wrapping_add(1);
                             bg_changed = true;
                         }
@@ -4190,10 +4293,10 @@ fn worker_loop(
                 let is_fg_now = is_window_open_and_foreground(ui_hwnd, ui_focused_hint);
                 if is_fg_now && (!was_foreground || last_live_tick.elapsed() >= Duration::from_secs(1)) {
                     let live_metrics = live_sampler.sample_live();
-                    let refresh_apps =
-                        !was_foreground || last_analyzer_tick.elapsed() >= Duration::from_secs(2);
-                    let refresh_svcs =
-                        !was_foreground || last_services_tick.elapsed() >= Duration::from_secs(5);
+                    let refresh_apps = ui_needs_apps
+                        && (!was_foreground || last_analyzer_tick.elapsed() >= Duration::from_secs(2));
+                    let refresh_svcs = ui_needs_services
+                        && (!was_foreground || last_services_tick.elapsed() >= Duration::from_secs(5));
                     if refresh_apps || refresh_svcs {
                         let live_apps = if refresh_apps {
                             last_analyzer_tick = Instant::now();
