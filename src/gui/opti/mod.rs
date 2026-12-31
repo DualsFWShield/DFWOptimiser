@@ -201,6 +201,20 @@ pub enum OptiAction {
         game: String,
         process: String,
     },
+    RemoveGameWhitelist {
+        game: String,
+        process: String,
+    },
+    AddGameKill {
+        game: String,
+        process: String,
+    },
+    RemoveGameKill {
+        game: String,
+        process: String,
+    },
+    AddRelaunchExclusion(String),
+    RemoveRelaunchExclusion(String),
     SetRoutingMode(NetworkRoutingMode),
     CheckForUpdates,
     InstallUpdate,

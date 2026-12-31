@@ -2171,6 +2171,26 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                     app.controller
                         .send(WorkerCommand::AddGameWhitelist { game, process });
                 }
+                OptiAction::RemoveGameWhitelist { game, process } => {
+                    app.controller
+                        .send(WorkerCommand::RemoveGameWhitelist { game, process });
+                }
+                OptiAction::AddGameKill { game, process } => {
+                    app.controller
+                        .send(WorkerCommand::AddGameKill { game, process });
+                }
+                OptiAction::RemoveGameKill { game, process } => {
+                    app.controller
+                        .send(WorkerCommand::RemoveGameKill { game, process });
+                }
+                OptiAction::AddRelaunchExclusion(name) => {
+                    app.controller
+                        .send(WorkerCommand::AddRelaunchExclusion(name));
+                }
+                OptiAction::RemoveRelaunchExclusion(name) => {
+                    app.controller
+                        .send(WorkerCommand::RemoveRelaunchExclusion(name));
+                }
                 OptiAction::SetRoutingMode(mode) => {
                     app.controller
                         .send(WorkerCommand::SetNetworkRoutingMode(mode));

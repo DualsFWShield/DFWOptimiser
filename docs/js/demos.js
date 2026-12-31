@@ -736,21 +736,70 @@ const handleDemoChatPrompt = (rawPrompt) => {
       badge: en ? 'Balanced preset' : 'Profil Équilibré',
       text: en ? 'Applied Balanced preset: best mix of safety and gains.' : 'Profil Équilibré appliqué : meilleur compromis sécurité/gains.'
     };
-  } else if (/(sacade|stuter|lag|freeze|ram)/.test(loose)) {
+  } else if (/(optimis|boost|ameliore|aleg|netoi|purge|vide|liber|clean|free|flush)/.test(loose) && /\b(ram|memoire|memory)\b/.test(norm)) {
+    reply = {
+      mood: 'scanning',
+      badge: en ? 'RAM purge simulated' : 'Purge RAM simulée',
+      text: en
+        ? 'In the Windows app, I flush Standby List & Working Sets across 8 Windows memory areas instantly (Admin required)!'
+        : 'Dans l’app Windows, je purge instantanément la Standby List et les Working Sets sur 8 zones mémoire Windows (Admin requis) !'
+    };
+  } else if (/(optimis|boost|aceler|ameliore|gagne|plus de fps)/.test(loose) && /(pc|ordi|tout|fps|perf|valorant|lol|cs2|fortnite|minecraft|jeu|game)/.test(loose)) {
+    applyDemoPreset('balanced');
+    reply = {
+      mood: 'gaming',
+      badge: en ? 'PC optimization simulated' : 'Optimisation PC simulée',
+      text: en
+        ? 'Balanced preset applied! In the Windows app, I also run live RAM, VRAM, service, power plan & network optimization without closing your windows.'
+        : 'Profil Équilibré appliqué ! Dans l’app Windows, j’optimise aussi RAM, VRAM, services, alimentation et réseau en direct sans fermer tes fenêtres.'
+    };
+  } else if (/(coupe|vire|optimis|arme|desactiv)/.test(loose) && /service/.test(norm)) {
+    reply = {
+      mood: 'proud',
+      badge: en ? 'Safe services armed' : 'Services sûrs armés',
+      text: en
+        ? 'In the Windows app, I temporarily pause recommended Windows services during games without ever changing their Startup Type.'
+        : 'Dans l’app Windows, je mets temporairement en pause les services Windows sûrs pendant le jeu sans jamais modifier leur type de démarrage.'
+    };
+  } else if (/(libere|vide|netoi|optimis|fais de la place|clean|free)/.test(loose) && /(espace|place|cache|disque|disk|stockage)/.test(loose)) {
+    reply = {
+      mood: 'scanning',
+      badge: null,
+      text: en
+        ? 'In the Windows app, I run a safe disk scan (Default rules — passwords, cookies & GPU shaders protected) and ask confirmation before deleting anything.'
+        : 'Dans l’app Windows, je lance d’abord un scan sûr (mode Défaut — mots de passe, cookies et shaders GPU protégés) et je te demande confirmation avant suppression.'
+    };
+  } else if (/(sacade|stuter|lag|freeze|rame|pc est lent|lenteur)/.test(loose)) {
     reply = {
       mood: 'alert',
       badge: null,
       text: en
-        ? 'In the Windows app, I inspect live RAM pressure, enable anti-stutter (< 20% free), and purge standby memory on request.'
-        : 'Dans l’app Windows, je vérifie la RAM en direct, j’active l’anti-saccades (< 20 % libre) et je purge la mémoire sur demande.'
+        ? 'In the Windows app, I check live RAM/CPU pressure, pinpoint the heaviest safe app, and offer 1-click PC optimization + RAM anti-stutter (< 20% free).'
+        : 'Dans l’app Windows, je vérifie RAM/CPU en direct, j’identifie la plus grosse appli sûre et je propose l’optimisation PC en 1 clic + anti-saccades RAM (< 20 % libre).'
     };
-  } else if (/(ping|reseau|network|dns)/.test(norm)) {
+  } else if (/(baisse|reduis|optimis|ameliore|fix)/.test(loose) && /(ping|reseau|network|connexion|latence|\bco\b)/.test(norm)) {
+    reply = {
+      mood: 'gaming',
+      badge: en ? 'Network tweaks ready' : 'Réseau optimisé',
+      text: en
+        ? 'In the Windows app, I apply reversible TCP/IP tweaks (Nagle, MMCSS, QoS DSCP 46, DNS) with automatic rollback backup.'
+        : 'Dans l’app Windows, j’applique les tweaks TCP/IP réversibles (Nagle, MMCSS, QoS DSCP 46, DNS) avec sauvegarde rollback automatique.'
+    };
+  } else if (/(ping|reseau|network|dns|connexion)/.test(norm)) {
     reply = {
       mood: 'scanning',
       badge: null,
       text: en
         ? 'In the app, ask "set DNS to Cloudflare" or "test my network" — I run the ICMP scan (< 1 s) and apply reversible tweaks.'
         : 'Dans l’app, dis « passe le DNS sur Cloudflare » ou « teste mon réseau » : scan ICMP (< 1 s) et tweaks réversibles.'
+    };
+  } else if (/(retire|enleve|supprime|remove|ajoute|add|protege|protect)/.test(loose) && /(whitelist|liste blanche)/.test(loose) && /(du jeux?|de jeu|for |from |valorant|lol|league|cs2|fortnite|minecraft|roblox|apex)/.test(norm)) {
+    reply = {
+      mood: 'proud',
+      badge: en ? 'Per-game whitelist' : 'Whitelist par jeu',
+      text: en
+        ? 'In the Windows app, I update that exact game’s whitelist (not the global one) and verify that the entry actually exists before confirming!'
+        : 'Dans l’app Windows, je modifie directement la whitelist exacte de ce jeu (pas la globale) et je vérifie que l’entrée existe vraiment avant de confirmer !'
     };
   } else if (/(discord|spotify|blitz|overwolf|medal|proteg)/.test(norm)) {
     reply = {

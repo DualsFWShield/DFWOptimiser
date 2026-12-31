@@ -12,7 +12,7 @@ use crate::config::ResourceCategory;
 use crate::gamer_check::GamerCheckStatus;
 use crate::gui::controller::{UiSnapshot, UpdateStatus};
 use crate::gui::opti::advisor::{compute_health_report, OptiActionBtn};
-use crate::gui::opti::{OptiAction, OptiMood};
+use crate::gui::opti::{GamePresetKind, OptiAction, OptiMood};
 use crate::gui::view_model::{self, AppsSubTab, CleanSubTab, NavTab, SystemSubTab};
 use crate::i18n::{tr, Lang};
 use crate::metrics;
@@ -313,6 +313,114 @@ fn is_kill_imperative(norm: &str, tokens: &[String]) -> bool {
     )
 }
 
+fn is_optimize_or_clean_verb(norm: &str, tokens: &[String]) -> bool {
+    matches_any(
+        norm,
+        tokens,
+        &[
+            "speed up",
+            "plus vite",
+            "plus fluide",
+            "fais de la place",
+            "faire de la place",
+            "gagne des fps",
+            "gagner des fps",
+            "plus de fps",
+        ],
+        &[
+            "optimise",
+            "optimiser",
+            "opti",
+            "boost",
+            "booster",
+            "booste",
+            "ameliore",
+            "ameliorer",
+            "accelere",
+            "accelerer",
+            "allege",
+            "alleger",
+            "soulage",
+            "soulager",
+            "rafraichis",
+            "rafraichir",
+            "nettoie",
+            "nettoyer",
+            "purge",
+            "purger",
+            "vide",
+            "vider",
+            "libere",
+            "liberer",
+            "clean",
+            "flush",
+            "free",
+            "clear",
+            "tune",
+            "tweak",
+            "fix",
+            "corrige",
+            "repare",
+            "prepare",
+            "configure",
+            "regle",
+            "baisse",
+            "reduis",
+            "diminue",
+            "augmente",
+            "gagne",
+            "gagner",
+            "optimize",
+            "optimizes",
+            "boosts",
+        ],
+    )
+}
+
+fn is_slow_or_lag_complaint(norm: &str, tokens: &[String]) -> bool {
+    matches_any(
+        norm,
+        tokens,
+        &[
+            "chute de fps",
+            "peu de fps",
+            "low fps",
+            "fps bas",
+            "mon pc est lent",
+            "ca rame",
+            "c est lent",
+            "c'est lent",
+            "pc slow",
+            "slow pc",
+            "je lag",
+            "mon jeu lag",
+        ],
+        &[
+            "rame",
+            "ramait",
+            "lent",
+            "lente",
+            "lenteur",
+            "ralenti",
+            "ralentit",
+            "ralentissement",
+            "saccade",
+            "saccades",
+            "microsaccade",
+            "lag",
+            "lags",
+            "lagge",
+            "freeze",
+            "freezes",
+            "stutter",
+            "stuttering",
+            "drop",
+            "drops",
+            "sluggish",
+        ],
+    )
+}
+
 fn is_question_or_inspection(has_qmark: bool, norm: &str, tokens: &[String]) -> bool {
     has_qmark
         || matches_any(
@@ -457,44 +565,221 @@ const KNOWN_GAME_ALIASES: &[(&str, &str)] = &[
     ("league of legends", "League of Legends.exe"),
     ("counter strike", "cs2.exe"),
     ("rocket league", "RocketLeague.exe"),
+    ("world of warcraft", "Wow.exe"),
+    ("marvel rivals", "Marvel-Win64-Shipping.exe"),
+    ("baldurs gate", "bg3.exe"),
+    ("baldur's gate", "bg3.exe"),
+    ("call of duty", "cod.exe"),
+    ("rainbow six", "RainbowSix.exe"),
+    ("elden ring", "eldenring.exe"),
+    ("helldivers", "helldivers2.exe"),
+    ("cyberpunk", "Cyberpunk2077.exe"),
+    ("battlefield", "bf2042.exe"),
     ("valorant", "VALORANT-Win64-Shipping.exe"),
     ("fortnite", "FortniteClient-Win64-Shipping.exe"),
     ("minecraft", "javaw.exe"),
     ("roblox", "RobloxPlayerBeta.exe"),
     ("overwatch", "Overwatch.exe"),
+    ("palworld", "Palworld-Win64-Shipping.exe"),
+    ("deadlock", "project8.exe"),
+    ("warzone", "cod.exe"),
+    ("genshin", "GenshinImpact.exe"),
+    ("destiny", "destiny2.exe"),
+    ("tarkov", "EscapeFromTarkov.exe"),
     ("league", "League of Legends.exe"),
+    ("siege", "RainbowSix.exe"),
+    ("dota", "dota2.exe"),
+    ("pubg", "TslGame.exe"),
     ("apex", "r5apex.exe"),
+    ("rust", "RustClient.exe"),
     ("cs2", "cs2.exe"),
     ("lol", "League of Legends.exe"),
+    ("cod", "cod.exe"),
+    ("gta", "GTA5.exe"),
+    ("wow", "Wow.exe"),
+    ("r6", "RainbowSix.exe"),
 ];
 
-fn extract_target_game(norm: &str, snap: &UiSnapshot) -> Option<(String, String)> {
-    let marker_tail = [" pour ", " for ", " sur ", " on ", " dans ", " in "]
-        .iter()
-        .find_map(|m| norm.split_once(m).map(|(_, tail)| tail.trim()));
-    let search_area = marker_tail?;
+fn text_contains_game_alias(text: &str, alias: &str) -> bool {
+    if alias.len() <= 3 {
+        text.split([' ', '-', '\'']).any(|t| t == alias)
+    } else {
+        text.contains(alias)
+    }
+}
 
-    for (alias, exe) in KNOWN_GAME_ALIASES {
-        if search_area.contains(alias) {
-            return Some(((*exe).to_string(), view_model::pretty_game_name(exe)));
+fn find_game_in_area(search_area: &str, snap: &UiSnapshot) -> Option<(String, String)> {
+    let matches_stored = |raw_game: &str| -> bool {
+        let low_raw = normalize_text(raw_game);
+        let stem = low_raw.trim_end_matches(".exe").trim();
+        let pretty = normalize_text(&view_model::pretty_game_name(raw_game));
+        (!low_raw.is_empty() && search_area.contains(&low_raw))
+            || (stem.len() >= 3 && text_contains_game_alias(search_area, stem))
+            || (pretty.len() >= 3 && text_contains_game_alias(search_area, &pretty))
+    };
+
+    // 1. Whitelists par jeu existantes (conserve exactement le nom stocké)
+    for gw in &snap.config.game_whitelists {
+        if matches_stored(&gw.game) {
+            return Some((gw.game.clone(), view_model::pretty_game_name(&gw.game)));
         }
     }
+    // 2. Profils par jeu existants
+    for gp in &snap.config.game_profiles {
+        if matches_stored(&gp.game) {
+            return Some((gp.game.clone(), view_model::pretty_game_name(&gp.game)));
+        }
+    }
+    // 3. Jeux installés scannés
     for game in snap.installed_games.iter() {
         let low_name = normalize_text(&game.name);
         let low_exe = normalize_text(&game.exe_name);
-        if (!low_name.is_empty() && search_area.contains(&low_name))
+        let stem = low_exe.trim_end_matches(".exe").trim();
+        if (!low_name.is_empty() && text_contains_game_alias(search_area, &low_name))
             || (!low_exe.is_empty() && search_area.contains(&low_exe))
+            || (stem.len() >= 3 && text_contains_game_alias(search_area, stem))
         {
             return Some((game.exe_name.clone(), game.name.clone()));
         }
     }
+    // 4. Jeux détectés historiquement
     for det in &snap.config.detected_games {
-        let low = normalize_text(det);
-        if !low.is_empty() && search_area.contains(&low) {
+        if matches_stored(det) {
             return Some((det.clone(), view_model::pretty_game_name(det)));
         }
     }
+    // 5. Alias connus
+    for (alias, exe) in KNOWN_GAME_ALIASES {
+        if text_contains_game_alias(search_area, alias) {
+            return Some(((*exe).to_string(), view_model::pretty_game_name(exe)));
+        }
+    }
     None
+}
+
+fn extract_target_game(norm: &str, snap: &UiSnapshot) -> Option<(String, String)> {
+    // Masque les noms d'applis contenant un nom de jeu (ex. "Valorant Tracker" ≠ jeu "VALORANT")
+    let masked = norm.replace("valorant tracker", " ");
+    let markers = [
+        " du jeux ",
+        " du jeu ",
+        " de jeux ",
+        " de jeu ",
+        " le jeu ",
+        " les jeux ",
+        " for game ",
+        " of game ",
+        " pour le jeu ",
+        " pour ",
+        " for ",
+        " sur le jeu ",
+        " sur ",
+        " on ",
+        " dans ",
+        " in ",
+        " pendant ",
+        " while ",
+        " whitelist du ",
+        " whitelist de la ",
+        " whitelist de ",
+        " whitelist d'",
+        " whitelist ",
+        " kills du ",
+        " kills de ",
+        " kills ",
+        " from ",
+        " de ",
+        " du ",
+        " of ",
+    ];
+
+    for m in markers {
+        let mut rest = masked.as_str();
+        while let Some((_, tail)) = rest.split_once(m) {
+            let trimmed_tail = tail.trim();
+            if let Some(found) = find_game_in_area(trimmed_tail, snap) {
+                return Some(found);
+            }
+            rest = trimmed_tail;
+        }
+    }
+
+    // Fallback ordre inversé si le message mentionne un contexte de règle / jeu
+    if has_any(
+        &masked,
+        &["whitelist", "liste blanche", "jeu", "jeux", "game", "profil", "regle", "kill", "kills"],
+    ) {
+        return find_game_in_area(&masked, snap);
+    }
+    None
+}
+
+fn resolve_stored_process(query: &str, list: &[String]) -> Option<String> {
+    let q_norm = safety::normalize_process_name(query);
+    let q_stem = dedup_adjacent(q_norm.trim_end_matches(".exe"));
+    if q_stem.is_empty() {
+        return None;
+    }
+    // 1. Correspondance exacte normalisée
+    if let Some(exact) = list
+        .iter()
+        .find(|item| safety::normalize_process_name(item) == q_norm)
+    {
+        return Some(exact.clone());
+    }
+    // 2. Correspondance préfixe / sous-chaîne sur les racines >= 4 car.
+    if q_stem.len() >= 4 {
+        if let Some(sub) = list.iter().find(|item| {
+            let n = safety::normalize_process_name(item);
+            let stem = dedup_adjacent(n.trim_end_matches(".exe"));
+            stem.contains(&q_stem) || (stem.len() >= 4 && q_stem.contains(&stem))
+        }) {
+            return Some(sub.clone());
+        }
+    }
+    // 3. Faute de frappe légère (Damerau-Levenshtein <= 1 sur >= 5 car.)
+    if q_stem.len() >= 5 {
+        if let Some(fuzzy) = list.iter().find(|item| {
+            let n = safety::normalize_process_name(item);
+            let stem = dedup_adjacent(n.trim_end_matches(".exe"));
+            stem.len() >= 5
+                && stem.len().abs_diff(q_stem.len()) <= 1
+                && damerau_levenshtein(&stem, &q_stem) <= 1
+        }) {
+            return Some(fuzzy.clone());
+        }
+    }
+    None
+}
+
+fn strip_game_mentions(text: &str, target_game: Option<&(String, String)>) -> String {
+    let mut out = text.to_string();
+    if let Some((exe, label)) = target_game {
+        for cand in [
+            normalize_text(exe),
+            normalize_text(exe.trim_end_matches(".exe")),
+            normalize_text(label),
+        ] {
+            if cand.len() >= 3 {
+                out = out.replace(&cand, " ");
+            }
+        }
+        let exe_norm = safety::normalize_process_name(exe);
+        for (alias, known_exe) in KNOWN_GAME_ALIASES {
+            if safety::normalize_process_name(known_exe) == exe_norm {
+                if alias.len() <= 3 {
+                    let tokens: Vec<&str> = out
+                        .split(' ')
+                        .filter(|t| *t != *alias)
+                        .collect();
+                    out = tokens.join(" ");
+                } else {
+                    out = out.replace(alias, " ");
+                }
+            }
+        }
+    }
+    out
 }
 
 fn find_known_app_in_text(text: &str, snap: &UiSnapshot) -> Option<(String, ResourceCategory)> {
@@ -533,31 +818,149 @@ fn find_known_app_in_text(text: &str, snap: &UiSnapshot) -> Option<(String, Reso
     None
 }
 
-fn extract_target_app(norm: &str, snap: &UiSnapshot) -> Option<(String, ResourceCategory)> {
-    let head = [" pour ", " for ", " sur ", " on ", " pendant ", " while "]
+fn extract_target_app(
+    norm: &str,
+    snap: &UiSnapshot,
+    target_game: Option<&(String, String)>,
+) -> Option<(String, ResourceCategory)> {
+    let clause_markers = [
+        " de la whitelist",
+        " dans la whitelist",
+        " a la whitelist",
+        " de ma whitelist",
+        " dans ma whitelist",
+        " from whitelist",
+        " from the whitelist",
+        " to whitelist",
+        " to the whitelist",
+        " de la liste blanche",
+        " dans la liste blanche",
+        " a la liste blanche",
+        " aux kills",
+        " des kills",
+        " du kill",
+        " de la relance",
+        " des exclusions",
+        " apres le jeu",
+        " apres la partie",
+        " du jeux",
+        " du jeu",
+        " de jeux",
+        " de jeu",
+        " pour ",
+        " for ",
+        " sur ",
+        " on ",
+        " pendant ",
+        " while ",
+        " from ",
+    ];
+    let head = clause_markers
         .iter()
         .fold(norm, |acc, m| acc.split_once(m).map(|(h, _)| h).unwrap_or(acc));
 
+    // Protège "Valorant Tracker" avant de chercher une app dans le reste
     if let Some(found) = find_known_app_in_text(head, snap) {
         return Some(found);
     }
 
+    let cleaned_area = strip_game_mentions(norm, target_game);
     let stopwords = [
-        "protege", "proteger", "deprotege", "whitelist", "whiteliste", "garde", "garder",
-        "protect", "unprotect", "keep", "ferme", "fermer", "arme", "armer", "desarme",
-        "desarmer", "unarm", "kill", "close", "arm", "tue", "tuer", "vire", "virer",
-        "degage", "bute", "retire", "enleve", "remove", "touche", "ouvert", "ouverte",
-        "en", "jeu", "game", "mode", "l", "le", "la", "les", "mon", "ma", "mes", "un",
-        "une", "de", "du", "d", "ne", "pas", "plus", "never", "my", "the", "app", "appli",
+        "protege", "proteger", "deprotege", "whitelist", "whiteliste", "liste", "blanche",
+        "garde", "garder", "protect", "unprotect", "keep", "ferme", "fermer", "arme",
+        "armer", "desarme", "desarmer", "unarm", "kill", "kills", "close", "arm", "tue",
+        "tuer", "vire", "virer", "degage", "bute", "retire", "retirer", "enleve", "enlever",
+        "supprime", "supprimer", "remove", "touche", "ouvert", "ouverte", "relance",
+        "relancer", "relaunch", "exclus", "exclure", "exclude", "exclusion", "exclusions",
+        "apres", "after", "uniquement", "seulement", "only", "en", "jeu", "jeux", "game",
+        "games", "mode", "l", "le", "la", "les", "mon", "ma", "mes", "un", "une", "de",
+        "du", "des", "d", "ne", "pas", "plus", "never", "my", "the", "app", "appli",
         "applis", "apps", "application", "process", "processus", "please", "svp", "stp",
         "don", "t", "do", "not", "always", "toujours", "global", "globale", "ajoute",
-        "add", "a", "au", "aux", "dans", "in", "to", "for", "pour", "est", "ce", "que",
-        "sera", "fermee", "protegee", "protege", "with", "from", "of",
+        "ajouter", "add", "met", "mets", "mettre", "a", "au", "aux", "dans", "in", "into",
+        "to", "for", "pour", "est", "ce", "que", "sera", "fermee", "protegee", "with",
+        "from", "of", "sur", "on", "pendant", "while", "profil", "regle", "regles",
     ];
-    head.split([' ', '-'])
-        .map(|s| s.trim_start_matches("l'").trim_start_matches("d'"))
-        .find(|tok| tok.len() >= 3 && !stopwords.contains(tok))
-        .map(|tok| (format!("{tok}.exe"), ResourceCategory::Ram))
+
+    // Essaie d'abord sur head, puis sur le texte complet (ordre inversé)
+    for area in [head, cleaned_area.as_str()] {
+        if let Some(found) = find_known_app_in_text(area, snap) {
+            return Some(found);
+        }
+        let candidate = area
+            .split([' ', '-'])
+            .map(|s| s.trim_start_matches("l'").trim_start_matches("d'").trim_matches('\''))
+            .find(|tok| tok.len() >= 3 && !stopwords.contains(tok));
+        if let Some(tok) = candidate {
+            // Résolution contre les listes stockées du jeu ciblé puis globales / apps analysées
+            if let Some((game_exe, _)) = target_game {
+                let gnorm = safety::normalize_process_name(game_exe);
+                if let Some(gw) = snap
+                    .config
+                    .game_whitelists
+                    .iter()
+                    .find(|g| safety::normalize_process_name(&g.game) == gnorm)
+                {
+                    if let Some(stored) = resolve_stored_process(tok, &gw.processes) {
+                        return Some((stored, ResourceCategory::Ram));
+                    }
+                }
+                if let Some(gp) = snap
+                    .config
+                    .game_profiles
+                    .iter()
+                    .find(|g| safety::normalize_process_name(&g.game) == gnorm)
+                {
+                    if let Some(stored) = resolve_stored_process(tok, &gp.extra_kill_processes) {
+                        return Some((stored, ResourceCategory::Ram));
+                    }
+                }
+            }
+            if let Some(stored) = resolve_stored_process(tok, &snap.config.whitelist_processes) {
+                return Some((stored, ResourceCategory::Ram));
+            }
+            let kill_names: Vec<String> = snap
+                .config
+                .kill_processes
+                .iter()
+                .map(|r| r.name.clone())
+                .collect();
+            if let Some(stored) = resolve_stored_process(tok, &kill_names) {
+                let cat = snap
+                    .config
+                    .kill_processes
+                    .iter()
+                    .find(|r| r.name == stored)
+                    .map(|r| r.category)
+                    .unwrap_or(ResourceCategory::Ram);
+                return Some((stored, cat));
+            }
+            if let Some(stored) = resolve_stored_process(tok, &snap.config.relaunch_exclusions) {
+                return Some((stored, ResourceCategory::Ram));
+            }
+            let analyzed_names: Vec<String> = snap
+                .analyzed_apps
+                .iter()
+                .map(|a| a.name.clone())
+                .collect();
+            if let Some(stored) = resolve_stored_process(tok, &analyzed_names) {
+                let cat = snap
+                    .analyzed_apps
+                    .iter()
+                    .find(|a| a.name == stored)
+                    .map(|a| a.suggested_category)
+                    .unwrap_or(ResourceCategory::Ram);
+                return Some((stored, cat));
+            }
+            let proc_name = if tok.ends_with(".exe") {
+                tok.to_string()
+            } else {
+                format!("{tok}.exe")
+            };
+            return Some((proc_name, ResourceCategory::Ram));
+        }
+    }
+    None
 }
 
 fn parse_dns_preset(norm: &str) -> Option<DnsPreset> {
@@ -955,13 +1358,15 @@ fn detect_unsupported_request(
                 "reglages du jeu",
                 "baisse les graphismes",
                 "baisser les graphismes",
+                "les ombres",
+                "des ombres",
+                "qualite ombres",
             ],
             &[
                 "graphismes",
                 "graphics",
                 "dlss",
                 "fsr",
-                "ombres",
                 "shadows",
                 "textures",
                 "fov",
@@ -1491,15 +1896,60 @@ fn try_handle_analytics(
         }
     }
 
-    // 3d. Liste des applis protégées / Whitelist
+    // 3d. Liste des applis protégées / Whitelist (globale ou pour un jeu précis)
     if (is_q || has_word(tokens, &["ma", "mes", "my"]))
         && matches_any(
             norm,
             tokens,
             &["liste blanche", "en whitelist", "sont protegees", "are protected"],
-            &["whitelist", "protegee", "protegees", "proteges", "protected"],
+            &["whitelist", "protegee", "protegees", "proteges", "protected", "regle", "regles"],
         )
     {
+        if let Some((game_exe, game_label)) = extract_target_game(norm, snap) {
+            let gnorm = safety::normalize_process_name(&game_exe);
+            let wl_list = snap
+                .config
+                .game_whitelists
+                .iter()
+                .find(|g| safety::normalize_process_name(&g.game) == gnorm)
+                .map(|g| g.processes.as_slice())
+                .unwrap_or(&[]);
+            let kill_list = snap
+                .config
+                .game_profiles
+                .iter()
+                .find(|g| safety::normalize_process_name(&g.game) == gnorm)
+                .map(|g| g.extra_kill_processes.as_slice())
+                .unwrap_or(&[]);
+            let mut lines = Vec::new();
+            if wl_list.is_empty() {
+                lines.push(if en {
+                    format!("No per-game whitelist entries for {game_label}.")
+                } else {
+                    format!("Aucune appli dans la whitelist spécifique de {game_label}.")
+                });
+            } else {
+                lines.push(if en {
+                    format!("Whitelist for {game_label} ({}): {}", wl_list.len(), wl_list.join(", "))
+                } else {
+                    format!("Whitelist de {game_label} ({}) : {}", wl_list.len(), wl_list.join(", "))
+                });
+            }
+            if !kill_list.is_empty() {
+                lines.push(if en {
+                    format!("Extra kill rules for {game_label}: {}", kill_list.join(", "))
+                } else {
+                    format!("Fermetures spécifiques pour {game_label} : {}", kill_list.join(", "))
+                });
+            }
+            return Some(ChatReply {
+                mood: OptiMood::Happy,
+                text: lines.join("\n"),
+                executed_badge: None,
+                auto_actions: Vec::new(),
+                suggested_buttons: Vec::new(),
+            });
+        }
         let mut lines = Vec::new();
         if snap.config.whitelist_processes.is_empty() {
             lines.push(
@@ -2370,7 +2820,10 @@ pub fn process_chat_message(
             "menage",
         ],
     );
-    if is_kill_imperative(&norm, &tokens) && bulk_useless_target {
+    if is_kill_imperative(&norm, &tokens)
+        && bulk_useless_target
+        && !has_any(&norm, &["service", "services"])
+    {
         if has_any(&norm, &["sans fermer", "navigateur", "doux", "soft"])
             && has_any(&norm, &["sans fermer", "navigateur", "doux", "soft"])
             && has_any(&norm, &["garde", "keep", "doux", "soft", "sans fermer mon navigateur"])
@@ -2526,13 +2979,9 @@ pub fn process_chat_message(
         };
     }
 
-    // 5c. Purge RAM explicite ou détresse RAM pleine
-    let ram_purge_intent = (matches_any(
-        &norm,
-        &tokens,
-        &[],
-        &["nettoie", "nettoyer", "purge", "purger", "vide", "vider", "libere", "liberer", "clean", "free", "flush"],
-    ) && matches_any(&norm, &tokens, &[], &["ram", "memoire", "memory", "standby"]))
+    // 5c. Optimisation / Purge RAM explicite ou détresse RAM pleine
+    let ram_purge_intent = (is_optimize_or_clean_verb(&norm, &tokens)
+        && matches_any(&norm, &tokens, &[], &["ram", "memoire", "memory", "standby"]))
         || matches_any(
             &norm,
             &tokens,
@@ -2561,13 +3010,13 @@ pub fn process_chat_message(
             mood: OptiMood::Scanning,
             text: if en {
                 format!(
-                    "Running RAM purge right now (currently {}% used, {} free).",
+                    "Optimizing RAM right now (flushing Standby List & Working Sets — currently {}% used, {} free).",
                     snap.metrics.ram_load_percent,
                     format_mb(snap.metrics.ram_free_mb, true)
                 )
             } else {
                 format!(
-                    "Je lance la purge RAM tout de suite (actuellement {} % utilisés, {} libres).",
+                    "J'optimise et je purge la RAM tout de suite (Standby List & Working Sets — actuellement {} % utilisés, {} libres).",
                     snap.metrics.ram_load_percent,
                     format_mb(snap.metrics.ram_free_mb, false)
                 )
@@ -2575,6 +3024,69 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Purge RAM lancée", "RAM purge started").to_string()),
             auto_actions: vec![OptiAction::CleanRamNow],
             suggested_buttons: Vec::new(),
+        };
+    }
+
+    // 5c-bis. Optimisation / libération VRAM
+    if is_optimize_or_clean_verb(&norm, &tokens)
+        && matches_any(&norm, &tokens, &["memoire video"], &["vram"])
+    {
+        let mut vram_apps: Vec<&AnalyzedApp> = snap
+            .analyzed_apps
+            .iter()
+            .filter(|a| a.running && !a.is_windows_internal && a.vram_mb > 0)
+            .collect();
+        vram_apps.sort_by_key(|a| std::cmp::Reverse(a.vram_mb));
+        let top_safe = find_safe_unarmed_top(&vram_apps);
+        let detail = if let Some(top) = vram_apps.first() {
+            if en {
+                format!(
+                    "Running live optimization (including VRAM cleanup) without closing windows. Top VRAM app right now: {} ({}).",
+                    top.display_name,
+                    format_mb(top.vram_mb, true)
+                )
+            } else {
+                format!(
+                    "Je lance l'optimisation en direct (dont nettoyage VRAM) sans fermer tes fenêtres. Plus grosse appli VRAM actuelle : {} ({}).",
+                    top.display_name,
+                    format_mb(top.vram_mb, false)
+                )
+            }
+        } else {
+            tr(
+                lang,
+                "Je lance l'optimisation en direct (dont nettoyage VRAM) sans fermer tes fenêtres.",
+                "Running live optimization (including VRAM cleanup) without closing your windows.",
+            )
+            .to_string()
+        };
+        let mut btns = Vec::new();
+        if let Some(a) = top_safe {
+            btns.push(OptiActionBtn::primary(
+                if en {
+                    format!("Arm {} ({} VRAM)", a.display_name, format_mb(a.vram_mb, true))
+                } else {
+                    format!("Armer {} ({} VRAM)", a.display_name, format_mb(a.vram_mb, false))
+                },
+                OptiAction::SetAppArmed {
+                    name: a.name.clone(),
+                    category: a.suggested_category,
+                    armed: true,
+                },
+            ));
+        }
+        if !snap.active {
+            btns.push(OptiActionBtn::secondary(
+                tr(lang, "Activer le Mode Jeu", "Enable Game Mode"),
+                OptiAction::ActivateGameMode,
+            ));
+        }
+        return ChatReply {
+            mood: OptiMood::Gaming,
+            text: detail,
+            executed_badge: Some(tr(lang, "Optimisation VRAM lancée", "VRAM optimization started").to_string()),
+            auto_actions: vec![OptiAction::OptimizeWithoutClosing],
+            suggested_buttons: btns,
         };
     }
 
@@ -2951,8 +3463,58 @@ pub fn process_chat_message(
                 suggested_buttons: Vec::new(),
             };
         }
+        if has_any(&norm, &["meilleur", "best", "rapide", "fastest"]) {
+            if let Some(rep) = snap.net_analysis.as_deref() {
+                if let Some(fastest) = rep.fastest_dns {
+                    return ChatReply {
+                        mood: OptiMood::Proud,
+                        text: if en {
+                            format!("Fastest DNS from your last scan: {}. Apply it now?", fastest.label(lang))
+                        } else {
+                            format!("Meilleur DNS selon ton dernier scan : {}. Je l'applique ?", fastest.label(lang))
+                        },
+                        executed_badge: None,
+                        auto_actions: Vec::new(),
+                        suggested_buttons: vec![OptiActionBtn::primary(
+                            format!("DNS → {}", fastest.label(lang)),
+                            OptiAction::SetDnsPreset(fastest),
+                        )],
+                    };
+                }
+            }
+            return ChatReply {
+                mood: OptiMood::Scanning,
+                text: tr(
+                    lang,
+                    "Je lance le scan DNS / ICMP pour trouver le serveur le plus rapide pour ta ligne !",
+                    "Running DNS / ICMP scan to find the fastest server for your connection!",
+                )
+                .to_string(),
+                executed_badge: Some(tr(lang, "Test réseau lancé", "Network test started").to_string()),
+                auto_actions: vec![OptiAction::AnalyzeNetwork],
+                suggested_buttons: Vec::new(),
+            };
+        }
     }
-    if has_any(&norm, &["reseau", "network", "ping", "latence", "latency", "gigue", "jitter"]) {
+    let mentions_network = has_any(
+        &norm,
+        &[
+            "reseau",
+            "network",
+            "ping",
+            "latence",
+            "latency",
+            "gigue",
+            "jitter",
+            "connexion",
+            "connection",
+            "wifi",
+            "wi-fi",
+            "ethernet",
+            "internet",
+        ],
+    ) || has_word(&tokens, &["co"]);
+    if mentions_network {
         if matches_any(
             &norm,
             &tokens,
@@ -2968,12 +3530,10 @@ pub fn process_chat_message(
                 suggested_buttons: Vec::new(),
             };
         }
-        if matches_any(
-            &norm,
-            &tokens,
-            &[],
-            &["optimise", "active", "applique", "apply", "tune"],
-        ) {
+        if (is_optimize_or_clean_verb(&norm, &tokens)
+            || matches_any(&norm, &tokens, &[], &["active", "applique", "apply", "tune"]))
+            && !matches_any(&norm, &tokens, &[], &["test", "analyse", "diagnost", "verifie", "check", "scan", "mesure"])
+        {
             return ChatReply {
                 mood: OptiMood::Gaming,
                 text: tr(
@@ -3092,8 +3652,27 @@ pub fn process_chat_message(
         };
     }
 
-    // 5h. Disque (confirmation obligatoire avant suppression)
-    if has_any(&norm, &["disque", "disk", "stockage", "storage", "temporaire", "temp files"]) {
+    // 5h. Disque / Espace / Cache (confirmation obligatoire avant suppression)
+    let mentions_disk = has_any(
+        &norm,
+        &[
+            "disque",
+            "disk",
+            "stockage",
+            "storage",
+            "temporaire",
+            "temp files",
+            "espace",
+            "free space",
+            "disk space",
+            "cache",
+            "caches",
+            "fichiers inutiles",
+            "junk files",
+            "de la place",
+        ],
+    );
+    if mentions_disk && !has_any(&norm, &["ram", "vram"]) {
         if has_any(&norm, &["defaut", "default", "safe", "mode sur"]) {
             return ChatReply {
                 mood: OptiMood::Proud,
@@ -3108,12 +3687,9 @@ pub fn process_chat_message(
                 suggested_buttons: Vec::new(),
             };
         }
-        if matches_any(
-            &norm,
-            &tokens,
-            &[],
-            &["nettoie", "nettoyer", "supprime", "supprimer", "efface", "effacer", "clean", "delete"],
-        ) {
+        if is_optimize_or_clean_verb(&norm, &tokens)
+            || matches_any(&norm, &tokens, &[], &["supprime", "supprimer", "efface", "effacer", "delete"])
+        {
             if snap.disk_reclaimable_bytes > 0 {
                 let sz = view_model::format_bytes(snap.disk_reclaimable_bytes, lang);
                 return ChatReply {
@@ -3184,21 +3760,158 @@ pub fn process_chat_message(
         };
     }
 
-    // 5i. Retirer de la Whitelist
-    if (matches_any(&norm, &tokens, &[], &["retire", "enleve", "supprime", "remove"])
+    // 5i. Retirer de la Whitelist (par jeu ou globale, avec vérification réelle)
+    if (matches_any(&norm, &tokens, &[], &["retire", "retirer", "enleve", "enlever", "supprime", "supprimer", "remove"])
         && has_any(&norm, &["whitelist", "liste blanche"]))
         || matches_any(&norm, &tokens, &["ne protege plus"], &["deprotege", "unprotect"])
     {
-        if let Some((proc_name, _)) = extract_target_app(&norm, snap) {
-            return ChatReply {
-                mood: OptiMood::Happy,
-                text: if en {
-                    format!("Removed {proc_name} from the global Whitelist.")
+        let target_game = extract_target_game(&norm, snap);
+        if let Some((proc_name, _)) = extract_target_app(&norm, snap, target_game.as_ref()) {
+            if let Some((game_exe, game_label)) = target_game {
+                let gnorm = safety::normalize_process_name(&game_exe);
+                let game_entry = snap
+                    .config
+                    .game_whitelists
+                    .iter()
+                    .find(|g| safety::normalize_process_name(&g.game) == gnorm);
+                if let Some(gw) = game_entry {
+                    if let Some(stored_proc) = resolve_stored_process(&proc_name, &gw.processes) {
+                        return ChatReply {
+                            mood: OptiMood::Happy,
+                            text: if en {
+                                format!("Done! Removed {stored_proc} from {game_label}'s whitelist.")
+                            } else {
+                                format!("C'est fait ! J'ai retiré {stored_proc} de la whitelist de {game_label}.")
+                            },
+                            executed_badge: Some(format!("Whitelist {game_label} − {stored_proc}")),
+                            auto_actions: vec![OptiAction::RemoveGameWhitelist {
+                                game: gw.game.clone(),
+                                process: stored_proc,
+                            }],
+                            suggested_buttons: Vec::new(),
+                        };
+                    }
+                }
+                if let Some(global_proc) =
+                    resolve_stored_process(&proc_name, &snap.config.whitelist_processes)
+                {
+                    return ChatReply {
+                        mood: OptiMood::Thinking,
+                        text: if en {
+                            format!("{global_proc} isn't in {game_label}'s whitelist, but it IS in your global Whitelist. Remove it globally instead?")
+                        } else {
+                            format!("{global_proc} n'est pas dans la whitelist de {game_label}, mais elle est dans ta Whitelist globale. Tu veux la retirer globalement ?")
+                        },
+                        executed_badge: None,
+                        auto_actions: Vec::new(),
+                        suggested_buttons: vec![OptiActionBtn::primary(
+                            if en {
+                                format!("Remove {global_proc} globally")
+                            } else {
+                                format!("Retirer {global_proc} de la Whitelist globale")
+                            },
+                            OptiAction::UnwhitelistApp(global_proc),
+                        )],
+                    };
+                }
+                let current = game_entry
+                    .filter(|g| !g.processes.is_empty())
+                    .map(|g| g.processes.join(", "));
+                let detail = if let Some(list) = current {
+                    if en {
+                        format!(" Current entries for {game_label}: {list}.")
+                    } else {
+                        format!(" Entrées actuelles pour {game_label} : {list}.")
+                    }
+                } else if en {
+                    format!(" ({game_label}'s whitelist is currently empty.)")
                 } else {
-                    format!("Je retire {proc_name} de la Whitelist globale.")
+                    format!(" (La whitelist de {game_label} est vide actuellement.)")
+                };
+                return ChatReply {
+                    mood: OptiMood::Thinking,
+                    text: if en {
+                        format!("I didn't find {proc_name} in {game_label}'s whitelist.{detail}")
+                    } else {
+                        format!("Je n'ai pas trouvé {proc_name} dans la whitelist de {game_label}.{detail}")
+                    },
+                    executed_badge: None,
+                    auto_actions: Vec::new(),
+                    suggested_buttons: Vec::new(),
+                };
+            }
+
+            // Suppression globale
+            if let Some(stored_proc) =
+                resolve_stored_process(&proc_name, &snap.config.whitelist_processes)
+            {
+                return ChatReply {
+                    mood: OptiMood::Happy,
+                    text: if en {
+                        format!("Removed {stored_proc} from the global Whitelist.")
+                    } else {
+                        format!("Je retire {stored_proc} de la Whitelist globale.")
+                    },
+                    executed_badge: Some(format!("Whitelist − {stored_proc}")),
+                    auto_actions: vec![OptiAction::UnwhitelistApp(stored_proc)],
+                    suggested_buttons: Vec::new(),
+                };
+            }
+            let mut found_in_games: Vec<(String, String, String)> = Vec::new();
+            for gw in &snap.config.game_whitelists {
+                if let Some(sp) = resolve_stored_process(&proc_name, &gw.processes) {
+                    found_in_games.push((
+                        gw.game.clone(),
+                        view_model::pretty_game_name(&gw.game),
+                        sp,
+                    ));
+                }
+            }
+            if !found_in_games.is_empty() {
+                let labels = found_in_games
+                    .iter()
+                    .map(|(_, l, _)| l.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let btns: Vec<OptiActionBtn> = found_in_games
+                    .into_iter()
+                    .take(3)
+                    .map(|(game, label, sp)| {
+                        OptiActionBtn::primary(
+                            if en {
+                                format!("Remove {sp} from {label}")
+                            } else {
+                                format!("Retirer {sp} de {label}")
+                            },
+                            OptiAction::RemoveGameWhitelist { game, process: sp },
+                        )
+                    })
+                    .collect();
+                return ChatReply {
+                    mood: OptiMood::Thinking,
+                    text: if en {
+                        format!(
+                            "{proc_name} isn't in the global Whitelist, but it IS whitelisted for: {labels}."
+                        )
+                    } else {
+                        format!(
+                            "{proc_name} n'est pas dans la Whitelist globale, mais elle est dans la whitelist de : {labels}."
+                        )
+                    },
+                    executed_badge: None,
+                    auto_actions: Vec::new(),
+                    suggested_buttons: btns,
+                };
+            }
+            return ChatReply {
+                mood: OptiMood::Thinking,
+                text: if en {
+                    format!("{proc_name} isn't in any whitelist right now.")
+                } else {
+                    format!("{proc_name} n'est présente dans aucune whitelist actuellement.")
                 },
-                executed_badge: Some(format!("Whitelist − {proc_name}")),
-                auto_actions: vec![OptiAction::UnwhitelistApp(proc_name)],
+                executed_badge: None,
+                auto_actions: Vec::new(),
                 suggested_buttons: Vec::new(),
             };
         }
@@ -3219,8 +3932,9 @@ pub fn process_chat_message(
         ],
         &["protege", "proteger", "whitelist", "whiteliste", "garde", "garder", "protect", "keep"],
     ) {
+        let target_game = extract_target_game(&norm, snap);
         if has_any(&norm, &["compagnons", "companions"]) {
-            if let Some((game_exe, game_label)) = extract_target_game(&norm, snap) {
+            if let Some((game_exe, game_label)) = target_game {
                 return ChatReply {
                     mood: OptiMood::Proud,
                     text: if en {
@@ -3238,8 +3952,8 @@ pub fn process_chat_message(
                 };
             }
         }
-        if let Some((proc_name, _)) = extract_target_app(&norm, snap) {
-            if let Some((game_exe, game_label)) = extract_target_game(&norm, snap) {
+        if let Some((proc_name, _)) = extract_target_app(&norm, snap, target_game.as_ref()) {
+            if let Some((game_exe, game_label)) = target_game {
                 return ChatReply {
                     mood: OptiMood::Proud,
                     text: if en {
@@ -3430,8 +4144,10 @@ pub fn process_chat_message(
             suggested_buttons: Vec::new(),
         };
     }
-    if has_any(&norm, &["services", "service windows"])
-        && matches_any(&norm, &tokens, &[], &["arme", "pause", "optimise", "arm"])
+    if has_any(&norm, &["services", "service windows", "service inutile"])
+        && (is_optimize_or_clean_verb(&norm, &tokens)
+            || is_kill_imperative(&norm, &tokens)
+            || matches_any(&norm, &tokens, &[], &["pause", "desactive", "disable"]))
     {
         return ChatReply {
             mood: OptiMood::Proud,
@@ -3447,40 +4163,212 @@ pub fn process_chat_message(
         };
     }
 
-    // 5m. Désarmer une appli précise (utilise SetAppArmed pour ne jamais inverser par erreur)
+    // 5l-bis. Exclusions de relance automatique ("ne relance pas Chrome", "relance Chrome après le jeu")
     if matches_any(
         &norm,
         &tokens,
-        &["ne ferme plus", "arrete de fermer", "ne tue plus", "stop closing"],
-        &["desarme", "desarmer", "unarm"],
+        &[
+            "ne relance pas",
+            "exclus de la relance",
+            "exclu de la relance",
+            "don t relaunch",
+            "do not relaunch",
+            "no relaunch",
+        ],
+        &[],
     ) {
-        if let Some((proc_name, category)) = extract_target_app(&norm, snap) {
+        if let Some((proc_name, _)) = extract_target_app(&norm, snap, None) {
             return ChatReply {
                 mood: OptiMood::Happy,
                 text: if en {
-                    format!("Disarmed {proc_name} — it won't be paused during Game Mode anymore.")
+                    format!("{proc_name} won't be automatically relaunched after your gaming session.")
                 } else {
-                    format!("J'ai désarmé {proc_name} : elle ne sera plus fermée en Mode Jeu.")
+                    format!("{proc_name} ne sera plus relancée automatiquement après tes sessions de jeu.")
                 },
-                executed_badge: Some(format!("Kill OFF · {proc_name}")),
-                auto_actions: vec![OptiAction::SetAppArmed {
-                    name: proc_name,
-                    category,
-                    armed: false,
-                }],
+                executed_badge: Some(format!("No relaunch · {proc_name}")),
+                auto_actions: vec![OptiAction::AddRelaunchExclusion(proc_name)],
+                suggested_buttons: Vec::new(),
+            };
+        }
+    }
+    if matches_any(
+        &norm,
+        &tokens,
+        &[
+            "des exclusions de relance",
+            "de la liste de relance",
+            "relance a nouveau",
+            "relaunch again",
+            "relaunch after",
+            "apres le jeu",
+        ],
+        &["relance", "relaunch"],
+    ) && matches_any(&norm, &tokens, &[], &["retire", "enleve", "relance", "remove", "relaunch"])
+    {
+        if let Some((proc_name, _)) = extract_target_app(&norm, snap, None) {
+            if let Some(stored) = resolve_stored_process(&proc_name, &snap.config.relaunch_exclusions) {
+                return ChatReply {
+                    mood: OptiMood::Happy,
+                    text: if en {
+                        format!("{stored} will be relaunched automatically after your games again.")
+                    } else {
+                        format!("{stored} sera de nouveau relancée automatiquement à la fin de tes jeux.")
+                    },
+                    executed_badge: Some(format!("Relaunch ON · {stored}")),
+                    auto_actions: vec![OptiAction::RemoveRelaunchExclusion(stored)],
+                    suggested_buttons: Vec::new(),
+                };
+            }
+            return ChatReply {
+                mood: OptiMood::Thinking,
+                text: if en {
+                    format!("{proc_name} isn't in your relaunch exclusions list.")
+                } else {
+                    format!("{proc_name} n'est pas dans ta liste d'exclusions de relance.")
+                },
+                executed_badge: None,
+                auto_actions: Vec::new(),
                 suggested_buttons: Vec::new(),
             };
         }
     }
 
-    // 5n. Armer une appli précise (utilise SetAppArmed pour éviter le bug du toggle)
+    // 5m. Désarmer une appli précise (par jeu ou globale, avec vérification réelle)
     if matches_any(
         &norm,
         &tokens,
-        &[],
+        &["ne ferme plus", "arrete de fermer", "ne tue plus", "stop closing", "des kills", "du kill"],
+        &["desarme", "desarmer", "unarm"],
+    ) || (matches_any(&norm, &tokens, &[], &["retire", "enleve", "supprime", "remove"])
+        && has_any(&norm, &["kill", "kills"]))
+    {
+        let target_game = extract_target_game(&norm, snap);
+        if let Some((proc_name, category)) = extract_target_app(&norm, snap, target_game.as_ref()) {
+            if let Some((game_exe, game_label)) = target_game {
+                let gnorm = safety::normalize_process_name(&game_exe);
+                if let Some(gp) = snap
+                    .config
+                    .game_profiles
+                    .iter()
+                    .find(|g| safety::normalize_process_name(&g.game) == gnorm)
+                {
+                    if let Some(stored) =
+                        resolve_stored_process(&proc_name, &gp.extra_kill_processes)
+                    {
+                        return ChatReply {
+                            mood: OptiMood::Happy,
+                            text: if en {
+                                format!("Removed {stored} from {game_label}'s extra kill rules.")
+                            } else {
+                                format!("J'ai retiré {stored} des fermetures spécifiques de {game_label}.")
+                            },
+                            executed_badge: Some(format!("Kill {game_label} − {stored}")),
+                            auto_actions: vec![OptiAction::RemoveGameKill {
+                                game: gp.game.clone(),
+                                process: stored,
+                            }],
+                            suggested_buttons: Vec::new(),
+                        };
+                    }
+                }
+                let armed_names: Vec<String> = snap
+                    .config
+                    .kill_processes
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .map(|r| r.name.clone())
+                    .collect();
+                if let Some(global_proc) = resolve_stored_process(&proc_name, &armed_names) {
+                    return ChatReply {
+                        mood: OptiMood::Thinking,
+                        text: if en {
+                            format!("{global_proc} isn't in {game_label}'s extra kill list, but it IS armed globally. Disarm it everywhere?")
+                        } else {
+                            format!("{global_proc} n'est pas dans les kills spécifiques de {game_label}, mais elle est armée globalement. La désarmer partout ?")
+                        },
+                        executed_badge: None,
+                        auto_actions: Vec::new(),
+                        suggested_buttons: vec![OptiActionBtn::primary(
+                            if en {
+                                format!("Disarm {global_proc} globally")
+                            } else {
+                                format!("Désarmer {global_proc} globalement")
+                            },
+                            OptiAction::SetAppArmed {
+                                name: global_proc,
+                                category,
+                                armed: false,
+                            },
+                        )],
+                    };
+                }
+                return ChatReply {
+                    mood: OptiMood::Thinking,
+                    text: if en {
+                        format!("{proc_name} isn't in {game_label}'s kill rules right now.")
+                    } else {
+                        format!("{proc_name} n'est pas dans les règles de fermeture de {game_label} actuellement.")
+                    },
+                    executed_badge: None,
+                    auto_actions: Vec::new(),
+                    suggested_buttons: Vec::new(),
+                };
+            }
+
+            let armed_names: Vec<String> = snap
+                .config
+                .kill_processes
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|r| r.name.clone())
+                .collect();
+            if let Some(stored) = resolve_stored_process(&proc_name, &armed_names) {
+                let stored_cat = snap
+                    .config
+                    .kill_processes
+                    .iter()
+                    .find(|r| r.name == stored)
+                    .map(|r| r.category)
+                    .unwrap_or(category);
+                return ChatReply {
+                    mood: OptiMood::Happy,
+                    text: if en {
+                        format!("Disarmed {stored} — it won't be paused during Game Mode anymore.")
+                    } else {
+                        format!("J'ai désarmé {stored} : elle ne sera plus fermée en Mode Jeu.")
+                    },
+                    executed_badge: Some(format!("Kill OFF · {stored}")),
+                    auto_actions: vec![OptiAction::SetAppArmed {
+                        name: stored,
+                        category: stored_cat,
+                        armed: false,
+                    }],
+                    suggested_buttons: Vec::new(),
+                };
+            }
+            return ChatReply {
+                mood: OptiMood::Thinking,
+                text: if en {
+                    format!("{proc_name} isn't currently armed (Kill ON).")
+                } else {
+                    format!("{proc_name} n'est pas armée actuellement (Kill ON).")
+                },
+                executed_badge: None,
+                auto_actions: Vec::new(),
+                suggested_buttons: Vec::new(),
+            };
+        }
+    }
+
+    // 5n. Armer une appli précise (par jeu ou globale, utilise SetAppArmed / AddGameKill)
+    if matches_any(
+        &norm,
+        &tokens,
+        &["aux kills", "au kill"],
         &["ferme", "fermer", "arme", "armer", "kill", "close", "arm", "tue", "tuer", "vire", "virer", "degage", "bute"],
     ) {
-        if let Some((proc_name, category)) = extract_target_app(&norm, snap) {
+        let target_game = extract_target_game(&norm, snap);
+        if let Some((proc_name, category)) = extract_target_app(&norm, snap, target_game.as_ref()) {
             if safety::is_process_denied(&proc_name) || safety::is_self_process(&proc_name) {
                 return ChatReply {
                     mood: OptiMood::Alert,
@@ -3491,6 +4379,45 @@ pub fn process_chat_message(
                     },
                     executed_badge: None,
                     auto_actions: Vec::new(),
+                    suggested_buttons: Vec::new(),
+                };
+            }
+            if let Some((game_exe, game_label)) = target_game {
+                if safety::is_in_game_companion_app(&proc_name) {
+                    return ChatReply {
+                        mood: OptiMood::Alert,
+                        text: if en {
+                            format!("{proc_name} is a gaming companion. Click below (or say \"yes\") only if you want to close it for {game_label}.")
+                        } else {
+                            format!("{proc_name} est un compagnon de jeu. Clique seulement (ou réponds « oui ») si tu veux le fermer pour {game_label}.")
+                        },
+                        executed_badge: None,
+                        auto_actions: Vec::new(),
+                        suggested_buttons: vec![OptiActionBtn::secondary(
+                            if en {
+                                format!("Close {proc_name} for {game_label}")
+                            } else {
+                                format!("Fermer {proc_name} pour {game_label}")
+                            },
+                            OptiAction::AddGameKill {
+                                game: game_exe,
+                                process: proc_name,
+                            },
+                        )],
+                    };
+                }
+                return ChatReply {
+                    mood: OptiMood::Proud,
+                    text: if en {
+                        format!("Added {proc_name} to {game_label}'s extra kill rules — it will close only when playing {game_label}.")
+                    } else {
+                        format!("J'ajoute {proc_name} aux fermetures spécifiques de {game_label} : elle se fermera uniquement sur ce jeu.")
+                    },
+                    executed_badge: Some(format!("Kill {game_label} + {proc_name}")),
+                    auto_actions: vec![OptiAction::AddGameKill {
+                        game: game_exe,
+                        process: proc_name,
+                    }],
                     suggested_buttons: Vec::new(),
                 };
             }
@@ -3599,7 +4526,42 @@ pub fn process_chat_message(
             suggested_buttons: Vec::new(),
         };
     }
-    if has_any(&norm, &["diagnostic", "gamer check", "reglages windows", "check windows"]) {
+    // 5o-bis. Optimisation Windows / réglages système
+    if has_any(&norm, &["diagnostic", "gamer check", "reglages windows", "check windows"])
+        || (is_optimize_or_clean_verb(&norm, &tokens) && has_word(&tokens, &["windows"]))
+    {
+        if let Some(rep) = snap.gamer_report.as_deref() {
+            if let Some(first_fix) = rep
+                .items
+                .iter()
+                .find(|i| i.status == GamerCheckStatus::Attention && i.can_apply)
+            {
+                return ChatReply {
+                    mood: OptiMood::Alert,
+                    text: if en {
+                        format!(
+                            "Gaming Diagnostics score: {}/100 ({} to check). First automatic fix available: {}.",
+                            rep.score, rep.attention_count, first_fix.title
+                        )
+                    } else {
+                        format!(
+                            "Score Diagnostic Gamer : {}/100 ({} à vérifier). Premier correctif disponible : {}.",
+                            rep.score, rep.attention_count, first_fix.title
+                        )
+                    },
+                    executed_badge: None,
+                    auto_actions: Vec::new(),
+                    suggested_buttons: vec![OptiActionBtn::primary(
+                        if en {
+                            format!("Fix: {}", first_fix.title)
+                        } else {
+                            format!("Corriger : {}", first_fix.title)
+                        },
+                        OptiAction::ApplyGamerFix(first_fix.id.to_string()),
+                    )],
+                };
+            }
+        }
         return ChatReply {
             mood: OptiMood::Scanning,
             text: tr(
@@ -3670,13 +4632,8 @@ pub fn process_chat_message(
         }
     }
 
-    // 5r. Diagnostic saccades / lag / FPS drops
-    if matches_any(
-        &norm,
-        &tokens,
-        &[],
-        &["saccade", "saccades", "microsaccade", "lag", "lags", "freeze", "stutter", "drop", "fps"],
-    ) {
+    // 5r. Plainte lenteur / PC qui rame / saccades / lag / FPS drops
+    if is_slow_or_lag_complaint(&norm, &tokens) {
         let top_app = snap
             .analyzed_apps
             .iter()
@@ -3685,8 +4642,9 @@ pub fn process_chat_message(
         let detail = if let Some(a) = top_app {
             if en {
                 format!(
-                    "Live check: RAM {}% · anti-stutter {} · heaviest safe app: {} ({} RAM / {} VRAM). Say \"clean my RAM\" or click below!",
+                    "Live check: RAM {}% · CPU {:.1}% · anti-stutter {} · heaviest safe app: {} ({} RAM / {} VRAM). Say \"optimize my PC\" or click below!",
                     snap.metrics.ram_load_percent,
+                    snap.metrics.cpu_percent,
                     if snap.config.memory_cleaner.clean_while_gaming { "ON" } else { "OFF" },
                     a.display_name,
                     format_mb(a.ram_mb, true),
@@ -3694,8 +4652,9 @@ pub fn process_chat_message(
                 )
             } else {
                 format!(
-                    "En direct : RAM {} % · anti-saccades {} · plus grosse appli sûre : {} ({} RAM / {} VRAM). Dis-moi « nettoie ma RAM » ou clique ci-dessous !",
+                    "En direct : RAM {} % · CPU {:.1} % · anti-saccades {} · plus grosse appli sûre : {} ({} RAM / {} VRAM). Dis « optimise le PC » ou clique ci-dessous !",
                     snap.metrics.ram_load_percent,
+                    snap.metrics.cpu_percent,
                     if snap.config.memory_cleaner.clean_while_gaming { "ON" } else { "OFF" },
                     a.display_name,
                     format_mb(a.ram_mb, false),
@@ -3704,22 +4663,27 @@ pub fn process_chat_message(
             }
         } else if en {
             format!(
-                "Live check: RAM {}% · anti-stutter {} · {} app(s) armed. Try \"clean my RAM\" or \"run gaming diagnostics\".",
+                "Live check: RAM {}% · CPU {:.1}% · anti-stutter {} · {} app(s) armed. Click below to optimize now!",
                 snap.metrics.ram_load_percent,
+                snap.metrics.cpu_percent,
                 if snap.config.memory_cleaner.clean_while_gaming { "ON" } else { "OFF" },
                 armed_kill
             )
         } else {
             format!(
-                "En direct : RAM {} % · anti-saccades {} · {} appli(s) armée(s). Dis-moi « nettoie ma RAM » ou « lance le diagnostic gamer ».",
+                "En direct : RAM {} % · CPU {:.1} % · anti-saccades {} · {} appli(s) armée(s). Clique ci-dessous pour optimiser tout de suite !",
                 snap.metrics.ram_load_percent,
+                snap.metrics.cpu_percent,
                 if snap.config.memory_cleaner.clean_while_gaming { "ON" } else { "OFF" },
                 armed_kill
             )
         };
-        let mut btns = Vec::new();
+        let mut btns = vec![OptiActionBtn::primary(
+            tr(lang, "Optimiser le PC", "Optimize PC"),
+            OptiAction::OptimizeWithoutClosing,
+        )];
         if snap.elevated {
-            btns.push(OptiActionBtn::primary(
+            btns.push(OptiActionBtn::secondary(
                 tr(lang, "Purger RAM maintenant", "Clean RAM now"),
                 OptiAction::CleanRamNow,
             ));
@@ -3753,6 +4717,340 @@ pub fn process_chat_message(
             auto_actions: Vec::new(),
             suggested_buttons: btns,
         };
+    }
+
+    // 5r-bis. Optimisation par jeu ("Optimise pour Valorant", "Prépare mon PC pour CS2")
+    if is_optimize_or_clean_verb(&norm, &tokens)
+        && !has_any(
+            &norm,
+            &["whitelist", "liste blanche", "kill", "kills", "ram", "vram", "disque", "disk", "dns", "reseau", "network", "ping", "service", "services"],
+        )
+    {
+        if let Some((game_exe, game_label)) = extract_target_game(&norm, snap) {
+            let kind = if matches_any(
+                &norm,
+                &tokens,
+                &["max fps", "mode tryhard"],
+                &["competitif", "competitive", "tryhard", "esport"],
+            ) {
+                GamePresetKind::Competitive
+            } else {
+                GamePresetKind::Balanced
+            };
+            let kind_lbl = match kind {
+                GamePresetKind::Competitive => tr(lang, "Compétitif", "Competitive"),
+                GamePresetKind::Balanced => tr(lang, "Équilibré", "Balanced"),
+            };
+            return ChatReply {
+                mood: OptiMood::Gaming,
+                text: if en {
+                    format!("Configured {game_label} with the {kind_lbl} profile (power plan, RAM clean on start, companions protected)!")
+                } else {
+                    format!("J'ai configuré {game_label} avec le profil {kind_lbl} (plan alim., purge RAM au lancement, compagnons protégés) !")
+                },
+                executed_badge: Some(format!("{game_label} · {kind_lbl}")),
+                auto_actions: vec![
+                    OptiAction::ApplyGamePreset {
+                        game: game_exe.clone(),
+                        kind,
+                    },
+                    OptiAction::ProtectCompanionsForGame(game_exe),
+                ],
+                suggested_buttons: if !snap.active {
+                    vec![OptiActionBtn::primary(
+                        tr(lang, "Activer le Mode Jeu", "Enable Game Mode"),
+                        OptiAction::ActivateGameMode,
+                    )]
+                } else {
+                    Vec::new()
+                },
+            };
+        }
+    }
+
+    // 5r-ter. Optimisation / nettoyage global du PC ("Optimise le pc", "Boost mes FPS", "Nettoie mon PC", "Optimise tout")
+    if is_optimize_or_clean_verb(&norm, &tokens)
+        && (tokens.len() <= 2
+            || has_any(
+                &norm,
+                &[
+                    "pc",
+                    "ordi",
+                    "ordinateur",
+                    "machine",
+                    "tout",
+                    "systeme",
+                    "system",
+                    "fps",
+                    "perf",
+                    "perfs",
+                    "performance",
+                    "performances",
+                    "jeu",
+                    "gaming",
+                    "fluide",
+                    "rapide",
+                    "computer",
+                    "everything",
+                    "all",
+                ],
+            ))
+    {
+        let clean_only = matches_any(&norm, &tokens, &[], &["nettoie", "nettoyer", "clean"])
+            && !matches_any(
+                &norm,
+                &tokens,
+                &[],
+                &["optimise", "optimiser", "optimize", "boost", "booster", "booste", "accelere", "accelerer", "ameliore", "fps"],
+            );
+        if clean_only {
+            let mut auto = Vec::new();
+            let mut btns = Vec::new();
+            if snap.elevated {
+                auto.push(OptiAction::CleanRamNow);
+            } else {
+                btns.push(OptiActionBtn::primary(
+                    tr(lang, "Relancer en Admin (RAM)", "Relaunch as Admin (RAM)"),
+                    OptiAction::RelaunchAdmin,
+                ));
+            }
+            if snap.disk_loaded {
+                auto.push(OptiAction::ScanDiskSafe);
+            } else {
+                auto.push(OptiAction::LoadDisk);
+            }
+            if !snap.active {
+                btns.push(OptiActionBtn::secondary(
+                    tr(lang, "Armer les applis inutiles", "Arm useless apps"),
+                    OptiAction::ArmAllStkSafe,
+                ));
+            }
+            return ChatReply {
+                mood: OptiMood::Scanning,
+                text: if snap.elevated {
+                    tr(
+                        lang,
+                        "C'est parti ! Je purge ta RAM et je lance une analyse disque sûre (Défaut — mots de passe et shaders GPU protégés). Tu veux aussi que j'arme les applis inutiles ?",
+                        "On it! Purging RAM and running a safe disk scan (Default — passwords and GPU shaders protected). Want me to arm useless apps too?",
+                    )
+                    .to_string()
+                } else {
+                    tr(
+                        lang,
+                        "Je lance une analyse disque sûre tout de suite ! Pour purger aussi la RAM, relance DFWOptimizer en Admin via le bouton ci-dessous.",
+                        "Running a safe disk scan right away! To purge RAM too, relaunch DFWOptimizer as Admin below.",
+                    )
+                    .to_string()
+                },
+                executed_badge: Some(tr(lang, "Nettoyage PC lancé", "PC cleanup started").to_string()),
+                auto_actions: auto,
+                suggested_buttons: btns,
+            };
+        }
+
+        let mut btns = Vec::new();
+        if armed_kill == 0 {
+            btns.push(OptiActionBtn::primary(
+                tr(lang, "Appliquer le profil Équilibré", "Apply Balanced preset"),
+                OptiAction::ApplyOptiPreset(OptiPreset::Balanced),
+            ));
+            btns.push(OptiActionBtn::secondary(
+                tr(lang, "Armer les applis inutiles", "Arm useless apps"),
+                OptiAction::ArmAllStkSafe,
+            ));
+        } else if !snap.active {
+            btns.push(OptiActionBtn::primary(
+                if en {
+                    format!("Enable Game Mode ({armed_kill} apps)")
+                } else {
+                    format!("Activer le Mode Jeu ({armed_kill} applis)")
+                },
+                OptiAction::ActivateGameMode,
+            ));
+        }
+        return ChatReply {
+            mood: OptiMood::Gaming,
+            text: if armed_kill == 0 {
+                tr(
+                    lang,
+                    "C'est parti ! J'optimise ton PC tout de suite (RAM, VRAM, services armés, alimentation et réseau sans fermer aucune de tes fenêtres).\nAstuce : clique ci-dessous pour armer aussi les applis inutiles et libérer encore plus de mémoire.",
+                    "On it! Optimizing your PC right now (RAM, VRAM, armed services, power plan, and network without closing any windows).\nTip: click below to also arm useless apps and free even more memory.",
+                )
+                .to_string()
+            } else if !snap.active {
+                if en {
+                    format!(
+                        "On it! Optimizing your PC right now (RAM, VRAM, power plan, services & network without closing any windows).\nWant even more FPS? Say \"yes\" to enable Game Mode and pause your {armed_kill} armed app(s)."
+                    )
+                } else {
+                    format!(
+                        "C'est parti ! J'optimise ton PC tout de suite (RAM, VRAM, alimentation, services et réseau sans fermer aucune de tes fenêtres).\nTu veux encore plus de FPS ? Réponds « oui » pour activer le Mode Jeu et mettre en pause tes {armed_kill} appli(s) armée(s)."
+                    )
+                }
+            } else {
+                tr(
+                    lang,
+                    "C'est parti ! Je relance une passe d'optimisation complète (RAM, VRAM, services et réseau) pendant ton Mode Jeu.",
+                    "On it! Running a fresh full optimization pass (RAM, VRAM, services, and network) during Game Mode.",
+                )
+                .to_string()
+            },
+            executed_badge: Some(tr(lang, "Optimisation PC lancée", "PC optimization started").to_string()),
+            auto_actions: vec![OptiAction::OptimizeWithoutClosing],
+            suggested_buttons: btns,
+        };
+    }
+
+    // 5r-quater. Raccourcis très courts (1–2 mots naturels)
+    if tokens.len() <= 2 {
+        if has_word(&tokens, &["ram", "memoire", "memory"]) {
+            let btns = if snap.elevated {
+                vec![OptiActionBtn::primary(
+                    tr(lang, "Purger la RAM", "Clean RAM"),
+                    OptiAction::CleanRamNow,
+                )]
+            } else {
+                vec![OptiActionBtn::primary(
+                    tr(lang, "Relancer en Admin", "Relaunch as Admin"),
+                    OptiAction::RelaunchAdmin,
+                )]
+            };
+            return ChatReply {
+                mood: OptiMood::Happy,
+                text: if en {
+                    format!(
+                        "RAM: {} / {} ({}% · {} free).",
+                        format_mb(snap.metrics.ram_used_mb, true),
+                        format_mb(snap.metrics.ram_total_mb, true),
+                        snap.metrics.ram_load_percent,
+                        format_mb(snap.metrics.ram_free_mb, true)
+                    )
+                } else {
+                    format!(
+                        "RAM : {} / {} ({} % · {} libres).",
+                        format_mb(snap.metrics.ram_used_mb, false),
+                        format_mb(snap.metrics.ram_total_mb, false),
+                        snap.metrics.ram_load_percent,
+                        format_mb(snap.metrics.ram_free_mb, false)
+                    )
+                },
+                executed_badge: None,
+                auto_actions: Vec::new(),
+                suggested_buttons: btns,
+            };
+        }
+        if has_word(&tokens, &["vram", "gpu"]) {
+            let vram = snap
+                .metrics
+                .vram_used_mb
+                .map(|v| format_mb(v, en))
+                .unwrap_or_else(|| tr(lang, "n/d", "n/a").to_string());
+            return ChatReply {
+                mood: OptiMood::Happy,
+                text: if en {
+                    format!("VRAM used right now: {vram}. Say \"which app uses the most VRAM?\" or \"optimize VRAM\".")
+                } else {
+                    format!("VRAM utilisée actuellement : {vram}. Dis « quelle app bouffe ma VRAM ? » ou « optimise ma VRAM ».")
+                },
+                executed_badge: None,
+                auto_actions: Vec::new(),
+                suggested_buttons: Vec::new(),
+            };
+        }
+        if has_word(&tokens, &["cpu", "proc", "processeur"]) {
+            return ChatReply {
+                mood: OptiMood::Happy,
+                text: if en {
+                    format!("Global CPU: {:.1}%. Say \"which app uses the most CPU?\" for details.", snap.metrics.cpu_percent)
+                } else {
+                    format!("CPU global : {:.1} %. Dis « quelle app utilise le plus de CPU ? » pour le détail.", snap.metrics.cpu_percent)
+                },
+                executed_badge: None,
+                auto_actions: Vec::new(),
+                suggested_buttons: Vec::new(),
+            };
+        }
+        if has_word(&tokens, &["doux", "soft"]) {
+            return ChatReply {
+                mood: OptiMood::Proud,
+                text: tr(lang, "Profil Doux / Safe appliqué !", "Soft / Safe preset applied!").to_string(),
+                executed_badge: Some(tr(lang, "Profil Doux", "Soft preset").to_string()),
+                auto_actions: vec![OptiAction::ApplyOptiPreset(OptiPreset::Soft)],
+                suggested_buttons: Vec::new(),
+            };
+        }
+        if has_word(&tokens, &["equilibre", "balanced"]) {
+            return ChatReply {
+                mood: OptiMood::Proud,
+                text: tr(lang, "Profil Équilibré appliqué !", "Balanced preset applied!").to_string(),
+                executed_badge: Some(tr(lang, "Profil Équilibré", "Balanced preset").to_string()),
+                auto_actions: vec![OptiAction::ApplyOptiPreset(OptiPreset::Balanced)],
+                suggested_buttons: Vec::new(),
+            };
+        }
+        if has_word(&tokens, &["competitif", "competitive"]) {
+            return ChatReply {
+                mood: OptiMood::Gaming,
+                text: tr(lang, "Profil Compétitif appliqué !", "Competitive preset applied!").to_string(),
+                executed_badge: Some(tr(lang, "Profil Compétitif", "Competitive preset").to_string()),
+                auto_actions: vec![OptiAction::ApplyOptiPreset(OptiPreset::Competitive)],
+                suggested_buttons: Vec::new(),
+            };
+        }
+        if has_word(&tokens, &["clair", "light"]) {
+            return ChatReply {
+                mood: OptiMood::Happy,
+                text: tr(lang, "Thème clair activé !", "Light theme enabled!").to_string(),
+                executed_badge: Some(tr(lang, "Thème clair", "Light theme").to_string()),
+                auto_actions: vec![OptiAction::SetTheme(false)],
+                suggested_buttons: Vec::new(),
+            };
+        }
+        if has_word(&tokens, &["sombre", "dark"]) {
+            return ChatReply {
+                mood: OptiMood::Happy,
+                text: tr(lang, "Thème sombre activé !", "Dark theme enabled!").to_string(),
+                executed_badge: Some(tr(lang, "Thème sombre", "Dark theme").to_string()),
+                auto_actions: vec![OptiAction::SetTheme(true)],
+                suggested_buttons: Vec::new(),
+            };
+        }
+        if has_word(&tokens, &["anglais", "english"]) {
+            return ChatReply {
+                mood: OptiMood::Happy,
+                text: "Done! Interface switched to English.".to_string(),
+                executed_badge: Some("Language: EN".to_string()),
+                auto_actions: vec![OptiAction::SetLanguage(Lang::En)],
+                suggested_buttons: Vec::new(),
+            };
+        }
+        if has_word(&tokens, &["francais", "french"]) {
+            return ChatReply {
+                mood: OptiMood::Happy,
+                text: "C'est fait ! Interface passée en français.".to_string(),
+                executed_badge: Some("Langue : FR".to_string()),
+                auto_actions: vec![OptiAction::SetLanguage(Lang::Fr)],
+                suggested_buttons: Vec::new(),
+            };
+        }
+        if has_word(&tokens, &["logs", "journal"]) {
+            return ChatReply {
+                mood: OptiMood::Happy,
+                text: tr(lang, "Logs copiés dans le presse-papiers !", "Logs copied to clipboard!").to_string(),
+                executed_badge: Some(tr(lang, "Logs copiés", "Logs copied").to_string()),
+                auto_actions: vec![OptiAction::CopyLogs],
+                suggested_buttons: Vec::new(),
+            };
+        }
+        if has_word(&tokens, &["configuration"]) {
+            return ChatReply {
+                mood: OptiMood::Happy,
+                text: tr(lang, "J'ouvre config.json.", "Opening config.json.").to_string(),
+                executed_badge: Some("config.json".to_string()),
+                auto_actions: vec![OptiAction::OpenConfigFile],
+                suggested_buttons: Vec::new(),
+            };
+        }
     }
 
     // 5s. Bilan / Score Santé
@@ -4255,5 +5553,281 @@ mod tests {
             .suggested_buttons
             .iter()
             .any(|b| matches!(b.action, OptiAction::CleanDiskNow)));
+    }
+
+    #[test]
+    fn chat_handles_per_game_whitelist_kill_relaunch_and_honest_missing_checks() {
+        use crate::config::{GameProfile, GameWhitelist};
+
+        let mut snap = mock_snap_with_apps(true);
+        let mut cfg = (*snap.config).clone();
+        cfg.game_whitelists.push(GameWhitelist {
+            game: "VALORANT-Win64-Shipping.exe".to_string(),
+            processes: vec!["FreeCode.exe".to_string(), "Valorant Tracker.exe".to_string()],
+        });
+        cfg.game_profiles.push(GameProfile {
+            game: "VALORANT-Win64-Shipping.exe".to_string(),
+            manage_power_plan: None,
+            clean_ram_on_start: None,
+            optimize_network: None,
+            dns_preset: None,
+            routing_mode: None,
+            extra_kill_processes: vec!["slack.exe".to_string()],
+        });
+        snap.config = Arc::new(cfg);
+
+        // Cas exact de la capture utilisateur
+        let r_rm = process_chat_message(
+            "Retire Freecode de la whitelist du jeux valorant",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(matches!(
+            r_rm.auto_actions.as_slice(),
+            [OptiAction::RemoveGameWhitelist { game, process }]
+                if game == "VALORANT-Win64-Shipping.exe" && process == "FreeCode.exe"
+        ));
+        assert!(r_rm.text.to_lowercase().contains("valorant"));
+        assert!(!r_rm.text.to_lowercase().contains("globale"));
+
+        // Cas "Valorant Tracker" dans la whitelist du jeu "Valorant"
+        let r_vt = process_chat_message(
+            "Retire Valorant Tracker de la whitelist du jeu Valorant",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(matches!(
+            r_vt.auto_actions.as_slice(),
+            [OptiAction::RemoveGameWhitelist { game, process }]
+                if game == "VALORANT-Win64-Shipping.exe" && process == "Valorant Tracker.exe"
+        ));
+
+        // Ordre inversé EN
+        let r_en = process_chat_message(
+            "Remove Freecode from Valorant whitelist",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::En,
+        );
+        assert!(matches!(
+            r_en.auto_actions.as_slice(),
+            [OptiAction::RemoveGameWhitelist { game, process }]
+                if game == "VALORANT-Win64-Shipping.exe" && process == "FreeCode.exe"
+        ));
+
+        // Honnêteté : entrée absente → zéro badge de succès, zéro action auto
+        let r_missing = process_chat_message(
+            "Retire Inconnu de la whitelist du jeux valorant",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(r_missing.auto_actions.is_empty());
+        assert!(r_missing.executed_badge.is_none());
+
+        // Cross-suggestion : OBS est dans la whitelist globale, pas celle de Valorant
+        let r_cross_global = process_chat_message(
+            "Retire OBS de la whitelist de Valorant",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(r_cross_global.auto_actions.is_empty());
+        assert!(r_cross_global
+            .suggested_buttons
+            .iter()
+            .any(|b| matches!(&b.action, OptiAction::UnwhitelistApp(p) if p == "obs64.exe")));
+
+        // Cross-suggestion inverse : FreeCode est uniquement dans la whitelist de Valorant
+        let r_cross_game = process_chat_message(
+            "Retire Freecode de la whitelist",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(r_cross_game.auto_actions.is_empty());
+        assert!(r_cross_game.suggested_buttons.iter().any(|b| matches!(
+            &b.action,
+            OptiAction::RemoveGameWhitelist { game, process }
+                if game == "VALORANT-Win64-Shipping.exe" && process == "FreeCode.exe"
+        )));
+
+        // Ajout whitelist par jeu
+        let r_add_gw = process_chat_message(
+            "Ajoute Discord à la whitelist du jeu Valorant",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(matches!(
+            r_add_gw.auto_actions.as_slice(),
+            [OptiAction::AddGameWhitelist { game, process }]
+                if game == "VALORANT-Win64-Shipping.exe" && process == "Discord.exe"
+        ));
+
+        // Inspection whitelist par jeu
+        let r_inspect = process_chat_message(
+            "Qu'est-ce qui est dans la whitelist de Valorant ?",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(r_inspect.text.contains("FreeCode.exe"));
+        assert!(r_inspect.text.contains("slack.exe"));
+
+        // Extra kill par jeu (ajout & suppression)
+        let r_gk_add = process_chat_message(
+            "Ferme Chrome pour Valorant",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(matches!(
+            r_gk_add.auto_actions.as_slice(),
+            [OptiAction::AddGameKill { game, process }]
+                if game == "VALORANT-Win64-Shipping.exe" && process == "chrome.exe"
+        ));
+        let r_gk_rm = process_chat_message(
+            "Retire Slack des kills de Valorant",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(matches!(
+            r_gk_rm.auto_actions.as_slice(),
+            [OptiAction::RemoveGameKill { game, process }]
+                if game == "VALORANT-Win64-Shipping.exe" && process == "slack.exe"
+        ));
+
+        // Exclusion de relance
+        let r_no_rel = process_chat_message(
+            "Ne relance pas Chrome après le jeu",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(matches!(
+            r_no_rel.auto_actions.as_slice(),
+            [OptiAction::AddRelaunchExclusion(name)] if name == "chrome.exe"
+        ));
+    }
+
+    #[test]
+    fn chat_handles_obvious_natural_commands() {
+        let snap = mock_snap_with_apps(true);
+
+        for p in ["Optimise ma ram", "Boost ma RAM", "Allège ma mémoire", "Optimize my RAM"] {
+            let r = process_chat_message(p, &[], &snap, 1, true, true, Lang::Fr);
+            assert!(
+                matches!(r.auto_actions.as_slice(), [OptiAction::CleanRamNow]),
+                "Failed for RAM command: {p} -> {:?}",
+                r.auto_actions
+            );
+        }
+
+        for p in ["Optimise le pc", "Optimise mon PC", "Booste mes FPS", "Optimise tout", "optimise"] {
+            let r = process_chat_message(p, &[], &snap, 1, true, true, Lang::Fr);
+            assert!(
+                matches!(r.auto_actions.as_slice(), [OptiAction::OptimizeWithoutClosing]),
+                "Failed for PC optimize command: {p} -> {:?}",
+                r.auto_actions
+            );
+        }
+
+        let r_clean = process_chat_message("Nettoie mon PC", &[], &snap, 1, true, true, Lang::Fr);
+        assert!(matches!(
+            r_clean.auto_actions.as_slice(),
+            [OptiAction::CleanRamNow, OptiAction::ScanDiskSafe]
+        ));
+
+        let r_slow = process_chat_message("Mon PC rame", &[], &snap, 1, true, true, Lang::Fr);
+        assert_eq!(r_slow.mood, OptiMood::Alert);
+        assert!(r_slow
+            .suggested_buttons
+            .iter()
+            .any(|b| matches!(b.action, OptiAction::OptimizeWithoutClosing)));
+
+        for p in ["Baisse mon ping", "Optimise ma connexion"] {
+            let r = process_chat_message(p, &[], &snap, 1, true, true, Lang::Fr);
+            assert!(
+                matches!(r.auto_actions.as_slice(), [OptiAction::ApplyNetwork]),
+                "Failed for network command: {p} -> {:?}",
+                r.auto_actions
+            );
+        }
+
+        for p in ["Libère de l'espace", "Vide le cache"] {
+            let r = process_chat_message(p, &[], &snap, 1, true, true, Lang::Fr);
+            assert!(
+                r.suggested_buttons
+                    .iter()
+                    .any(|b| matches!(b.action, OptiAction::CleanDiskNow)),
+                "Failed for disk command: {p}"
+            );
+        }
+
+        let r_svc = process_chat_message("Coupe les services inutiles", &[], &snap, 1, true, true, Lang::Fr);
+        assert!(matches!(r_svc.auto_actions.as_slice(), [OptiAction::ArmRecommendedServices]));
+
+        let r_vram = process_chat_message("Optimise ma VRAM", &[], &snap, 1, true, true, Lang::Fr);
+        assert!(matches!(r_vram.auto_actions.as_slice(), [OptiAction::OptimizeWithoutClosing]));
+        assert!(r_vram.text.contains("Wallpaper Engine"));
+
+        let r_val = process_chat_message("Optimise pour Valorant", &[], &snap, 1, true, true, Lang::Fr);
+        assert!(matches!(
+            r_val.auto_actions.as_slice(),
+            [OptiAction::ApplyGamePreset { .. }, OptiAction::ProtectCompanionsForGame(..)]
+        ));
+
+        // Raccourcis courts 1 mot
+        let r_ram_short = process_chat_message("ram", &[], &snap, 1, true, true, Lang::Fr);
+        assert!(r_ram_short.text.contains("RAM"));
+        assert!(matches!(
+            process_chat_message("sombre", &[], &snap, 1, true, true, Lang::Fr).auto_actions.as_slice(),
+            [OptiAction::SetTheme(true)]
+        ));
+        assert!(matches!(
+            process_chat_message("clair", &[], &snap, 1, true, true, Lang::Fr).auto_actions.as_slice(),
+            [OptiAction::SetTheme(false)]
+        ));
+        assert!(matches!(
+            process_chat_message("competitif", &[], &snap, 1, true, true, Lang::Fr).auto_actions.as_slice(),
+            [OptiAction::ApplyOptiPreset(OptiPreset::Competitive)]
+        ));
     }
 }
