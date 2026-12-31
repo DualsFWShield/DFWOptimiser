@@ -14,7 +14,7 @@ use crate::auto_config::OptiPreset;
 use crate::config::ResourceCategory;
 use crate::gui::view_model::{AppsSubTab, CleanSubTab, NavTab, SystemSubTab};
 use crate::i18n::{tr, Lang};
-use crate::network::DnsPreset;
+use crate::network::{DnsPreset, NetworkRoutingMode};
 
 pub use advisor::{
     build_context_banner, compute_health_report, tab_mini_guide, OptiAdvisorContext,
@@ -189,12 +189,29 @@ pub enum OptiAction {
         name: String,
         category: ResourceCategory,
     },
+    SetAppArmed {
+        name: String,
+        category: ResourceCategory,
+        armed: bool,
+    },
     ArmAllStkSafe,
     WhitelistApp(String),
+    UnwhitelistApp(String),
     AddGameWhitelist {
         game: String,
         process: String,
     },
+    SetRoutingMode(NetworkRoutingMode),
+    CheckForUpdates,
+    InstallUpdate,
+    RunDryRun,
+    ClearSessionHistory,
+    SetStartWithWindows(bool),
+    SetAutoOptimizeOnGameStart(bool),
+    SetMinimizeToTray(bool),
+    RefreshAppsScan,
+    OpenConfigFile,
+    CopyLogs,
     ArmRecommendedServices,
     TogglePowerPlan,
     ScanInstalledGames,

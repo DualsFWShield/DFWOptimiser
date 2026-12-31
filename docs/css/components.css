@@ -884,6 +884,7 @@ html[data-gamemode="active"] .demo-opti-mini {
   padding: 0.55rem 0.85rem;
   font-size: var(--text-sm);
   line-height: 1.5;
+  white-space: pre-line;
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 12px;

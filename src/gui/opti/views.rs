@@ -653,8 +653,8 @@ pub fn view_hub_modal<'a, M: Clone + 'static>(
                 text_input(
                     tr(
                         lang,
-                        "Demande une action à Opti (ex. « nettoie ma RAM », « protège OBS »)…",
-                        "Ask Opti to do something (e.g. \"clean my RAM\", \"protect OBS\")…",
+                        "Parle à Opti (ex. « quelle app consomme le plus ? », « vire les apps inutiles »)…",
+                        "Talk to Opti (e.g. \"which app uses the most?\", \"kill useless apps\")…",
                     ),
                     props.chat_input,
                 )

@@ -520,7 +520,19 @@ const normalizeChatText = (raw) => raw
   .toLowerCase()
   .normalize('NFD')
   .replaceAll(/[\u0300-\u036f]/g, '')
+  .replaceAll(/[’`]/g, '\'')
+  .replaceAll(/\bbcp\b|\bbc[qk]\b/g, 'beaucoup')
   .trim();
+
+const collapseDoubleLetters = (text) => text.replaceAll(/([a-z])\1+/g, '$1');
+
+const getSimAppLabel = (app, lang) => {
+  if (app.id === 'browsers') return lang === 'en' ? 'Browsers' : 'Navigateurs';
+  if (app.id === 'widgets') return lang === 'en' ? 'Windows 11 Widgets' : 'Widgets Windows 11';
+  if (app.id === 'onedrive') return 'OneDrive & Updaters';
+  if (app.id === 'ide') return 'IDE & WebView2';
+  return 'Wallpaper Engine';
+};
 
 const applyDemoPreset = (preset) => {
   if (!Object.hasOwn(OPTI_PRESET_APPS, preset)) return;
@@ -566,10 +578,54 @@ const resetChatWelcome = (lang) => {
     sender: 'opti',
     badge: null,
     text: lang === 'en'
-      ? 'Hey! Give me a direct command to test live: "enable game mode", "competitive preset", "soft preset", or "my game is stuttering".'
-      : 'Salut ! Donne-moi un ordre à tester en direct : « active le mode jeu », « profil compétitif », « profil doux » ou « j’ai des saccades ».'
+      ? 'Hey! Talk naturally to test live: "which app uses the most?", "kill useless apps", "which apps eat lots of RAM?", or even "overclock my GPU" to see how I explain limits.'
+      : 'Salut ! Parle-moi naturellement : « quelle app consomme le plus ? », « vire les apps inutiles », « quelles apps bouffent beaucoup de RAM ? » ou même « overclock mon GPU » pour voir comment je signale mes limites.'
   }];
   renderOptiChat();
+};
+
+const detectDemoUnsupported = (norm, loose, en) => {
+  if (/(overclok|overclock|undervolt|xmp|expo|bios|uefi|vcore|voltage)/.test(loose)) {
+    return en
+      ? 'I can’t overclock, undervolt, or edit BIOS/XMP settings — DFWOptimizer stays 100% safe and reversible on Windows. I can free RAM/VRAM and pause background apps instead!'
+      : 'Je ne peux pas faire d’overclocking, d’undervolt ni modifier le BIOS / XMP — DFWOptimizer reste 100 % sûr et réversible côté Windows. Par contre, je peux libérer RAM/VRAM et mettre les applis inutiles en pause !';
+  }
+  if (/(temperature|temprature|degres|chaufe|ventilo|ventilateur|fan speed|rgb|hwinfo)/.test(loose)) {
+    return en
+      ? 'I can’t read CPU/GPU temperatures or control fans/RGB (no kernel driver, to stay 100% passive & anti-cheat safe). Use HWiNFO64 or FanControl for sensors!'
+      : 'Je ne peux pas lire les températures CPU/GPU ni piloter les ventilateurs/RGB (aucun pilote noyau pour rester 100 % passif anti-cheat). Utilise HWiNFO64 ou FanControl pour ça !';
+  }
+  if (/(pilote|driver|nvidia|geforce|amd|radeon|windows update)/.test(loose) && /(maj|update|instal|telecharg|verif)/.test(loose)) {
+    return en
+      ? 'I can’t update GPU drivers (NVIDIA/AMD/Intel) or Windows Update — DFWOptimizer only handles its own SHA-256 verified updates.'
+      : 'Je ne peux pas mettre à jour tes pilotes GPU (NVIDIA/AMD/Intel) ni Windows Update : DFWOptimizer gère uniquement ses propres mises à jour SHA-256.';
+  }
+  if (/(virus|antivirus|malware|registre|registry|sfc|dism|defender|pare.?feu|firewall)/.test(loose)) {
+    return en
+      ? 'I’m not an antivirus, registry cleaner, or OS repair tool, and I never touch Windows Defender. I only clean safe temporary files!'
+      : 'Je ne suis ni un antivirus, ni un nettoyeur de registre, ni un outil SFC/DISM, et je ne touche jamais à Windows Defender.';
+  }
+  if (/(desinstal|uninstal|format|defrag|partition)/.test(loose)) {
+    return en
+      ? 'I can’t uninstall programs, format, or defragment drives — DFWOptimizer only pauses apps temporarily during games.'
+      : 'Je ne peux pas désinstaller des programmes, formater ni défragmenter un disque : je mets seulement les apps en pause pendant tes jeux.';
+  }
+  if (/(graphisme|graphic|dlss|fsr|fov|compteur fps|fps counter|reshade|aimbot|wallhack|mod)/.test(loose) && !/(anticheat|anti-cheat|vanguard|eac|battleye)/.test(norm)) {
+    return en
+      ? 'I can’t alter in-game graphics, inject an FPS overlay, or edit game files — zero injection keeps DFWOptimizer 100% anti-cheat safe.'
+      : 'Je ne peux pas changer les graphismes en jeu, afficher un compteur FPS en overlay ni modifier les fichiers d’un jeu (zéro injection = 100 % sûr anti-cheat).';
+  }
+  if (/(spedtest|speedtest|test de debit|routeur|router|port forward|vpn|mot de passe wifi)/.test(loose)) {
+    return en
+      ? 'I can’t run an ISP bandwidth speedtest, open router ports, or act as a VPN — I measure ping/jitter/loss, DNS, MTU, and apply reversible TCP/IP tweaks.'
+      : 'Je ne peux pas faire un speedtest FAI, ouvrir les ports du routeur ni servir de VPN : je mesure ping, gigue, perte, DNS et MTU avec tweaks TCP/IP réversibles.';
+  }
+  if (/(meteo|weather|blague|joke|recete|wikipedia|chatgpt|envoie un message|ecris un code)/.test(loose)) {
+    return en
+      ? 'I’m a 100% local PC optimization assistant (no internet or cloud AI) — I can’t answer weather/web/coding requests.'
+      : 'Je suis un assistant PC 100 % local (zéro internet, zéro IA cloud) : je ne peux pas donner la météo, chercher sur le web ni écrire du code.';
+  }
+  return null;
 };
 
 const handleDemoChatPrompt = (rawPrompt) => {
@@ -578,11 +634,72 @@ const handleDemoChatPrompt = (rawPrompt) => {
   const lang = state.getLang();
   const en = lang === 'en';
   const norm = normalizeChatText(trimmed);
+  const loose = collapseDoubleLetters(norm);
 
   state.chatMessages.push({ sender: 'user', badge: null, text: trimmed });
 
+  const isKillVerb = /(vire|tue|degage|bute|ferme|stope|coupe|enleve|kill|close|nuke|menage)/.test(loose);
+  const isBulkUseless = /(inutile|sert a rien|servent a rien|superflu|tout ce qui|toutes? les? ap|bloat|junk|useles|unecesary|menage|gourmand|lourd)/.test(loose);
+  const isQuestion = norm.includes('?') || /(quel|quelle|quels|quelles|qui|quoi|combien|top|montre|liste|what|which|who|beaucoup|le plus|consom|bouf|mang|suc|utilis)/.test(loose);
+
+  const unsupported = detectDemoUnsupported(norm, loose, en);
+
   let reply = { mood: 'happy', badge: null, text: '' };
-  if (/(mode jeu|game mode)/.test(norm) && /(desactiv|arret|stop|off|disable|restaure|restore)/.test(norm)) {
+  if (/(anticheat|anti.?cheat|vanguard|eac|battleye|faceit)/.test(norm)) {
+    reply = {
+      mood: 'proud',
+      badge: en ? '100% passive' : '100 % passif',
+      text: en
+        ? 'Zero injection, zero game memory reads, zero game file edits. Vanguard, EAC, BattlEye, and FACEIT are never touched.'
+        : 'Zéro injection, zéro lecture mémoire jeu, zéro modification de fichier jeu. Vanguard, EAC, BattlEye et FACEIT ne sont jamais touchés.'
+    };
+  } else if (unsupported) {
+    reply = { mood: 'thinking', badge: null, text: unsupported };
+  } else if (isKillVerb && isBulkUseless) {
+    applyDemoPreset('competitive');
+    state.gameModeActive = true;
+    renderGameMode(lang);
+    const ramSum = state.simApps.reduce((acc, a) => acc + (state.selectedAppIds.has(a.id) ? a.ramMb : 0), 0);
+    const vramSum = state.simApps.reduce((acc, a) => acc + (state.selectedAppIds.has(a.id) ? a.vramMb : 0), 0);
+    const unitMb = en ? 'MB' : 'Mo';
+    reply = {
+      mood: 'gaming',
+      badge: en ? 'Useless apps paused' : 'Applis inutiles fermées',
+      text: en
+        ? `Done! Competitive preset + Game Mode simulated: ~${formatInt(ramSum, lang)} ${unitMb} RAM & ~${formatInt(vramSum, lang)} ${unitMb} VRAM freed. Discord, Spotify & overlays stay protected!`
+        : `C’est fait ! Profil Compétitif + Mode Jeu simulés : ~${formatInt(ramSum, lang)} ${unitMb} RAM et ~${formatInt(vramSum, lang)} ${unitMb} VRAM libérés. Discord, Spotify et tes overlays restent protégés !`
+    };
+  } else if (!isKillVerb && isQuestion && /(ram|memoir|memory)/.test(loose) && /(consom|bouf|mang|suc|beaucoup|plus|lourd|gourmand|utilis|quel|what|which|eat|use|heavy)/.test(loose)) {
+    const sorted = [...state.simApps].sort((a, b) => b.ramMb - a.ramMb);
+    const unitMb = en ? 'MB' : 'Mo';
+    const lines = sorted.slice(0, 4).map((a) => `• ${getSimAppLabel(a, lang)} — ${formatInt(a.ramMb, lang)} ${unitMb} RAM`);
+    reply = {
+      mood: 'happy',
+      badge: null,
+      text: (en ? 'Top RAM apps in the simulator above:\n' : 'Applis les plus gourmandes en RAM (simulateur ci-dessus) :\n') + lines.join('\n')
+    };
+  } else if (!isKillVerb && isQuestion && /(vram|gpu|carte graphique)/.test(loose)) {
+    const sorted = [...state.simApps].filter((a) => a.vramMb > 0).sort((a, b) => b.vramMb - a.vramMb);
+    const unitMb = en ? 'MB' : 'Mo';
+    const lines = sorted.slice(0, 4).map((a) => `• ${getSimAppLabel(a, lang)} — ${formatInt(a.vramMb, lang)} ${unitMb} VRAM`);
+    reply = {
+      mood: 'happy',
+      badge: null,
+      text: (en ? 'Top VRAM apps in the simulator above:\n' : 'Applis les plus gourmandes en VRAM (simulateur ci-dessus) :\n') + lines.join('\n')
+    };
+  } else if (!isKillVerb && isQuestion && /(consom|bouf|mang|suc|le plus|most|heaviest|lourd|gourmand|tourne|running)/.test(loose)) {
+    const sorted = [...state.simApps].sort((a, b) => (b.ramMb + b.vramMb * 1.5) - (a.ramMb + a.vramMb * 1.5));
+    const unitMb = en ? 'MB' : 'Mo';
+    const lines = sorted.slice(0, 4).map((a) => `• ${getSimAppLabel(a, lang)} — ${formatInt(a.ramMb, lang)} ${unitMb} RAM${a.vramMb ? ` · ${formatInt(a.vramMb, lang)} ${unitMb} VRAM` : ''}`);
+    reply = {
+      mood: 'happy',
+      badge: null,
+      text: (en
+        ? 'Heaviest apps right now (simulator above):\n'
+        : 'Applis qui consomment le plus (simulateur ci-dessus) :\n') + lines.join('\n')
+        + (en ? '\nSay "kill useless apps" to pause them safely!' : '\nDis « vire les apps inutiles » pour les mettre en pause !')
+    };
+  } else if (/(mode jeu|game mode)/.test(norm) && /(desactiv|arret|stop|off|disable|restaure|restore)/.test(norm)) {
     state.gameModeActive = false;
     renderGameMode(lang);
     reply = {
@@ -598,7 +715,7 @@ const handleDemoChatPrompt = (rawPrompt) => {
       badge: en ? 'Game Mode ON' : 'Mode Jeu activé',
       text: en ? 'Game Mode simulated! Hero demo switched to 2.7 MB RAM & 0 MB VRAM.' : 'Mode Jeu simulé ! La démo passe à 2,7 Mo RAM et 0 Mo VRAM.'
     };
-  } else if (/(competitif|competitive|max fps)/.test(norm)) {
+  } else if (/(competitif|competitive|max fps|tryhard)/.test(loose)) {
     applyDemoPreset('competitive');
     reply = {
       mood: 'gaming',
@@ -619,7 +736,7 @@ const handleDemoChatPrompt = (rawPrompt) => {
       badge: en ? 'Balanced preset' : 'Profil Équilibré',
       text: en ? 'Applied Balanced preset: best mix of safety and gains.' : 'Profil Équilibré appliqué : meilleur compromis sécurité/gains.'
     };
-  } else if (/(saccade|stutter|lag|freeze|ram)/.test(norm)) {
+  } else if (/(sacade|stuter|lag|freeze|ram)/.test(loose)) {
     reply = {
       mood: 'alert',
       badge: null,
@@ -643,13 +760,35 @@ const handleDemoChatPrompt = (rawPrompt) => {
         ? 'Companions are never closed by Auto Config. In the app, "protect OBS for Valorant" pins it to the game whitelist immediately.'
         : 'Les compagnons ne sont jamais fermés par la Config Auto. Dans l’app, « protège OBS pour Valorant » l’ajoute aussitôt à la whitelist du jeu.'
     };
+  } else if (/(tu peux faire quoi|que sais tu faire|what can you do|aide|help)/.test(norm)) {
+    reply = {
+      mood: 'happy',
+      badge: null,
+      text: en
+        ? 'Try: "which app uses the most?", "which apps eat lots of RAM?", "kill useless apps", "enable game mode", "protect Discord", or ask "overclock my GPU" to see how I report limits.'
+        : 'Essaie : « quelle app consomme le plus ? », « quelles apps bouffent ma RAM ? », « vire les apps inutiles », « active le mode jeu », « protège Discord », ou « overclock mon GPU » pour tester mes limites.'
+    };
+  } else if (/\b(salut|bonjour|coucou|yo|hello|hey|hi)\b/.test(norm)) {
+    reply = {
+      mood: 'happy',
+      badge: null,
+      text: en
+        ? 'Hey! Ask me what uses the most resources, tell me to kill useless apps, or test a limit like "overclock my GPU"!'
+        : 'Salut ! Demande-moi quelle app consomme le plus, dis-moi de virer les apps inutiles, ou teste une limite comme « overclock mon GPU » !'
+    };
+  } else if (/\b(merci|thanks|thank|top|super|genial|parfait)\b/.test(norm)) {
+    reply = {
+      mood: 'proud',
+      badge: null,
+      text: en ? 'Anytime! Have fun gaming ✨' : 'Avec plaisir ! Bon jeu ✨'
+    };
   } else {
     reply = {
       mood: 'thinking',
       badge: null,
       text: en
-        ? 'Try "enable game mode", "competitive preset", "soft preset", "ping", or "protect Discord"!'
-        : 'Essaie « active le mode jeu », « profil compétitif », « profil doux », « ping » ou « protège Discord » !'
+        ? 'I can’t do that (either unrecognized phrasing or outside DFWOptimizer’s scope). Try "which app uses the most?", "kill useless apps", "enable game mode", or "ping"!'
+        : 'Je ne peux pas faire cette demande (formulation non reconnue ou hors périmètre de DFWOptimizer). Essaie « quelle app consomme le plus ? », « vire les apps inutiles », « active le mode jeu » ou « ping » !'
     };
   }
 

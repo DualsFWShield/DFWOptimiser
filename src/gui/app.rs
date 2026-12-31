@@ -660,11 +660,14 @@ impl DfwApp {
     }
 
     fn sync_active_view_needs(&mut self) {
-        let needs_apps =
-            self.tab == NavTab::Apps || self.tab == NavTab::Games || self.onboarding_open;
+        let needs_apps = self.tab == NavTab::Apps
+            || self.tab == NavTab::Games
+            || self.onboarding_open
+            || self.opti_hub_open;
         let needs_services = (self.tab == NavTab::System
             && self.sub_system == SystemSubTab::Services)
-            || self.onboarding_open;
+            || self.onboarding_open
+            || self.opti_hub_open;
         let pair = (needs_apps, needs_services);
         if pair != self.last_view_needs {
             self.last_view_needs = pair;
@@ -1972,14 +1975,16 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.opti_hub_tab = tab;
             app.ensure_chat_welcome();
             app.opti_anim.trigger(OptiReaction::Poke);
+            app.sync_active_view_needs();
             app.sync_opti_timer();
-            if app.snap.auto_config_plan.is_none() {
+            if app.snap.auto_config_plan.is_none() || app.snap.analyzed_apps.is_empty() {
                 app.controller.send(WorkerCommand::PreviewAutoConfigure);
             }
             Task::none()
         }
         Message::OptiCloseHub => {
             app.opti_hub_open = false;
+            app.sync_active_view_needs();
             app.sync_opti_timer();
             Task::none()
         }
@@ -2038,6 +2043,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         Message::EscapePressed => {
             if app.opti_hub_open {
                 app.opti_hub_open = false;
+                app.sync_active_view_needs();
                 app.sync_opti_timer();
             } else if app.onboarding_open {
                 app.onboarding_open = false;
@@ -2055,7 +2061,8 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                     if tab == OptiHubTab::Chat {
                         app.ensure_chat_welcome();
                     }
-                    if app.snap.auto_config_plan.is_none() {
+                    app.sync_active_view_needs();
+                    if app.snap.auto_config_plan.is_none() || app.snap.analyzed_apps.is_empty() {
                         app.controller.send(WorkerCommand::PreviewAutoConfigure);
                     }
                     app.sync_opti_timer();
@@ -2063,6 +2070,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                 OptiAction::OpenOnboarding(step) => {
                     app.opti_hub_open = false;
                     app.open_onboarding_at(step);
+                    app.sync_active_view_needs();
                 }
                 OptiAction::Goto(tab, sa, sc, ss) => {
                     app.opti_hub_open = false;
@@ -2130,6 +2138,23 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                     app.controller
                         .send(WorkerCommand::ToggleKillByName { name, category });
                 }
+                OptiAction::SetAppArmed {
+                    name,
+                    category,
+                    armed,
+                } => {
+                    let norm = crate::safety::normalize_process_name(&name);
+                    let currently_armed = app
+                        .snap
+                        .config
+                        .kill_processes
+                        .iter()
+                        .any(|r| r.enabled && crate::safety::normalize_process_name(&r.name) == norm);
+                    if currently_armed != armed {
+                        app.controller
+                            .send(WorkerCommand::ToggleKillByName { name, category });
+                    }
+                }
                 OptiAction::ArmAllStkSafe => {
                     app.controller.send(WorkerCommand::ArmAllStk {
                         skip_voice_and_overlays: true,
@@ -2138,9 +2163,56 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                 OptiAction::WhitelistApp(name) => {
                     app.controller.send(WorkerCommand::AddToWhitelist { name });
                 }
+                OptiAction::UnwhitelistApp(name) => {
+                    app.controller
+                        .send(WorkerCommand::RemoveFromWhitelist { name });
+                }
                 OptiAction::AddGameWhitelist { game, process } => {
                     app.controller
                         .send(WorkerCommand::AddGameWhitelist { game, process });
+                }
+                OptiAction::SetRoutingMode(mode) => {
+                    app.controller
+                        .send(WorkerCommand::SetNetworkRoutingMode(mode));
+                }
+                OptiAction::CheckForUpdates => {
+                    app.controller
+                        .send(WorkerCommand::CheckForUpdates { manual: true });
+                }
+                OptiAction::InstallUpdate => {
+                    app.controller.send(WorkerCommand::InstallUpdateAndRestart);
+                }
+                OptiAction::RunDryRun => {
+                    app.controller.send(WorkerCommand::RunDryRun);
+                }
+                OptiAction::ClearSessionHistory => {
+                    app.controller.send(WorkerCommand::ClearSessionHistory);
+                }
+                OptiAction::SetStartWithWindows(enable) => {
+                    if app.snap.config.start_with_windows != enable {
+                        app.controller.send(WorkerCommand::ToggleStartWithWindows);
+                    }
+                }
+                OptiAction::SetAutoOptimizeOnGameStart(enable) => {
+                    if app.snap.config.auto_optimize_on_game_start != enable {
+                        app.controller
+                            .send(WorkerCommand::ToggleAutoOptimizeOnGameStart);
+                    }
+                }
+                OptiAction::SetMinimizeToTray(enable) => {
+                    if app.snap.config.minimize_to_tray_on_game_mode != enable {
+                        app.controller
+                            .send(WorkerCommand::ToggleMinimizeToTrayOnGameMode);
+                    }
+                }
+                OptiAction::RefreshAppsScan => {
+                    app.controller.send(WorkerCommand::PreviewAutoConfigure);
+                }
+                OptiAction::OpenConfigFile => {
+                    return update(app, Message::OpenConfig);
+                }
+                OptiAction::CopyLogs => {
+                    return update(app, Message::CopyLogs);
                 }
                 OptiAction::ArmRecommendedServices => {
                     app.controller.send(WorkerCommand::ArmRecommendedServices);
@@ -2214,20 +2286,21 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
 
 fn handle_opti_chat_prompt(app: &mut DfwApp, prompt: String) -> Task<Message> {
     app.ensure_chat_welcome();
-    app.opti_chat_messages.push(OptiChatMessage {
-        sender: ChatSender::User,
-        text: prompt.clone(),
-        executed_badge: None,
-        actions: Vec::new(),
-    });
     let reply = opti::process_chat_message(
         &prompt,
+        &app.opti_chat_messages,
         &app.snap,
         app.cached_armed_kill,
         app.dark,
         app.opti_animations,
         app.lang(),
     );
+    app.opti_chat_messages.push(OptiChatMessage {
+        sender: ChatSender::User,
+        text: prompt,
+        executed_badge: None,
+        actions: Vec::new(),
+    });
     app.opti_chat_mood = Some(reply.mood);
     let has_auto = !reply.auto_actions.is_empty();
     app.opti_chat_messages.push(OptiChatMessage {
