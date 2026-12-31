@@ -238,7 +238,7 @@ const state = {
   ramMode: 'minimized',
   optiMood: 'happy',
   optiPreset: 'balanced',
-  optiSymptom: 'stutters',
+  chatMessages: [],
   pokeIndex: 0,
   optiMainCanvas: null,
   optiMiniCanvas: null,
@@ -516,53 +516,187 @@ const renderOptiMood = (lang, animate = false) => {
   }
 };
 
-const renderOptiSymptom = (lang) => {
-  const entry = OPTI_SYMPTOMS[state.optiSymptom] || OPTI_SYMPTOMS.stutters;
-  document.querySelectorAll('[data-opti-symptom]').forEach((btn) => {
-    const active = btn.getAttribute('data-opti-symptom') === state.optiSymptom;
-    btn.setAttribute('aria-pressed', String(active));
-    btn.classList.toggle('is-active', active);
+const normalizeChatText = (raw) => raw
+  .toLowerCase()
+  .normalize('NFD')
+  .replaceAll(/[\u0300-\u036f]/g, '')
+  .trim();
+
+const applyDemoPreset = (preset) => {
+  if (!Object.hasOwn(OPTI_PRESET_APPS, preset)) return;
+  state.optiPreset = preset;
+  document.querySelectorAll('[data-opti-preset]').forEach((b) => {
+    const active = b.getAttribute('data-opti-preset') === preset;
+    b.setAttribute('aria-pressed', String(active));
+    b.classList.toggle('is-active', active);
   });
-  const tabEl = document.getElementById('opti-ask-tab');
-  const textEl = document.getElementById('opti-ask-text');
-  if (tabEl) tabEl.textContent = lang === 'en' ? entry.tabEn : entry.tabFr;
-  if (textEl) textEl.textContent = lang === 'en' ? entry.en : entry.fr;
+  const wanted = new Set(OPTI_PRESET_APPS[preset]);
+  state.selectedAppIds = new Set(
+    state.simApps.filter((a) => wanted.has(a.id)).map((a) => a.id)
+  );
+  renderOptiSimChips(state.getLang());
+  renderOptiSimTotals(state.getLang(), true);
+  state.optiMainCanvas?.triggerReaction('celebrate');
+};
+
+const renderOptiChat = () => {
+  const feed = document.getElementById('opti-chat-feed');
+  if (!feed) return;
+  const fragment = document.createDocumentFragment();
+  for (const msg of state.chatMessages) {
+    const bubble = document.createElement('div');
+    bubble.className = `chat-msg ${msg.sender === 'user' ? 'chat-msg--user' : 'chat-msg--opti'}`;
+    if (msg.badge) {
+      const badge = document.createElement('span');
+      badge.className = 'chat-exec-badge';
+      badge.textContent = `✓ ${msg.badge}`;
+      bubble.appendChild(badge);
+    }
+    const p = document.createElement('span');
+    p.textContent = msg.text;
+    bubble.appendChild(p);
+    fragment.appendChild(bubble);
+  }
+  feed.replaceChildren(fragment);
+  feed.scrollTop = feed.scrollHeight;
+};
+
+const resetChatWelcome = (lang) => {
+  state.chatMessages = [{
+    sender: 'opti',
+    badge: null,
+    text: lang === 'en'
+      ? 'Hey! Give me a direct command to test live: "enable game mode", "competitive preset", "soft preset", or "my game is stuttering".'
+      : 'Salut ! Donne-moi un ordre à tester en direct : « active le mode jeu », « profil compétitif », « profil doux » ou « j’ai des saccades ».'
+  }];
+  renderOptiChat();
+};
+
+const handleDemoChatPrompt = (rawPrompt) => {
+  const trimmed = rawPrompt.trim();
+  if (!trimmed) return;
+  const lang = state.getLang();
+  const en = lang === 'en';
+  const norm = normalizeChatText(trimmed);
+
+  state.chatMessages.push({ sender: 'user', badge: null, text: trimmed });
+
+  let reply = { mood: 'happy', badge: null, text: '' };
+  if (/(mode jeu|game mode)/.test(norm) && /(desactiv|arret|stop|off|disable|restaure|restore)/.test(norm)) {
+    state.gameModeActive = false;
+    renderGameMode(lang);
+    reply = {
+      mood: 'proud',
+      badge: en ? 'Game Mode OFF' : 'Mode Jeu restauré',
+      text: en ? 'Restored! Everything is back to standby (2.7 MB RAM).' : 'Restauré ! Tout revient en veille (2,7 Mo RAM).'
+    };
+  } else if (/(mode jeu|game mode)/.test(norm)) {
+    state.gameModeActive = true;
+    renderGameMode(lang);
+    reply = {
+      mood: 'gaming',
+      badge: en ? 'Game Mode ON' : 'Mode Jeu activé',
+      text: en ? 'Game Mode simulated! Hero demo switched to 2.7 MB RAM & 0 MB VRAM.' : 'Mode Jeu simulé ! La démo passe à 2,7 Mo RAM et 0 Mo VRAM.'
+    };
+  } else if (/(competitif|competitive|max fps)/.test(norm)) {
+    applyDemoPreset('competitive');
+    reply = {
+      mood: 'gaming',
+      badge: en ? 'Competitive preset' : 'Profil Compétitif',
+      text: en ? 'Applied Competitive preset in the simulator above!' : 'Profil Compétitif appliqué dans le simulateur ci-dessus !'
+    };
+  } else if (/(doux|soft|safe)/.test(norm)) {
+    applyDemoPreset('soft');
+    reply = {
+      mood: 'proud',
+      badge: en ? 'Soft preset' : 'Profil Doux',
+      text: en ? 'Applied Soft preset: browsers stay open!' : 'Profil Doux appliqué : vos navigateurs restent ouverts !'
+    };
+  } else if (/(equilibr|balanced)/.test(norm)) {
+    applyDemoPreset('balanced');
+    reply = {
+      mood: 'proud',
+      badge: en ? 'Balanced preset' : 'Profil Équilibré',
+      text: en ? 'Applied Balanced preset: best mix of safety and gains.' : 'Profil Équilibré appliqué : meilleur compromis sécurité/gains.'
+    };
+  } else if (/(saccade|stutter|lag|freeze|ram)/.test(norm)) {
+    reply = {
+      mood: 'alert',
+      badge: null,
+      text: en
+        ? 'In the Windows app, I inspect live RAM pressure, enable anti-stutter (< 20% free), and purge standby memory on request.'
+        : 'Dans l’app Windows, je vérifie la RAM en direct, j’active l’anti-saccades (< 20 % libre) et je purge la mémoire sur demande.'
+    };
+  } else if (/(ping|reseau|network|dns)/.test(norm)) {
+    reply = {
+      mood: 'scanning',
+      badge: null,
+      text: en
+        ? 'In the app, ask "set DNS to Cloudflare" or "test my network" — I run the ICMP scan (< 1 s) and apply reversible tweaks.'
+        : 'Dans l’app, dis « passe le DNS sur Cloudflare » ou « teste mon réseau » : scan ICMP (< 1 s) et tweaks réversibles.'
+    };
+  } else if (/(discord|spotify|blitz|overwolf|medal|proteg)/.test(norm)) {
+    reply = {
+      mood: 'proud',
+      badge: en ? 'Double guard active' : 'Double garde active',
+      text: en
+        ? 'Companions are never closed by Auto Config. In the app, "protect OBS for Valorant" pins it to the game whitelist immediately.'
+        : 'Les compagnons ne sont jamais fermés par la Config Auto. Dans l’app, « protège OBS pour Valorant » l’ajoute aussitôt à la whitelist du jeu.'
+    };
+  } else {
+    reply = {
+      mood: 'thinking',
+      badge: null,
+      text: en
+        ? 'Try "enable game mode", "competitive preset", "soft preset", "ping", or "protect Discord"!'
+        : 'Essaie « active le mode jeu », « profil compétitif », « profil doux », « ping » ou « protège Discord » !'
+    };
+  }
+
+  state.chatMessages.push({ sender: 'opti', badge: reply.badge, text: reply.text });
+  if (state.chatMessages.length > 24) {
+    state.chatMessages = state.chatMessages.slice(-24);
+  }
+  renderOptiChat();
+  state.optiMood = reply.mood;
+  renderOptiMood(lang, true);
+  if (reply.badge) {
+    state.optiMainCanvas?.triggerReaction('celebrate');
+  }
+};
+
+const renderOptiSymptom = (lang) => {
+  if (state.chatMessages.length <= 1) {
+    resetChatWelcome(lang);
+  } else {
+    renderOptiChat();
+  }
 };
 
 const bindOptiPresetsAndAsk = () => {
   document.querySelectorAll('[data-opti-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const preset = btn.getAttribute('data-opti-preset');
-      if (!preset || !Object.hasOwn(OPTI_PRESET_APPS, preset)) return;
-      state.optiPreset = preset;
-      document.querySelectorAll('[data-opti-preset]').forEach((b) => {
-        const active = b.getAttribute('data-opti-preset') === preset;
-        b.setAttribute('aria-pressed', String(active));
-        b.classList.toggle('is-active', active);
-      });
-      const wanted = new Set(OPTI_PRESET_APPS[preset]);
-      state.selectedAppIds = new Set(
-        state.simApps.filter((a) => wanted.has(a.id)).map((a) => a.id)
-      );
-      renderOptiSimChips(state.getLang());
-      renderOptiSimTotals(state.getLang(), true);
-      if (state.optiMainCanvas) {
-        state.optiMainCanvas.triggerReaction('celebrate');
-      }
+      if (preset) applyDemoPreset(preset);
     });
   });
 
-  document.querySelectorAll('[data-opti-symptom]').forEach((btn) => {
+  document.querySelectorAll('[data-chat-prompt]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const sym = btn.getAttribute('data-opti-symptom');
-      if (!sym || !Object.hasOwn(OPTI_SYMPTOMS, sym)) return;
-      state.optiSymptom = sym;
-      renderOptiSymptom(state.getLang());
-      const entry = OPTI_SYMPTOMS[sym];
-      state.optiMood = entry.mood;
-      renderOptiMood(state.getLang(), true);
+      const prompt = btn.textContent?.trim() || btn.getAttribute('data-chat-prompt') || '';
+      handleDemoChatPrompt(prompt);
     });
   });
+
+  const form = document.getElementById('opti-chat-form');
+  const input = document.getElementById('opti-chat-input');
+  if (form && input) {
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      handleDemoChatPrompt(input.value);
+      input.value = '';
+    });
+  }
 };
 
 const initOptiCanvases = () => {

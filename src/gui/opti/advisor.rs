@@ -1,13 +1,14 @@
-//! Moteur de conseil contextuel pure-Rust d'**Opti**.
+//! Moteur de conseil contextuel pure-Rust d'**Opti** (zéro bouton dupliqué avec l'UI).
 //!
-//! Calcule le score de Santé Gaming, génère les bandeaux contextuels pour les 6 onglets
-//! (et tous leurs sous-onglets), les mini-guides, et répond aux requêtes « Demander à Opti ».
+//! Chaque bouton affiché dans un bandeau Opti appartient exclusivement à Opti (`Chat Opti`,
+//! `Config auto`, `Guide`, `Protéger compagnons`, `Profil Compétitif/Équilibré`, suggestion ciblée
+//! d'une app, `Armer services sûrs`, etc.) — jamais un doublon d'un bouton déjà présent sur l'onglet.
 
 use crate::analyzer::AppStopStatus;
 use crate::auto_config::OptiPreset;
 use crate::disk_cleaner::DiskCleanPreset;
 use crate::gui::controller::UiSnapshot;
-use crate::gui::opti::{home_tip, GamePresetKind, OptiAction, OptiHubTab, OptiMood, OptiSymptom};
+use crate::gui::opti::{home_tip, GamePresetKind, OptiAction, OptiHubTab, OptiMood};
 use crate::gui::view_model::{self, AppsSubTab, CleanSubTab, GameEntry, NavTab, SystemSubTab};
 use crate::i18n::{tr, Lang};
 use crate::network::DnsPreset;
@@ -71,35 +72,12 @@ pub struct OptiHealthReport {
     pub items: Vec<OptiCheckItem>,
 }
 
-#[derive(Debug, Clone)]
-pub struct OptiHelpAnswer {
-    pub title: String,
-    pub body: String,
-    pub live_note: Option<String>,
-    pub actions: Vec<OptiActionBtn>,
-}
-
 pub struct OptiAdvisorContext<'a> {
     pub snap: &'a UiSnapshot,
     pub armed_kill: usize,
     pub selected_game: Option<&'a GameEntry>,
     pub tip_index: usize,
     pub busy: bool,
-}
-
-pub fn symptom_label(symptom: OptiSymptom, lang: Lang) -> &'static str {
-    match symptom {
-        OptiSymptom::Stutters => tr(lang, "Micro-saccades / freezes", "Stutters / freezes"),
-        OptiSymptom::HighPing => tr(lang, "Ping instable", "High / unstable ping"),
-        OptiSymptom::HighRam => tr(lang, "RAM saturée", "High RAM usage"),
-        OptiSymptom::CompanionClosed => {
-            tr(lang, "Discord/Spotify fermé ?", "Discord/Spotify closed?")
-        }
-        OptiSymptom::DiskSpace => tr(lang, "Disque sans risque", "Safe disk cleanup"),
-        OptiSymptom::RelaunchIssue => tr(lang, "Appli non relancée", "App not relaunched"),
-        OptiSymptom::AntiCheat => tr(lang, "Risque anti-cheat ?", "Anti-cheat safety?"),
-        OptiSymptom::TrayFootprint => tr(lang, "Mode veille 2,7 Mo", "2.7 MB tray mode"),
-    }
 }
 
 fn best_dns_preset_from_label(label: &str) -> Option<DnsPreset> {
@@ -200,7 +178,7 @@ pub fn compute_health_report(
             .to_string(),
             action: Some(OptiActionBtn::primary(
                 tr(lang, "Activer", "Enable"),
-                OptiAction::EnableWatching,
+                OptiAction::SetWatching(true),
             )),
         });
     }
@@ -300,7 +278,7 @@ pub fn compute_health_report(
             .to_string(),
             action: Some(OptiActionBtn::primary(
                 tr(lang, "Activer", "Enable"),
-                OptiAction::EnableRamAntiStutter,
+                OptiAction::SetRamAntiStutter(true),
             )),
         });
     }
@@ -536,12 +514,12 @@ pub fn build_context_banner(
 ) -> OptiContextBanner {
     let snap = ctx.snap;
     let lang = snap.config.language;
-    let assistant_badge = tr(lang, "Assistant Opti", "Opti Assistant").to_string();
+    let badge = tr(lang, "Assistant Opti", "Opti Assistant").to_string();
 
     if !snap.watching && tab == NavTab::Dashboard && !snap.active {
         return OptiContextBanner {
             mood: OptiMood::Sleepy,
-            badge: assistant_badge,
+            badge,
             title: tr(lang, "Surveillance en pause", "Monitoring paused").to_string(),
             message: tr(
                 lang,
@@ -549,16 +527,10 @@ pub fn build_context_banner(
                 "I'm taking a nap: games won't auto-enable Game Mode while Monitoring is OFF.",
             )
             .to_string(),
-            actions: vec![
-                OptiActionBtn::primary(
-                    tr(lang, "Réactiver", "Resume"),
-                    OptiAction::EnableWatching,
-                ),
-                OptiActionBtn::secondary(
-                    tr(lang, "Bilan Opti", "Opti Checkup"),
-                    OptiAction::OpenHub(OptiHubTab::Checkup),
-                ),
-            ],
+            actions: vec![OptiActionBtn::primary(
+                tr(lang, "Discuter avec Opti", "Chat with Opti"),
+                OptiAction::OpenHub(OptiHubTab::Chat),
+            )],
         };
     }
 
@@ -583,6 +555,20 @@ pub fn build_context_banner(
     }
 }
 
+fn chat_btn(lang: Lang, primary: bool) -> OptiActionBtn {
+    if primary {
+        OptiActionBtn::primary(
+            tr(lang, "Discuter avec Opti", "Chat with Opti"),
+            OptiAction::OpenHub(OptiHubTab::Chat),
+        )
+    } else {
+        OptiActionBtn::secondary(
+            tr(lang, "Chat Opti", "Chat"),
+            OptiAction::OpenHub(OptiHubTab::Chat),
+        )
+    }
+}
+
 fn build_dashboard_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
     let snap = ctx.snap;
     let lang = snap.config.language;
@@ -599,10 +585,7 @@ fn build_dashboard_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
                 "I'm keeping an eye on this action so everything stays safe and reversible.",
             )
             .to_string(),
-            actions: vec![OptiActionBtn::secondary(
-                tr(lang, "Centre d'aide", "Help Center"),
-                OptiAction::OpenHub(OptiHubTab::Ask),
-            )],
+            actions: vec![chat_btn(lang, false)],
         };
     }
     if !snap.elevated {
@@ -612,19 +595,16 @@ fn build_dashboard_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
             title: tr(lang, "Mode standard actif", "Standard mode active").to_string(),
             message: tr(
                 lang,
-                "Relance DFWOptimizer en administrateur pour activer le nettoyeur RAM et la pause temporaire des services Windows.",
-                "Relaunch DFWOptimizer as Administrator to unlock RAM cleaning and temporary Windows service pausing.",
+                "Relance en Admin via l'icône bouclier en bas à gauche pour activer le nettoyeur RAM et la pause temporaire des services.",
+                "Relaunch as Admin using the shield icon in the sidebar to unlock RAM cleaning and Windows service pausing.",
             )
             .to_string(),
             actions: vec![
                 OptiActionBtn::primary(
-                    tr(lang, "Relancer en Admin", "Relaunch as Admin"),
-                    OptiAction::RelaunchAdmin,
-                ),
-                OptiActionBtn::secondary(
                     tr(lang, "Config auto", "Auto config"),
                     OptiAction::OpenOnboarding(2),
                 ),
+                chat_btn(lang, false),
             ],
         };
     }
@@ -635,20 +615,11 @@ fn build_dashboard_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
             badge,
             title: tr(lang, "Restauration à finaliser", "Restore needs attention").to_string(),
             message: if lang == Lang::En {
-                format!("{count} item(s) could not be restored automatically after your last session.")
+                format!("{count} item(s) need attention — use Retry in the warning banner below, or ask me in Chat.")
             } else {
-                format!("{count} élément(s) n'ont pas pu être restaurés automatiquement après la dernière session.")
+                format!("{count} élément(s) à vérifier — utilise « Réessayer » juste en dessous, ou demande-moi dans le Chat.")
             },
-            actions: vec![
-                OptiActionBtn::primary(
-                    tr(lang, "Réessayer", "Retry"),
-                    OptiAction::RestoreGameMode,
-                ),
-                OptiActionBtn::secondary(
-                    tr(lang, "Demander à Opti", "Ask Opti"),
-                    OptiAction::OpenHub(OptiHubTab::Ask),
-                ),
-            ],
+            actions: vec![chat_btn(lang, true)],
         };
     }
     if snap.active {
@@ -663,14 +634,11 @@ fn build_dashboard_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
             .to_string(),
             message: tr(
                 lang,
-                "Tes applis compagnon (Discord, Spotify, Blitz, Overwolf, Valorant Tracker) restent protégées. Je restaure tout dès que tu quittes.",
-                "Your in-game companions (Discord, Spotify, Blitz, Overwolf, Valorant Tracker) stay protected. Everything restores when you exit.",
+                "Tes compagnons (Discord, Spotify, Blitz, Overwolf, Valorant Tracker) restent protégés. Tout se restaure à la fermeture du jeu.",
+                "Your companions (Discord, Spotify, Blitz, Overwolf, Valorant Tracker) stay protected. Everything restores when you exit.",
             )
             .to_string(),
-            actions: vec![OptiActionBtn::secondary(
-                tr(lang, "Bilan Opti", "Opti Checkup"),
-                OptiAction::OpenHub(OptiHubTab::Checkup),
-            )],
+            actions: vec![chat_btn(lang, false)],
         };
     }
     if snap.metrics.ram_load_percent > 80 {
@@ -680,15 +648,12 @@ fn build_dashboard_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
             badge,
             title: tr(lang, "Mémoire bien chargée !", "Memory usage is high!").to_string(),
             message: if lang == Lang::En {
-                format!("RAM is at {load}%. Purging memory now can prevent stutters before launching a game.")
+                format!("RAM is at {load}%. Use Quick actions below or tell me \"clean my RAM\" in Chat.")
             } else {
-                format!("La RAM est à {load} %. Une purge maintenant peut éviter les micro-saccades avant de lancer un jeu.")
+                format!("La RAM est à {load} %. Lance « Nettoyer RAM » ci-dessous ou dis-moi « nettoie ma RAM » dans le Chat.")
             },
             actions: vec![
-                OptiActionBtn::primary(
-                    tr(lang, "Purger RAM", "Clean RAM"),
-                    OptiAction::CleanRamNow,
-                ),
+                chat_btn(lang, true),
                 OptiActionBtn::secondary(
                     tr(lang, "Config auto", "Auto config"),
                     OptiAction::OpenOnboarding(2),
@@ -705,22 +670,18 @@ fn build_dashboard_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
                 format!("{} est ouvert ! {cnt} appli(s) armée(s) prête(s) à être fermée(s) (+{ram} Mo RAM / +{vram} Mo VRAM).", snap.detected_game)
             }
         } else if lang == Lang::En {
-            format!("{} is running. Enable Game Mode or let auto mode handle it.", snap.detected_game)
+            format!("{} is running. Game Mode is one click away above.", snap.detected_game)
         } else {
-            format!("{} est ouvert. Active le mode jeu ou laisse le mode auto s'en occuper.", snap.detected_game)
+            format!("{} est ouvert. Le mode jeu est prêt juste au-dessus.", snap.detected_game)
         };
         return OptiContextBanner {
             mood: OptiMood::Gaming,
             badge,
             title: tr(lang, "Jeu détecté !", "Game detected!").to_string(),
             message: msg,
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Activer mode jeu", "Enable Game Mode"),
-                OptiAction::ActivateGameMode,
-            )],
+            actions: vec![chat_btn(lang, true)],
         };
     }
-    // Bilan de fin de session si récente (< 15 min)
     let now = win_utils::unix_timestamp_secs();
     if let Some(last) = snap.session_history.first() {
         if last.ended_at_unix > 0 && now.saturating_sub(last.ended_at_unix) < 900 {
@@ -746,10 +707,7 @@ fn build_dashboard_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
                     )
                 },
                 actions: vec![
-                    OptiActionBtn::secondary(
-                        tr(lang, "Bilan Opti", "Opti Checkup"),
-                        OptiAction::OpenHub(OptiHubTab::Checkup),
-                    ),
+                    chat_btn(lang, false),
                     OptiActionBtn::secondary(
                         tr(lang, "Autre conseil", "Next tip"),
                         OptiAction::NextTip,
@@ -770,8 +728,8 @@ fn build_dashboard_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
             .to_string(),
             message: tr(
                 lang,
-                "Clique sur « Config auto » : je détecte tes applis gourmandes sûres à fermer tout en protégeant tous tes outils en jeu.",
-                "Click \"Auto config\": I'll detect safe background apps to close while protecting all your in-game tools.",
+                "Lance « Config auto » pour détecter tes applis sûres à fermer sans jamais toucher à Discord, Spotify ou tes trackers.",
+                "Click \"Auto config\" to arm safe background apps without touching Discord, Spotify, or your trackers.",
             )
             .to_string(),
             actions: vec![
@@ -836,14 +794,11 @@ fn build_games_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
             title: tr(lang, "Aucun jeu sélectionné", "No game selected").to_string(),
             message: tr(
                 lang,
-                "Lance un scan pour détecter tes jeux Steam, Epic, Riot, Minecraft, Roblox et Xbox.",
-                "Run a scan to detect your Steam, Epic, Riot, Minecraft, Roblox, and Xbox games.",
+                "Clique sur « Actualiser » en haut à droite pour détecter tes jeux Steam, Epic, Riot, Minecraft, Roblox et Xbox.",
+                "Click \"Refresh\" at the top right to detect your Steam, Epic, Riot, Minecraft, Roblox, and Xbox games.",
             )
             .to_string(),
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Scanner mes jeux", "Scan my games"),
-                OptiAction::ScanInstalledGames,
-            )],
+            actions: vec![chat_btn(lang, false)],
         };
     };
 
@@ -879,7 +834,7 @@ fn build_games_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
                 format!("Protéger les compagnons pour {}", game.label)
             },
             message: if lang == Lang::En {
-                format!("{unprotected_running_companions} active gaming companion(s) aren't explicitly pinned to {}'s whitelist yet.", game.label)
+                format!("{unprotected_running_companions} active gaming companion(s) aren't pinned to {}'s whitelist yet.", game.label)
             } else {
                 format!("{unprotected_running_companions} compagnon(s) actif(s) (Discord, Spotify, Blitz, etc.) ne sont pas encore épinglés pour {}.", game.label)
             },
@@ -948,10 +903,7 @@ fn build_games_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
         } else {
             format!("{wl_count} appli(s) protégée(s) et {kill_count} fermeture(s) spécifique(s) appliquées dès le lancement de ce jeu.")
         },
-        actions: vec![OptiActionBtn::secondary(
-            tr(lang, "Scanner mes jeux", "Scan games"),
-            OptiAction::ScanInstalledGames,
-        )],
+        actions: vec![chat_btn(lang, false)],
     }
 }
 
@@ -969,7 +921,9 @@ fn build_apps_analyze_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner 
                 && a.stoppable
                 && !matches!(
                     a.status,
-                    AppStopStatus::KillEnabled | AppStopStatus::Protected(_) | AppStopStatus::Whitelisted
+                    AppStopStatus::KillEnabled
+                        | AppStopStatus::Protected(_)
+                        | AppStopStatus::Whitelisted
                 )
         })
         .max_by_key(|a| a.ram_mb.saturating_add(a.vram_mb));
@@ -1003,10 +957,7 @@ fn build_apps_analyze_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner 
                         category: app.suggested_category,
                     },
                 ),
-                OptiActionBtn::secondary(
-                    tr(lang, "Armer tous les STK sûrs", "Arm all safe STK"),
-                    OptiAction::ArmAllStkSafe,
-                ),
+                chat_btn(lang, false),
             ],
         };
     }
@@ -1018,14 +969,17 @@ fn build_apps_analyze_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner 
             .to_string(),
         message: tr(
             lang,
-            "Aucune grosse appli sûre non armée détectée en ce moment. Tu peux toujours utiliser le filtre « Non ess. » ou lancer un profil Opti.",
-            "No heavy unarmed safe app is running right now. Check the \"Non-ess.\" filter or open Opti presets anytime.",
+            "Aucune grosse appli sûre non armée détectée en ce moment. Tu peux toujours ouvrir un profil Opti ou me demander dans le Chat.",
+            "No heavy unarmed safe app is running right now. Check Opti presets or ask me anything in Chat.",
         )
         .to_string(),
-        actions: vec![OptiActionBtn::secondary(
-            tr(lang, "Profils Opti", "Opti presets"),
-            OptiAction::OpenHub(OptiHubTab::Presets),
-        )],
+        actions: vec![
+            OptiActionBtn::secondary(
+                tr(lang, "Profils Opti", "Opti presets"),
+                OptiAction::OpenHub(OptiHubTab::Presets),
+            ),
+            chat_btn(lang, false),
+        ],
     }
 }
 
@@ -1063,24 +1017,19 @@ fn build_apps_kill_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
                 format!("+{ram} Mo RAM / +{vram} Mo VRAM prêts à libérer")
             }
         } else {
-            tr(lang, "Règles armées prêtes pour ta prochaine partie", "Armed rules ready for your next game")
-                .to_string()
+            tr(
+                lang,
+                "Règles armées prêtes pour ta prochaine partie",
+                "Armed rules ready for your next game",
+            )
+            .to_string()
         },
         message: if lang == Lang::En {
             format!("{} rules armed overall ({cnt} currently open). Everything closed is automatically reopened after your session.", ctx.armed_kill)
         } else {
             format!("{} règle(s) armée(s) ({cnt} ouverte(s) maintenant). Toutes les applis fermées sont rouvertes à la fin du jeu.", ctx.armed_kill)
         },
-        actions: vec![
-            OptiActionBtn::secondary(
-                tr(lang, "Voir Analyse", "Open Analyze"),
-                OptiAction::Goto(NavTab::Apps, Some(AppsSubTab::Analyze), None, None),
-            ),
-            OptiActionBtn::secondary(
-                tr(lang, "Config auto", "Auto config"),
-                OptiAction::OpenOnboarding(2),
-            ),
-        ],
+        actions: vec![chat_btn(lang, false)],
     }
 }
 
@@ -1107,17 +1056,21 @@ fn build_apps_whitelist_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanne
         return OptiContextBanner {
             mood: OptiMood::Happy,
             badge,
-            title: tr(lang, "Garde tes essentiels toujours ouverts", "Keep your essentials always open")
-                .to_string(),
+            title: tr(
+                lang,
+                "Garde tes essentiels toujours ouverts",
+                "Keep your essentials always open",
+            )
+            .to_string(),
             message: if lang == Lang::En {
                 format!("Discord, Spotify, Blitz, Overwolf and Valorant Tracker are already shielded by Auto Config. Want to lock {} globally too?", app.display_name)
             } else {
                 format!("Discord, Spotify, Blitz, Overwolf et Valorant Tracker sont déjà protégés par la Config Auto. Veux-tu aussi protéger {} partout ?", app.display_name)
             },
-            actions: vec![OptiActionBtn::primary(
-                lbl,
-                OptiAction::WhitelistApp(app.name.clone()),
-            )],
+            actions: vec![
+                OptiActionBtn::primary(lbl, OptiAction::WhitelistApp(app.name.clone())),
+                chat_btn(lang, false),
+            ],
         };
     }
 
@@ -1128,14 +1081,11 @@ fn build_apps_whitelist_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanne
             .to_string(),
         message: tr(
             lang,
-            "Ajoute ici n'importe quel programme que tu ne veux jamais voir fermé pendant une session de jeu.",
-            "Add any app here that you never want closed during a gaming session.",
+            "Ajoute ici n'importe quel programme — ou dis-moi simplement « protège OBS » dans le Chat.",
+            "Add any app here — or just tell me \"protect OBS\" in Chat.",
         )
         .to_string(),
-        actions: vec![OptiActionBtn::secondary(
-            tr(lang, "Aide compagnons", "Companion help"),
-            OptiAction::OpenHub(OptiHubTab::Ask),
-        )],
+        actions: vec![chat_btn(lang, false)],
     }
 }
 
@@ -1152,14 +1102,11 @@ fn build_clean_ram_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
                 .to_string(),
             message: tr(
                 lang,
-                "Windows exige les droits administrateur pour vider la Standby List et les Working Sets.",
-                "Windows requires administrator rights to flush Standby List and Working Sets.",
+                "Windows exige les droits administrateur pour vider la Standby List et les Working Sets. Relance via le bouclier de la barre latérale.",
+                "Windows requires administrator rights to flush Standby List and Working Sets. Relaunch via the sidebar shield icon.",
             )
             .to_string(),
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Relancer en Admin", "Relaunch as Admin"),
-                OptiAction::RelaunchAdmin,
-            )],
+            actions: vec![chat_btn(lang, false)],
         };
     }
     if snap.metrics.ram_load_percent >= 75 {
@@ -1173,32 +1120,26 @@ fn build_clean_ram_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
             },
             message: tr(
                 lang,
-                "Lance une purge maintenant pour libérer la mémoire en cache avant ton prochain match.",
-                "Run a purge now to reclaim cached memory before your next match.",
+                "Utilise « Nettoyer la RAM » ci-dessous pour libérer le cache mémoire avant ton prochain match.",
+                "Use \"Clean RAM\" below to reclaim cached memory before your next match.",
             )
             .to_string(),
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Purger maintenant", "Clean now"),
-                OptiAction::CleanRamNow,
-            )],
+            actions: vec![chat_btn(lang, false)],
         };
     }
     if !snap.config.memory_cleaner.clean_while_gaming {
         return OptiContextBanner {
             mood: OptiMood::Happy,
             badge,
-            title: tr(lang, "Active l'anti-saccades auto", "Enable auto anti-stutter")
+            title: tr(lang, "Pense à l'anti-saccades auto", "Consider auto anti-stutter")
                 .to_string(),
             message: tr(
                 lang,
-                "Active le nettoyage RAM automatique en jeu dès que la mémoire libre descend sous 20 %.",
-                "Automatically clean standby memory in game whenever free RAM drops below 20%.",
+                "Active le réglage « Anti-stutter en jeu » juste en dessous pour purger automatiquement sous 20 % de RAM libre.",
+                "Turn on \"In-game anti-stutter\" below to auto-purge whenever free RAM drops below 20%.",
             )
             .to_string(),
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Activer anti-saccades", "Enable anti-stutter"),
-                OptiAction::EnableRamAntiStutter,
-            )],
+            actions: vec![chat_btn(lang, false)],
         };
     }
 
@@ -1212,10 +1153,7 @@ fn build_clean_ram_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
             "Tip: press Ctrl+Shift+M anytime, even fullscreen, for an instant purge.",
         )
         .to_string(),
-        actions: vec![OptiActionBtn::secondary(
-            tr(lang, "Purger RAM", "Clean RAM"),
-            OptiAction::CleanRamNow,
-        )],
+        actions: vec![chat_btn(lang, false)],
     }
 }
 
@@ -1232,14 +1170,11 @@ fn build_clean_disk_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
                 .to_string(),
             message: tr(
                 lang,
-                "Charge les règles Winapp2 / Winsys pour repérer les temporaires sans toucher à tes mots de passe ni aux shaders GPU.",
-                "Load Winapp2 / Winsys rules to spot temp files without touching passwords or GPU shaders.",
+                "Les règles Winapp2 / Winsys se chargent ici : tes mots de passe et caches shaders GPU restent protégés par défaut.",
+                "Winapp2 / Winsys rules load here: your passwords and GPU shader caches stay protected by default.",
             )
             .to_string(),
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Charger les règles", "Load rules"),
-                OptiAction::LoadDisk,
-            )],
+            actions: vec![chat_btn(lang, false)],
         };
     }
 
@@ -1254,14 +1189,11 @@ fn build_clean_disk_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
                 .to_string(),
             message: tr(
                 lang,
-                "Ce préréglage peut cocher des cookies, sessions ou règles à avertissement. Reviens au mode « Défaut » pour un nettoyage 100 % serein.",
-                "This preset may select cookies, sessions, or warned rules. Switch back to \"Default\" for a 100% safe cleanup.",
+                "Ce préréglage peut cocher des cookies, sessions ou règles à avertissement. Sélectionne « Défaut » ci-dessous pour un nettoyage 100 % serein.",
+                "This preset may select cookies, sessions, or warned rules. Pick \"Default\" below for a 100% safe cleanup.",
             )
             .to_string(),
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Revenir à Défaut", "Reset to Default"),
-                OptiAction::ResetDiskPresetDefault,
-            )],
+            actions: vec![chat_btn(lang, false)],
         };
     }
 
@@ -1277,14 +1209,11 @@ fn build_clean_disk_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
             },
             message: tr(
                 lang,
-                "Tes mots de passe, cookies, téléchargements et caches shaders GPU restent protégés par défaut.",
-                "Your passwords, cookies, downloads, and GPU shader caches remain protected by default.",
+                "Tes mots de passe, cookies, téléchargements et caches shaders GPU restent protégés. Clique sur « Nettoyer » ci-dessous quand tu es prêt.",
+                "Your passwords, cookies, downloads, and GPU shader caches remain protected. Click \"Clean\" below when ready.",
             )
             .to_string(),
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Nettoyer maintenant", "Clean now"),
-                OptiAction::CleanDiskNow,
-            )],
+            actions: vec![chat_btn(lang, false)],
         };
     }
 
@@ -1294,14 +1223,11 @@ fn build_clean_disk_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
         title: tr(lang, "Prêt pour une analyse sûre", "Ready for a safe scan").to_string(),
         message: tr(
             lang,
-            "Lance « Analyser » pour estimer l'espace récupérable en quelques secondes avant de supprimer quoi que ce soit.",
-            "Click \"Scan\" to estimate reclaimable space in seconds before deleting anything.",
+            "Lance « Analyser » ci-dessous pour estimer l'espace récupérable avant toute suppression.",
+            "Click \"Scan\" below to estimate reclaimable space before deleting anything.",
         )
         .to_string(),
-        actions: vec![OptiActionBtn::primary(
-            tr(lang, "Analyser", "Scan"),
-            OptiAction::ScanDiskSafe,
-        )],
+        actions: vec![chat_btn(lang, false)],
     }
 }
 
@@ -1327,20 +1253,7 @@ fn build_system_services_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBann
         })
         .count();
 
-    if live_unarmed_safe > 0 || !snap.config.manage_power_plan {
-        let mut actions = Vec::new();
-        if live_unarmed_safe > 0 {
-            actions.push(OptiActionBtn::primary(
-                tr(lang, "Armer services sûrs", "Arm safe services"),
-                OptiAction::ArmRecommendedServices,
-            ));
-        }
-        if !snap.config.manage_power_plan {
-            actions.push(OptiActionBtn::secondary(
-                tr(lang, "Activer plan Perf", "Enable High Perf"),
-                OptiAction::TogglePowerPlan,
-            ));
-        }
+    if live_unarmed_safe > 0 {
         return OptiContextBanner {
             mood: OptiMood::Happy,
             badge,
@@ -1355,7 +1268,29 @@ fn build_system_services_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBann
                 "Their Windows Startup Type is never changed: they restart automatically when you exit your game.",
             )
             .to_string(),
-            actions,
+            actions: vec![
+                OptiActionBtn::primary(
+                    tr(lang, "Armer services sûrs", "Arm safe services"),
+                    OptiAction::ArmRecommendedServices,
+                ),
+                chat_btn(lang, false),
+            ],
+        };
+    }
+
+    if !snap.config.manage_power_plan {
+        return OptiContextBanner {
+            mood: OptiMood::Happy,
+            badge,
+            title: tr(lang, "Active le plan d'alimentation ci-dessous", "Enable power plan management below")
+                .to_string(),
+            message: tr(
+                lang,
+                "Bascule automatiquement sur Performances élevées en jeu puis revient au plan d'origine.",
+                "Automatically switches to High Performance while gaming and restores your previous plan.",
+            )
+            .to_string(),
+            actions: vec![chat_btn(lang, false)],
         };
     }
 
@@ -1370,10 +1305,7 @@ fn build_system_services_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBann
             "All recommended safe Windows services are armed and High Performance power switching is automatic.",
         )
         .to_string(),
-        actions: vec![OptiActionBtn::secondary(
-            tr(lang, "Diagnostic Gamer", "Gaming Diagnostics"),
-            OptiAction::Goto(NavTab::System, None, None, Some(SystemSubTab::GamerCheck)),
-        )],
+        actions: vec![chat_btn(lang, false)],
     }
 }
 
@@ -1390,14 +1322,11 @@ fn build_system_network_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanne
                 .to_string(),
             message: tr(
                 lang,
-                "Je mesure ping, gigue, perte de paquets, MTU et les serveurs DNS les plus rapides pour ton jeu.",
-                "I measure ping, jitter, packet loss, MTU, and the fastest DNS servers for your connection.",
+                "Lance « Analyser » ci-dessous pour mesurer ping, gigue, perte de paquets, MTU et le meilleur DNS.",
+                "Click \"Analyze\" below to measure ping, jitter, packet loss, MTU, and fastest DNS.",
             )
             .to_string(),
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Diagnostiquer", "Analyze"),
-                OptiAction::AnalyzeNetwork,
-            )],
+            actions: vec![chat_btn(lang, false)],
         };
     };
 
@@ -1412,40 +1341,17 @@ fn build_system_network_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanne
             .as_ref()
             .is_some_and(|s| s.loss_percent > 0.0);
 
-    let best_dns = rep
-        .fastest_dns
-        .or_else(|| {
-            rep.dns_results
-                .iter()
-                .filter(|d| d.loss_percent == 0.0 && d.received > 0)
-                .min_by(|a, b| {
-                    a.avg_ms
-                        .partial_cmp(&b.avg_ms)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .and_then(|d| best_dns_preset_from_label(&d.label))
-        });
-
-    let mut actions = Vec::new();
-    if let Some(best) = best_dns {
-        if best != snap.config.network.dns_preset {
-            actions.push(OptiActionBtn::primary(
-                format!("DNS {}", best.label(lang)),
-                OptiAction::SetDnsPreset(best),
-            ));
-        }
-    }
-    if snap.net_active {
-        actions.push(OptiActionBtn::secondary(
-            tr(lang, "Restaurer réseau", "Restore network"),
-            OptiAction::RestoreNetwork,
-        ));
-    } else {
-        actions.push(OptiActionBtn::secondary(
-            tr(lang, "Optimiser réseau", "Optimize network"),
-            OptiAction::ApplyNetwork,
-        ));
-    }
+    let best_dns = rep.fastest_dns.or_else(|| {
+        rep.dns_results
+            .iter()
+            .filter(|d| d.loss_percent == 0.0 && d.received > 0)
+            .min_by(|a, b| {
+                a.avg_ms
+                    .partial_cmp(&b.avg_ms)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .and_then(|d| best_dns_preset_from_label(&d.label))
+    });
 
     if has_loss {
         return OptiContextBanner {
@@ -1454,11 +1360,11 @@ fn build_system_network_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanne
             title: tr(lang, "Perte de paquets détectée !", "Packet loss detected!").to_string(),
             message: tr(
                 lang,
-                "Privilégie Ethernet si disponible et vérifie les téléchargements en fond. Score actuel affiché ci-dessous.",
-                "Prefer Ethernet if available and check background downloads. Full scores are listed below.",
+                "Privilégie Ethernet si disponible et vérifie les téléchargements en fond. Utilise les réglages DNS / Optimiser juste en dessous.",
+                "Prefer Ethernet if available and check background downloads. Use the DNS / Optimize controls below.",
             )
             .to_string(),
-            actions,
+            actions: vec![chat_btn(lang, false)],
         };
     }
 
@@ -1476,9 +1382,17 @@ fn build_system_network_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanne
         },
         message: if let Some(best) = best_dns {
             if lang == Lang::En {
-                format!("Fastest measured DNS: {}. All network tweaks are backed up and 100% reversible.", best.label(lang))
+                format!(
+                    "Fastest measured DNS: {}. Say \"set DNS to {}\" in Chat or select it below — all tweaks are 100% reversible.",
+                    best.label(lang),
+                    best.label(lang)
+                )
             } else {
-                format!("Meilleur DNS mesuré : {}. Toutes les optimisations réseau sont sauvegardées et 100 % réversibles.", best.label(lang))
+                format!(
+                    "Meilleur DNS mesuré : {}. Dis-moi « passe le DNS sur {} » dans le Chat ou choisis-le ci-dessous — 100 % réversible.",
+                    best.label(lang),
+                    best.label(lang)
+                )
             }
         } else {
             tr(
@@ -1488,7 +1402,7 @@ fn build_system_network_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanne
             )
             .to_string()
         },
-        actions,
+        actions: vec![chat_btn(lang, false)],
     }
 }
 
@@ -1505,14 +1419,11 @@ fn build_system_gamer_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner 
                 .to_string(),
             message: tr(
                 lang,
-                "Lecture seule : je vérifie HAGS, Mode Jeu, Game DVR, accélération souris, MPO et fréquence d'écran.",
-                "Read-only scan: I check HAGS, Game Mode, Game DVR, mouse acceleration, MPO, and display refresh rate.",
+                "Lecture seule : HAGS, Mode Jeu, Game DVR, accélération souris, MPO et fréquence d'écran sont analysés ci-dessous.",
+                "Read-only check: HAGS, Game Mode, Game DVR, mouse acceleration, MPO, and display Hz are scanned below.",
             )
             .to_string(),
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Lancer le scan", "Run scan"),
-                OptiAction::RunGamerDiagnostics,
-            )],
+            actions: vec![chat_btn(lang, false)],
         };
     };
 
@@ -1530,23 +1441,14 @@ fn build_system_gamer_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner 
             title: if lang == Lang::En {
                 format!("{} auto-fixable item(s) found", fixable.len())
             } else {
-                format!("{} réglage(s) corrigeable(s) en 1 clic", fixable.len())
+                format!("{} réglage(s) corrigeable(s) ci-dessous", fixable.len())
             },
             message: if lang == Lang::En {
-                format!("Next suggestion: {} ({manual} manual check(s) also listed).", first.title)
+                format!("Top item: {} ({manual} manual check(s) left untouched for safety).", first.title)
             } else {
-                format!("Prochaine suggestion : {} ({manual} point(s) manuel(s) à vérifier aussi).", first.title)
+                format!("Priorité : {} ({manual} point(s) manuel(s) laissés sous ton contrôle).", first.title)
             },
-            actions: vec![
-                OptiActionBtn::primary(
-                    tr(lang, "Appliquer ce correctif", "Apply this fix"),
-                    OptiAction::ApplyGamerFix(first.id.to_string()),
-                ),
-                OptiActionBtn::secondary(
-                    tr(lang, "Rescanner", "Rescan"),
-                    OptiAction::RunGamerDiagnostics,
-                ),
-            ],
+            actions: vec![chat_btn(lang, false)],
         };
     }
 
@@ -1574,64 +1476,24 @@ fn build_system_gamer_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner 
         } else {
             format!("{manual} point(s) manuel(s) restent (ex. Hz écran ou HVCI). Je ne touche jamais aux réglages sensibles sans toi.")
         },
-        actions: vec![OptiActionBtn::secondary(
-            tr(lang, "Rescanner", "Rescan"),
-            OptiAction::RunGamerDiagnostics,
-        )],
+        actions: vec![chat_btn(lang, false)],
     }
 }
 
 fn build_settings_banner(ctx: &OptiAdvisorContext<'_>) -> OptiContextBanner {
     let snap = ctx.snap;
     let lang = snap.config.language;
-    let badge = tr(lang, "Opti · Paramètres", "Opti · Settings").to_string();
-
-    if matches!(
-        snap.update_status,
-        crate::gui::controller::UpdateStatus::Available(_)
-    ) {
-        return OptiContextBanner {
-            mood: OptiMood::Proud,
-            badge,
-            title: tr(lang, "Une mise à jour est disponible !", "An update is available!")
-                .to_string(),
-            message: tr(
-                lang,
-                "Installe la dernière version vérifiée en SHA-256 directement depuis GitHub Releases.",
-                "Install the latest SHA-256 verified release straight from GitHub Releases.",
-            )
-            .to_string(),
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Installer la MAJ", "Install update"),
-                OptiAction::InstallUpdate,
-            )],
-        };
-    }
-
     OptiContextBanner {
         mood: OptiMood::Happy,
-        badge,
-        title: tr(lang, "Personnalise Opti à ta façon", "Customize Opti your way").to_string(),
+        badge: tr(lang, "Opti · Paramètres", "Opti · Settings").to_string(),
+        title: tr(lang, "Assistant Opti", "Opti Assistant").to_string(),
         message: tr(
             lang,
-            "Active ou désactive mes animations, choisis mon affichage dans les onglets (Complet / Compact / Masqué), ou ouvre mon Centre d'aide.",
-            "Toggle my animations, choose my banner style across tabs (Full / Compact / Hidden), or open my Help Center.",
+            "Personnalise les animations d'Opti, ouvre le Chat ou relance le configurateur guidé.",
+            "Toggle Opti animations, open Chat, or relaunch the guided configurator.",
         )
         .to_string(),
-        actions: vec![
-            OptiActionBtn::primary(
-                tr(lang, "Centre d'aide Opti", "Opti Help Center"),
-                OptiAction::OpenHub(OptiHubTab::Checkup),
-            ),
-            OptiActionBtn::secondary(
-                tr(lang, "Config auto", "Auto config"),
-                OptiAction::OpenOnboarding(2),
-            ),
-            OptiActionBtn::secondary(
-                tr(lang, "Vérifier MAJ", "Check updates"),
-                OptiAction::CheckUpdates,
-            ),
-        ],
+        actions: vec![chat_btn(lang, false)],
     }
 }
 
@@ -1834,398 +1696,12 @@ pub fn tab_mini_guide(
     }
 }
 
-fn answer_for_symptom(
-    symptom: OptiSymptom,
-    snap: &UiSnapshot,
-    armed_kill: usize,
-    lang: Lang,
-) -> OptiHelpAnswer {
-    match symptom {
-        OptiSymptom::Stutters => {
-            let live_note = Some(if lang == Lang::En {
-                format!(
-                    "Live: RAM {}% · auto anti-stutter {} · {} app(s) armed.",
-                    snap.metrics.ram_load_percent,
-                    if snap.config.memory_cleaner.clean_while_gaming { "ON" } else { "OFF" },
-                    armed_kill
-                )
-            } else {
-                format!(
-                    "En direct : RAM {} % · anti-saccades {} · {} appli(s) armée(s).",
-                    snap.metrics.ram_load_percent,
-                    if snap.config.memory_cleaner.clean_while_gaming { "ON" } else { "OFF" },
-                    armed_kill
-                )
-            });
-            let mut actions = vec![OptiActionBtn::primary(
-                tr(lang, "Purger RAM", "Clean RAM"),
-                OptiAction::CleanRamNow,
-            )];
-            if !snap.config.memory_cleaner.clean_while_gaming {
-                actions.push(OptiActionBtn::secondary(
-                    tr(lang, "Activer anti-saccades", "Enable anti-stutter"),
-                    OptiAction::EnableRamAntiStutter,
-                ));
-            }
-            actions.push(OptiActionBtn::secondary(
-                tr(lang, "Diagnostic Gamer", "Gaming Diagnostics"),
-                OptiAction::Goto(NavTab::System, None, None, Some(SystemSubTab::GamerCheck)),
-            ));
-            OptiHelpAnswer {
-                title: tr(lang, "Réduire les micro-saccades & freezes", "Fix micro-stutters & freezes")
-                    .to_string(),
-                body: tr(
-                    lang,
-                    "Les micro-saccades viennent souvent d'une RAM saturée, de Wallpaper Engine/navigateurs utilisant la VRAM, ou d'un réglage Windows (Game DVR, HAGS). Commence par activer l'anti-saccades RAM et armer tes applis sûres.",
-                    "Stutters usually come from full RAM, Wallpaper Engine/browsers holding VRAM, or Windows settings (Game DVR, HAGS). Start by enabling RAM anti-stutter and arming safe background apps.",
-                )
-                .to_string(),
-                live_note,
-                actions,
-            }
-        }
-        OptiSymptom::HighPing => {
-            let live_note = snap.net_analysis.as_ref().map(|r| {
-                if lang == Lang::En {
-                    format!("Live: last network score {}/100 · current DNS preset: {}.", r.quality_score, snap.config.network.dns_preset.label(lang))
-                } else {
-                    format!("En direct : dernier score réseau {}/100 · DNS actuel : {}.", r.quality_score, snap.config.network.dns_preset.label(lang))
-                }
-            });
-            OptiHelpAnswer {
-                title: tr(lang, "Stabiliser le ping et la latence", "Stabilize ping & latency")
-                    .to_string(),
-                body: tr(
-                    lang,
-                    "Lance un diagnostic réseau (< 1 s) pour comparer Ethernet/Wi-Fi, détecter les pertes de paquets et choisir le DNS le plus rapide. Tous les tweaks réseau sont 100 % réversibles.",
-                    "Run a quick network check (< 1 s) to compare Ethernet/Wi-Fi, spot packet loss, and pick the fastest DNS. All network tweaks are 100% reversible.",
-                )
-                .to_string(),
-                live_note,
-                actions: vec![
-                    OptiActionBtn::primary(
-                        tr(lang, "Diagnostiquer réseau", "Analyze network"),
-                        OptiAction::AnalyzeNetwork,
-                    ),
-                    OptiActionBtn::secondary(
-                        tr(lang, "Ouvrir Réseau", "Open Network"),
-                        OptiAction::Goto(NavTab::System, None, None, Some(SystemSubTab::Network)),
-                    ),
-                ],
-            }
-        }
-        OptiSymptom::HighRam => {
-            let live_note = Some(if lang == Lang::En {
-                format!(
-                    "Live: {} MB free / {} MB total ({}% used).",
-                    snap.metrics.ram_free_mb,
-                    snap.metrics.ram_total_mb,
-                    snap.metrics.ram_load_percent
-                )
-            } else {
-                format!(
-                    "En direct : {} Mo libres / {} Mo total ({} % utilisés).",
-                    snap.metrics.ram_free_mb,
-                    snap.metrics.ram_total_mb,
-                    snap.metrics.ram_load_percent
-                )
-            });
-            OptiHelpAnswer {
-                title: tr(lang, "Libérer de la RAM immédiatement", "Free RAM immediately")
-                    .to_string(),
-                body: tr(
-                    lang,
-                    "Tu peux purger la RAM en 1 clic ici ou avec Ctrl+Shift+M en plein jeu. Pour un gain encore plus net, ferme automatiquement les navigateurs et widgets via le profil Équilibré.",
-                    "Purge RAM in 1 click here or with Ctrl+Shift+M mid-game. For bigger gains, auto-pause browsers and widgets with the Balanced preset.",
-                )
-                .to_string(),
-                live_note,
-                actions: vec![
-                    OptiActionBtn::primary(
-                        tr(lang, "Purger RAM", "Clean RAM"),
-                        OptiAction::CleanRamNow,
-                    ),
-                    OptiActionBtn::secondary(
-                        tr(lang, "Profils Opti", "Opti presets"),
-                        OptiAction::OpenHub(OptiHubTab::Presets),
-                    ),
-                ],
-            }
-        }
-        OptiSymptom::CompanionClosed => {
-            let running_comp = snap
-                .analyzed_apps
-                .iter()
-                .filter(|a| a.running && safety::is_in_game_companion_app(&a.name))
-                .count();
-            OptiHelpAnswer {
-                title: tr(
-                    lang,
-                    "Protéger Discord, Spotify, Blitz, Overwolf…",
-                    "Protect Discord, Spotify, Blitz, Overwolf…",
-                )
-                .to_string(),
-                body: tr(
-                    lang,
-                    "La Config Auto d'Opti n'arme JAMAIS ces compagnons. Si une appli personnelle a quand même été fermée, ajoute-la dans la Whitelist globale ou dans la whitelist dédiée du jeu.",
-                    "Opti's Auto Config NEVER arms these companions. If another personal app was closed, add it to the global Whitelist or the game's dedicated whitelist.",
-                )
-                .to_string(),
-                live_note: Some(if lang == Lang::En {
-                    format!("Live: {running_comp} gaming companion(s) detected running right now.")
-                } else {
-                    format!("En direct : {running_comp} compagnon(s) de jeu détecté(s) actuellement.")
-                }),
-                actions: vec![
-                    OptiActionBtn::primary(
-                        tr(lang, "Ouvrir Whitelist", "Open Whitelist"),
-                        OptiAction::Goto(NavTab::Apps, Some(AppsSubTab::Whitelist), None, None),
-                    ),
-                    OptiActionBtn::secondary(
-                        tr(lang, "Mes Jeux", "My Games"),
-                        OptiAction::Goto(NavTab::Games, None, None, None),
-                    ),
-                ],
-            }
-        }
-        OptiSymptom::DiskSpace => {
-            let live_note = (snap.disk_reclaimable_bytes > 0).then(|| {
-                if lang == Lang::En {
-                    format!(
-                        "Live: {} reclaimable from the last scan.",
-                        view_model::format_bytes(snap.disk_reclaimable_bytes, lang)
-                    )
-                } else {
-                    format!(
-                        "En direct : {} récupérables depuis le dernier scan.",
-                        view_model::format_bytes(snap.disk_reclaimable_bytes, lang)
-                    )
-                }
-            });
-            OptiHelpAnswer {
-                title: tr(
-                    lang,
-                    "Gagner de l'espace sans perdre tes données",
-                    "Free disk space without losing data",
-                )
-                .to_string(),
-                body: tr(
-                    lang,
-                    "Le preset « Défaut » du nettoyeur disque garde intacts tes mots de passe, cookies, téléchargements, Corbeille et caches shaders GPU. Scanne d'abord pour vérifier avant de nettoyer.",
-                    "The disk cleaner's \"Default\" preset keeps passwords, cookies, downloads, Recycle Bin, and GPU shader caches intact. Scan first to verify before cleaning.",
-                )
-                .to_string(),
-                live_note,
-                actions: vec![
-                    OptiActionBtn::primary(
-                        tr(lang, "Ouvrir Disque", "Open Disk Cleaner"),
-                        OptiAction::Goto(NavTab::Cleaning, None, Some(CleanSubTab::Disk), None),
-                    ),
-                    OptiActionBtn::secondary(
-                        tr(lang, "Remettre Défaut", "Reset Default"),
-                        OptiAction::ResetDiskPresetDefault,
-                    ),
-                ],
-            }
-        }
-        OptiSymptom::RelaunchIssue => {
-            let pending = snap.pending_restore_failures.len();
-            OptiHelpAnswer {
-                title: tr(
-                    lang,
-                    "Une appli ne s'est pas relancée ?",
-                    "An app didn't relaunch?",
-                )
-                .to_string(),
-                body: tr(
-                    lang,
-                    "Vérifie qu'elle ne figure pas dans les « Exclusions de relance » (Paramètres). Si la dernière session signale une restauration partielle, clique sur « Réessayer ».",
-                    "Check that it isn't listed in \"Relaunch exclusions\" (Settings). If the last session shows a partial restore, click \"Retry\".",
-                )
-                .to_string(),
-                live_note: Some(if lang == Lang::En {
-                    format!(
-                        "Live: auto-relaunch is {} · {pending} pending failure(s).",
-                        if snap.config.relaunch_all_closed_apps { "ON" } else { "OFF" }
-                    )
-                } else {
-                    format!(
-                        "En direct : relance auto {} · {pending} échec(s) en attente.",
-                        if snap.config.relaunch_all_closed_apps { "ON" } else { "OFF" }
-                    )
-                }),
-                actions: vec![
-                    OptiActionBtn::primary(
-                        tr(lang, "Ouvrir Paramètres", "Open Settings"),
-                        OptiAction::Goto(NavTab::Settings, None, None, None),
-                    ),
-                    OptiActionBtn::secondary(
-                        tr(lang, "Restaurer maintenant", "Restore now"),
-                        OptiAction::RestoreGameMode,
-                    ),
-                ],
-            }
-        }
-        OptiSymptom::AntiCheat => OptiHelpAnswer {
-            title: tr(
-                lang,
-                "DFWOptimizer est 100 % passif anti-cheat",
-                "DFWOptimizer is 100% anti-cheat safe",
-            )
-            .to_string(),
-            body: tr(
-                lang,
-                "Aucune injection, aucune lecture mémoire de jeu, aucune modification de fichier de jeu. Vanguard, EasyAntiCheat, BattlEye et FACEIT ne sont jamais touchés et sont protégés par une liste de blocage codée en dur.",
-                "No injection, no game memory reading, and no game file edits. Vanguard, EasyAntiCheat, BattlEye, and FACEIT are never touched and are shielded by a hardcoded blocklist.",
-            )
-            .to_string(),
-            live_note: None,
-            actions: vec![OptiActionBtn::secondary(
-                tr(lang, "Voir Diagnostic Gamer", "Gaming Diagnostics"),
-                OptiAction::Goto(NavTab::System, None, None, Some(SystemSubTab::GamerCheck)),
-            )],
-        },
-        OptiSymptom::TrayFootprint => OptiHelpAnswer {
-            title: tr(
-                lang,
-                "Veille ultra-légère (~2,7 Mo RAM, 0 Mo VRAM)",
-                "Ultra-light tray mode (~2.7 MB RAM, 0 MB VRAM)",
-            )
-            .to_string(),
-            body: tr(
-                lang,
-                "Quand tu fermes la fenêtre (×), DFWOptimizer détruit son rendu graphique et mes animations s'arrêtent totalement (0 Hz). Il reste discret près de l'horloge et se réveille dès qu'un jeu se lance.",
-                "When you close the window (×), DFWOptimizer destroys its graphics surface and pauses my animations completely (0 Hz). It waits quietly near the clock until a game launches.",
-            )
-            .to_string(),
-            live_note: Some(if lang == Lang::En {
-                format!(
-                    "Live: auto-minimize on Game Mode is {}.",
-                    if snap.config.minimize_to_tray_on_game_mode { "ON" } else { "OFF" }
-                )
-            } else {
-                format!(
-                    "En direct : réduction auto en mode jeu {}.",
-                    if snap.config.minimize_to_tray_on_game_mode { "ON" } else { "OFF" }
-                )
-            }),
-            actions: vec![OptiActionBtn::secondary(
-                tr(lang, "Régler dans Paramètres", "Tune in Settings"),
-                OptiAction::Goto(NavTab::Settings, None, None, None),
-            )],
-        },
-    }
-}
-
-pub fn answer_help_query(
-    query: &str,
-    symptom: Option<OptiSymptom>,
-    snap: &UiSnapshot,
-    armed_kill: usize,
-    lang: Lang,
-) -> Vec<OptiHelpAnswer> {
-    if let Some(sym) = symptom {
-        return vec![answer_for_symptom(sym, snap, armed_kill, lang)];
-    }
-
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        let mut defaults = Vec::new();
-        if snap.metrics.ram_load_percent >= 75 {
-            defaults.push(OptiSymptom::HighRam);
-        }
-        if !snap.pending_restore_failures.is_empty() {
-            defaults.push(OptiSymptom::RelaunchIssue);
-        }
-        for sym in [
-            OptiSymptom::Stutters,
-            OptiSymptom::HighPing,
-            OptiSymptom::CompanionClosed,
-            OptiSymptom::TrayFootprint,
-        ] {
-            if defaults.len() >= 3 {
-                break;
-            }
-            if !defaults.contains(&sym) {
-                defaults.push(sym);
-            }
-        }
-        return defaults
-            .into_iter()
-            .map(|s| answer_for_symptom(s, snap, armed_kill, lang))
-            .collect();
-    }
-
-    let keywords: &[(OptiSymptom, &[&str])] = &[
-        (
-            OptiSymptom::Stutters,
-            &["lag", "stutter", "freeze", "fps", "saccade", "drop", "fluid", "frame"],
-        ),
-        (
-            OptiSymptom::HighPing,
-            &["ping", "reseau", "réseau", "network", "dns", "wifi", "wi-fi", "packet", "perte", "mtu", "gigue", "jitter"],
-        ),
-        (
-            OptiSymptom::HighRam,
-            &["ram", "memoire", "mémoire", "memory", "vram", "purge", "satur", "standby"],
-        ),
-        (
-            OptiSymptom::CompanionClosed,
-            &["discord", "spotify", "blitz", "overwolf", "medal", "obs", "tracker", "ferme", "close", "whitelist", "proteg", "protég"],
-        ),
-        (
-            OptiSymptom::DiskSpace,
-            &["disque", "disk", "espace", "space", "cookie", "shader", "password", "mot de passe", "temp", "winapp"],
-        ),
-        (
-            OptiSymptom::RelaunchIssue,
-            &["relance", "relaunch", "restaure", "restore", "reopen", "rouvr", "crash", "ech", "échec"],
-        ),
-        (
-            OptiSymptom::AntiCheat,
-            &["cheat", "vanguard", "eac", "easyanticheat", "battleye", "ban", "faceit", "risque", "safe"],
-        ),
-        (
-            OptiSymptom::TrayFootprint,
-            &["veille", "tray", "2,7", "2.7", "cpu", "leger", "léger", "anim", "fermer fenetre", "icône", "icone"],
-        ),
-    ];
-
-    let mut matches = Vec::new();
-    for (sym, words) in keywords {
-        if words.iter().any(|w| q.contains(w)) {
-            matches.push(answer_for_symptom(*sym, snap, armed_kill, lang));
-        }
-    }
-
-    if matches.is_empty() {
-        vec![OptiHelpAnswer {
-            title: tr(lang, "Je n'ai pas trouvé de correspondance exacte", "No exact match found")
-                .to_string(),
-            body: tr(
-                lang,
-                "Essaie un mot-clé (RAM, ping, saccades, Discord, disque, anti-cheat) ou clique sur un symptôme ci-dessus.",
-                "Try a keyword (RAM, ping, stutter, Discord, disk, anti-cheat) or pick one of the symptom pills above.",
-            )
-            .to_string(),
-            live_note: None,
-            actions: vec![OptiActionBtn::primary(
-                tr(lang, "Voir Bilan Santé", "View Health Checkup"),
-                OptiAction::OpenHub(OptiHubTab::Checkup),
-            )],
-        }]
-    } else {
-        matches
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
 
     fn test_snap() -> UiSnapshot {
-        // Test helper sans spawn de thread worker : sérialise via serde/public fields
         use std::collections::VecDeque;
         use std::sync::Arc;
         let cfg = Config::default();
@@ -2303,6 +1779,84 @@ mod tests {
     }
 
     #[test]
+    fn context_banners_never_duplicate_tab_ui_buttons() {
+        let snap = test_snap();
+        let ctx = OptiAdvisorContext {
+            snap: &snap,
+            armed_kill: 4,
+            selected_game: None,
+            tip_index: 0,
+            busy: false,
+        };
+
+        let games_b = build_context_banner(
+            NavTab::Games,
+            AppsSubTab::Analyze,
+            CleanSubTab::Ram,
+            SystemSubTab::Services,
+            &ctx,
+        );
+        assert!(!games_b
+            .actions
+            .iter()
+            .any(|a| matches!(a.action, OptiAction::ScanInstalledGames)));
+
+        let ram_b = build_context_banner(
+            NavTab::Cleaning,
+            AppsSubTab::Analyze,
+            CleanSubTab::Ram,
+            SystemSubTab::Services,
+            &ctx,
+        );
+        assert!(!ram_b
+            .actions
+            .iter()
+            .any(|a| matches!(a.action, OptiAction::CleanRamNow | OptiAction::SetRamAntiStutter(_))));
+
+        let disk_b = build_context_banner(
+            NavTab::Cleaning,
+            AppsSubTab::Analyze,
+            CleanSubTab::Disk,
+            SystemSubTab::Services,
+            &ctx,
+        );
+        assert!(!disk_b.actions.iter().any(|a| matches!(
+            a.action,
+            OptiAction::LoadDisk
+                | OptiAction::ScanDiskSafe
+                | OptiAction::CleanDiskNow
+                | OptiAction::ResetDiskPresetDefault
+        )));
+
+        let net_b = build_context_banner(
+            NavTab::System,
+            AppsSubTab::Analyze,
+            CleanSubTab::Ram,
+            SystemSubTab::Network,
+            &ctx,
+        );
+        assert!(!net_b.actions.iter().any(|a| matches!(
+            a.action,
+            OptiAction::AnalyzeNetwork
+                | OptiAction::ApplyNetwork
+                | OptiAction::RestoreNetwork
+                | OptiAction::SetDnsPreset(_)
+        )));
+
+        let gc_b = build_context_banner(
+            NavTab::System,
+            AppsSubTab::Analyze,
+            CleanSubTab::Ram,
+            SystemSubTab::GamerCheck,
+            &ctx,
+        );
+        assert!(!gc_b
+            .actions
+            .iter()
+            .any(|a| matches!(a.action, OptiAction::RunGamerDiagnostics | OptiAction::ApplyGamerFix(_))));
+    }
+
+    #[test]
     fn context_banners_and_guides_exist_for_every_tab_in_fr_and_en() {
         let routes = [
             (NavTab::Dashboard, AppsSubTab::Analyze, CleanSubTab::Ram, SystemSubTab::Services),
@@ -2340,20 +1894,5 @@ mod tests {
                 assert_eq!(g.bullets.len(), 3);
             }
         }
-    }
-
-    #[test]
-    fn help_query_answers_every_symptom_and_keywords() {
-        let snap = test_snap();
-        for sym in OptiSymptom::ALL {
-            let ans = answer_help_query("", Some(*sym), &snap, 3, Lang::Fr);
-            assert_eq!(ans.len(), 1);
-            assert!(!ans[0].title.is_empty());
-            assert!(!ans[0].body.is_empty());
-        }
-        let kw = answer_help_query("ping dns wifi", None, &snap, 3, Lang::En);
-        assert!(kw.iter().any(|a| a.title.to_ascii_lowercase().contains("ping")));
-        let empty = answer_help_query("", None, &snap, 3, Lang::Fr);
-        assert_eq!(empty.len(), 3);
     }
 }

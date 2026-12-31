@@ -866,6 +866,85 @@ html[data-gamemode="active"] .demo-opti-mini {
   color: var(--accent);
 }
 
+.opti-chat-feed {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 150px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: var(--space-3);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.chat-msg {
+  max-width: 82%;
+  padding: 0.55rem 0.85rem;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.chat-msg--user {
+  align-self: flex-end;
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  border-bottom-right-radius: 4px;
+}
+
+.chat-msg--opti {
+  align-self: flex-start;
+  background: var(--surface-alt);
+  border-bottom-left-radius: 4px;
+}
+
+.chat-exec-badge {
+  align-self: flex-start;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--success, #4ADE80);
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(34, 197, 94, 0.38);
+  border-radius: var(--radius-full);
+  padding: 0.12rem 0.55rem;
+}
+
+.opti-chat-form {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.opti-chat-input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.55rem 0.85rem;
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--text);
+  background: var(--surface-alt);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.opti-chat-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.opti-starter-btn:hover {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
 .opti-ask-answer {
   padding: var(--space-4);
   background: var(--surface-alt);

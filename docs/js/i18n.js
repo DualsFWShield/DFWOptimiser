@@ -101,15 +101,16 @@ const TRANSLATIONS = {
     'opti.presetSoft': 'Doux / Safe',
     'opti.presetBalanced': 'Équilibré ★',
     'opti.presetCompetitive': 'Compétitif',
-    'opti.askTitle': 'Opti vous guide dans les 6 onglets',
-    'opti.askDesc': 'Cliquez sur un symptôme fréquent pour voir comment le Centre d’aide Opti diagnostique et corrige en 1 clic.',
-    'opti.askAria': 'Symptômes fréquents',
-    'opti.symStutters': 'Micro-saccades',
-    'opti.symPing': 'Ping instable',
-    'opti.symRam': 'RAM saturée',
-    'opti.symCompanions': 'Discord protégé',
-    'opti.symDisk': 'Disque sans risque',
-    'opti.symTray': 'Veille 2,7 Mo',
+    'opti.chatTitle': 'Chat Opti — donnez-lui des ordres directs',
+    'opti.chatDesc': 'Testez en direct : demandez « active le mode jeu », « profil compétitif », « profil doux » ou « j’ai des lags ».',
+    'opti.chatAria': 'Conversation avec Opti',
+    'opti.chatStartersAria': 'Exemples de commandes',
+    'opti.promptGameMode': 'Active le mode jeu',
+    'opti.promptComp': 'Profil compétitif',
+    'opti.promptStutters': 'J’ai des saccades',
+    'opti.promptDiscord': 'Protège Discord',
+    'opti.chatPlaceholder': 'Ex. « active le mode jeu », « profil doux », « ping »…',
+    'opti.chatSend': 'Envoyer',
     'opti.simTitle': 'Simulateur de pause intelligente',
     'opti.simDesc': 'Choisissez un profil Opti ou cochez vos apps pour voir la mémoire libérée instantanément.',
     'opti.simPauseLabel': 'Applications à mettre en pause',
@@ -396,15 +397,16 @@ const TRANSLATIONS = {
     'opti.presetSoft': 'Soft / Safe',
     'opti.presetBalanced': 'Balanced ★',
     'opti.presetCompetitive': 'Competitive',
-    'opti.askTitle': 'Opti guides you across all 6 tabs',
-    'opti.askDesc': 'Pick a common symptom to see how Opti’s Help Center diagnoses and fixes it in 1 click.',
-    'opti.askAria': 'Common symptoms',
-    'opti.symStutters': 'Micro-stutters',
-    'opti.symPing': 'Unstable ping',
-    'opti.symRam': 'High RAM',
-    'opti.symCompanions': 'Discord shielded',
-    'opti.symDisk': 'Safe disk clean',
-    'opti.symTray': '2.7 MB tray',
+    'opti.chatTitle': 'Opti Chat — give direct commands',
+    'opti.chatDesc': 'Try it live: ask "enable game mode", "competitive preset", "soft preset", or "my game is stuttering".',
+    'opti.chatAria': 'Conversation with Opti',
+    'opti.chatStartersAria': 'Example commands',
+    'opti.promptGameMode': 'Enable game mode',
+    'opti.promptComp': 'Competitive preset',
+    'opti.promptStutters': 'My game is stuttering',
+    'opti.promptDiscord': 'Protect Discord',
+    'opti.chatPlaceholder': 'e.g. "enable game mode", "soft preset", "ping"…',
+    'opti.chatSend': 'Send',
     'opti.simTitle': 'Smart Pause Simulator',
     'opti.simDesc': 'Pick an Opti preset or toggle apps to immediately see how much memory is freed.',
     'opti.simPauseLabel': 'Apps to pause during games',
@@ -643,6 +645,15 @@ export const applyTranslations = (lang = currentLanguage) => {
     const value = t(key, normalized);
     if (typeof value === 'string') {
       el.setAttribute('aria-label', value);
+    }
+  });
+
+  document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+    const key = el.getAttribute('data-i18n-placeholder');
+    if (!key) return;
+    const value = t(key, normalized);
+    if (typeof value === 'string') {
+      el.setAttribute('placeholder', value);
     }
   });
 

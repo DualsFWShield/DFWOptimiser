@@ -386,11 +386,11 @@ export class OptiLiveCanvas {
     }
 
     // Base stand
-    drawRoundedRect(ctx, 34, 79, 28, 7, 3.5);
+    drawRoundedRect(ctx, 35, 79.5, 26, 6.2, 3.1);
     ctx.fillStyle = c.bodyTop;
     ctx.fill();
     ctx.strokeStyle = c.accent;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 1.6;
     ctx.stroke();
 
     // Soft floating shadow
@@ -413,10 +413,10 @@ export class OptiLiveCanvas {
     ctx.rotate(antennaSway);
     ctx.translate(-48, -23);
     ctx.strokeStyle = c.accent;
-    ctx.lineWidth = 4;
+    ctx.lineWidth = 3.0;
     ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.moveTo(48, 12);
+    ctx.moveTo(48, 12.5);
     ctx.lineTo(48, 23);
     ctx.stroke();
 
@@ -425,67 +425,89 @@ export class OptiLiveCanvas {
       ctx.save();
       ctx.globalAlpha = (1 - pulse) * 0.65;
       ctx.strokeStyle = c.accent;
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.arc(48, 10, 6 + pulse * 9, 0, Math.PI * 2);
+      ctx.arc(48, 10.5, 5.6 + pulse * 8.5, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
 
     ctx.fillStyle = c.accent;
     ctx.beginPath();
-    ctx.arc(48, 10, 6, 0, Math.PI * 2);
+    ctx.arc(48, 10.5, 5.6, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = c.spark;
     ctx.beginPath();
-    ctx.arc(46, 8, 2, 0, Math.PI * 2);
+    ctx.arc(46.2, 8.6, 1.8, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
     // Ears
-    drawRoundedRect(ctx, 8, 40 + earJitter, 11, 22, 5.5);
+    drawRoundedRect(ctx, 8.5, 40.5 + earJitter, 10, 21, 5);
     ctx.fillStyle = c.bodyTop;
     ctx.fill();
     ctx.strokeStyle = c.accent;
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = 1.9;
     ctx.stroke();
 
-    drawRoundedRect(ctx, 77, 40 - earJitter, 11, 22, 5.5);
+    drawRoundedRect(ctx, 77.5, 40.5 - earJitter, 10, 21, 5);
     ctx.fillStyle = c.bodyTop;
     ctx.fill();
     ctx.strokeStyle = c.accent2;
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = 1.9;
     ctx.stroke();
 
     // Head gradient
     const headGrad = ctx.createLinearGradient(16, 23, 80, 77);
     headGrad.addColorStop(0, c.bodyTop);
     headGrad.addColorStop(1, c.bodyBot);
+    const borderGrad = ctx.createLinearGradient(16, 23, 80, 77);
+    borderGrad.addColorStop(0, c.accent);
+    borderGrad.addColorStop(1, c.accent2);
     drawRoundedRect(ctx, 16, 23, 64, 54, 20);
     ctx.fillStyle = headGrad;
     ctx.fill();
-    ctx.strokeStyle = c.accent;
-    ctx.lineWidth = 3.4;
+    ctx.save();
+    ctx.globalAlpha = 0.08;
+    drawRoundedRect(ctx, 22, 25.5, 52, 9, 4.5);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+    ctx.restore();
+    drawRoundedRect(ctx, 16, 23, 64, 54, 20);
+    ctx.strokeStyle = borderGrad;
+    ctx.lineWidth = 2.6;
     ctx.stroke();
 
-    // Visor
+    // Visor with subtle glass reflection
     drawRoundedRect(ctx, 25, 34, 46, 29, 12);
     ctx.fillStyle = c.visorBg;
     ctx.fill();
+    ctx.save();
+    ctx.globalAlpha = 0.055;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    ctx.moveTo(29, 35.5);
+    ctx.lineTo(42, 35.5);
+    ctx.lineTo(31, 61.5);
+    ctx.lineTo(27, 57.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+    drawRoundedRect(ctx, 25, 34, 46, 29, 12);
     ctx.strokeStyle = c.visorBorder;
-    ctx.lineWidth = 1.6;
+    ctx.lineWidth = 1.3;
     ctx.stroke();
 
     // Expressions
     if (this.mood === 'happy') {
-      drawRoundEye(ctx, 37, 47, 6.2, openL, ex, ey, c.accent);
-      drawRoundEye(ctx, 59, 47, 6.2, openR, ex, ey, c.accent);
+      drawRoundEye(ctx, 37, 47, 5.8, openL, ex, ey, c.accent);
+      drawRoundEye(ctx, 59, 47, 5.8, openR, ex, ey, c.accent);
       ctx.strokeStyle = c.accent;
-      ctx.lineWidth = 2.8;
+      ctx.lineWidth = 2.2;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(41, 56.5);
-      ctx.quadraticCurveTo(48, 62.5 + (isWink ? 1.5 : 0), 55, 56.5);
+      ctx.moveTo(41.5, 56.5);
+      ctx.quadraticCurveTo(48, 62 + (isWink ? 1.5 : 0), 54.5, 56.5);
       ctx.stroke();
       ctx.save();
       ctx.globalAlpha = isWink ? 0.55 : 0.35;
@@ -572,16 +594,16 @@ export class OptiLiveCanvas {
       ctx.quadraticCurveTo(48, 61.5, 56, 57.5);
       ctx.stroke();
     } else if (this.mood === 'proud') {
-      drawArcEye(ctx, 37, 49, 6, 8.5, c.accent, 3.4);
-      drawArcEye(ctx, 59, 49, 6, 8.5, c.accent, 3.4);
+      drawArcEye(ctx, 37, 49, 5.6, 8.0, c.accent, 2.7);
+      drawArcEye(ctx, 59, 49, 5.6, 8.0, c.accent, 2.7);
       ctx.strokeStyle = c.accent2;
-      ctx.lineWidth = 2.8;
+      ctx.lineWidth = 2.3;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(40, 54.5);
-      ctx.quadraticCurveTo(48, 63, 56, 54.5);
+      ctx.moveTo(40.5, 54.5);
+      ctx.quadraticCurveTo(48, 62.5, 55.5, 54.5);
       ctx.stroke();
-      const sr = this.reducedMotion ? 7.5 : 6.5 + Math.sin(t * 4.5) * 1.8;
+      const sr = this.reducedMotion ? 6.8 : 6.0 + Math.sin(t * 4.5) * 1.6;
       drawSparkle(ctx, 77, 20, sr, c.accent, 1);
     } else if (this.mood === 'alert') {
       drawRoundEye(ctx, 37, 48, 5.2, openL, ex * 0.6, ey * 0.6, c.accent);

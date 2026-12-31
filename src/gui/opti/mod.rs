@@ -1,11 +1,13 @@
-//! Module **Opti** — mascotte vectorielle animée, conseiller contextuel sur les 6 onglets,
-//! Hub d'aide interactif et tutoriel de bienvenue.
+//! Module **Opti** — mascotte vectorielle HD animée (toujours une seule instance visible),
+//! conseiller contextuel sans doublons sur les 6 onglets, vrai **Chat Opti** capable d'exécuter
+//! des actions réelles et tutoriel de bienvenue.
 //!
 //! 100 % pure-Rust (`iced::widget::canvas`, zéro crate supplémentaire, 0 Hz / 0 % CPU en veille),
 //! bilingue FR/EN, compatible thèmes Sombre et Clair.
 
 pub mod advisor;
 pub mod avatar;
+pub mod chat;
 pub mod views;
 
 use crate::auto_config::OptiPreset;
@@ -13,13 +15,11 @@ use crate::config::ResourceCategory;
 use crate::gui::view_model::{AppsSubTab, CleanSubTab, NavTab, SystemSubTab};
 use crate::i18n::{tr, Lang};
 use crate::network::DnsPreset;
-use serde::{Deserialize, Serialize};
 
 pub use advisor::{
-    answer_help_query, build_context_banner, compute_health_report, symptom_label,
-    tab_mini_guide, OptiAdvisorContext,
+    build_context_banner, compute_health_report, tab_mini_guide, OptiAdvisorContext,
 };
-pub use avatar::animated_avatar;
+pub use chat::{process_chat_message, welcome_message, OptiChatMessage};
 pub use views::{
     view_context_strip, view_home_card, view_hub_modal, view_onboarding_modal,
     view_sidebar_widget, view_topbar_button, ContextStripProps, HubModalProps, OnboardingProps,
@@ -45,46 +45,12 @@ pub enum OptiReaction {
     Nudge,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OptiBannerMode {
-    #[default]
-    Full,
-    Compact,
-    Hidden,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OptiHubTab {
     #[default]
+    Chat,
     Checkup,
-    Ask,
     Presets,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OptiSymptom {
-    Stutters,
-    HighPing,
-    HighRam,
-    CompanionClosed,
-    DiskSpace,
-    RelaunchIssue,
-    AntiCheat,
-    TrayFootprint,
-}
-
-impl OptiSymptom {
-    pub const ALL: &'static [OptiSymptom] = &[
-        OptiSymptom::Stutters,
-        OptiSymptom::HighPing,
-        OptiSymptom::HighRam,
-        OptiSymptom::CompanionClosed,
-        OptiSymptom::DiskSpace,
-        OptiSymptom::RelaunchIssue,
-        OptiSymptom::AntiCheat,
-        OptiSymptom::TrayFootprint,
-    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +116,6 @@ impl OptiAnimState {
         let dt = dt_secs.clamp(0.0, 0.12);
         self.elapsed_secs = (self.elapsed_secs + dt) % 3600.0;
 
-        // Cycle de clignement naturel (~4,2 s) avec double-clignement tous les 3 cycles.
         let period = 4.2;
         self.blink_cycle_secs += dt;
         if self.blink_cycle_secs >= period {
@@ -172,7 +137,6 @@ impl OptiAnimState {
         }
         self.blink_amount = blink;
 
-        // Progression de la réaction active.
         if self.reaction != OptiReaction::None {
             let dur = Self::reaction_duration(self.reaction);
             if dur <= 0.0 {
@@ -208,8 +172,9 @@ pub enum OptiAction {
     RelaunchAdmin,
     ActivateGameMode,
     RestoreGameMode,
+    OptimizeWithoutClosing,
     CleanRamNow,
-    EnableRamAntiStutter,
+    SetRamAntiStutter(bool),
     LoadDisk,
     ScanDiskSafe,
     CleanDiskNow,
@@ -226,6 +191,10 @@ pub enum OptiAction {
     },
     ArmAllStkSafe,
     WhitelistApp(String),
+    AddGameWhitelist {
+        game: String,
+        process: String,
+    },
     ArmRecommendedServices,
     TogglePowerPlan,
     ScanInstalledGames,
@@ -236,10 +205,11 @@ pub enum OptiAction {
     },
     ApplyOptiPreset(OptiPreset),
     SafeOptimizeBundle,
-    EnableWatching,
+    SetWatching(bool),
+    SetTheme(bool),
+    SetLanguage(Lang),
+    SetOptiAnimations(bool),
     NextTip,
-    CheckUpdates,
-    InstallUpdate,
 }
 
 pub const fn onboarding_step_count() -> usize {
@@ -269,12 +239,8 @@ pub fn home_tip(lang: Lang, idx: usize) -> &'static str {
             "In \"My Games\", configure per-game rules (power plan, RAM, network, or apps to protect/close).",
         ),
         (
-            "Clique sur mon widget en bas à gauche pour ouvrir le Centre d'aide Opti : score santé, diagnostic par symptôme et profils 1-clic.",
-            "Click my widget in the bottom-left sidebar to open the Opti Help Center: health score, symptom Q&A, and 1-click presets.",
-        ),
-        (
-            "Tu peux me cliquer pour un petit bonjour, ou me replier dans chaque onglet avec la flèche si tu veux une vue plus compacte.",
-            "Click me to say hi, or collapse my banner in any tab with the arrow for a more compact layout.",
+            "Ouvre mon Chat pour me donner des ordres directs : « nettoie ma RAM », « protège OBS », « passe le DNS sur Cloudflare ».",
+            "Open my Chat to give direct orders: \"clean my RAM\", \"protect OBS\", \"set DNS to Cloudflare\".",
         ),
     ];
     let (fr, en) = TIPS[idx % TIPS.len()];
@@ -296,12 +262,8 @@ pub fn poke_quip(lang: Lang, idx: usize) -> &'static str {
             "I quietly watch at ~2.7 MB RAM when you close the window.",
         ),
         (
-            "Besoin d'aide ? Ouvre le Centre d'aide Opti depuis la barre latérale.",
-            "Need help? Open the Opti Help Center from the sidebar.",
-        ),
-        (
-            "Psst : Ctrl+Shift+M libère la RAM même en pleine partie !",
-            "Psst: Ctrl+Shift+M frees RAM even mid-match!",
+            "Ouvre mon Chat pour me demander n'importe quelle action en 1 phrase !",
+            "Open my Chat to ask me to perform any action in one sentence!",
         ),
     ];
     let (fr, en) = QUIPS[idx % QUIPS.len()];

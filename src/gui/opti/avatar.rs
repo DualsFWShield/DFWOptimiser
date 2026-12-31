@@ -1,13 +1,15 @@
-//! Avatar vectoriel animé d'**Opti** via `iced::widget::canvas`.
+//! Avatar vectoriel HD animé d'**Opti** via `iced::widget::canvas`.
 //!
-//! 7 humeurs, respiration douce, clignement naturel, suivi du curseur (eye-tracking),
-//! réactions courtes (`Poke`, `Celebrate`, `Nudge`) et zéro surcharge quand désactivé.
+//! Important (`iced_wgpu` 0.14) : `Frame::stroke` transforme les coordonnées du `Path` par
+//! `frame.scale(scale)` mais laisse `stroke.width` en pixels écran. Toutes les épaisseurs de
+//! trait passent donc par [`scaled_stroke_width`] pour garder des lignes fines et nettes à
+//! toutes les tailles (44 px, 54 px, 60 px, etc.).
 
 use crate::gui::opti::{OptiAnimState, OptiMood, OptiReaction};
 use iced::border::Radius;
 use iced::mouse;
-use iced::widget::canvas::{self, Frame, Geometry, LineCap, Path, Stroke};
 use iced::widget::canvas::gradient::Linear;
+use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
 use iced::{Color, Element, Point, Radians, Rectangle, Renderer, Size, Theme, Vector};
 use std::f32::consts::PI;
 
@@ -130,6 +132,11 @@ fn mood_colors(mood: OptiMood, dark: bool) -> MoodColors {
     }
 }
 
+/// Convertit une épaisseur logique (repère 96×96) en épaisseur écran réelle pour `iced_wgpu`.
+pub fn scaled_stroke_width(logical_width: f32, scale: f32) -> f32 {
+    (logical_width * scale).max(0.75)
+}
+
 pub fn clamp_eye_offset(dx: f32, dy: f32, radius_hint: f32) -> (f32, f32) {
     let denom = radius_hint.max(24.0);
     let nx = (dx / denom).clamp(-1.0, 1.0);
@@ -149,6 +156,7 @@ fn stroke_round(color: Color, width: f32) -> Stroke<'static> {
         .with_color(color)
         .with_width(width)
         .with_line_cap(LineCap::Round)
+        .with_line_join(LineJoin::Round)
 }
 
 fn draw_sparkle(frame: &mut Frame, cx: f32, cy: f32, r: f32, color: Color) {
@@ -176,34 +184,33 @@ fn draw_round_eye(
     open_factor: f32,
     ex: f32,
     ey: f32,
+    scale: f32,
     color: Color,
 ) {
     let open = open_factor.clamp(0.08, 1.0);
+    let px = cx + ex * 0.65;
+    let py = cy + ey * 0.65;
     if open <= 0.22 {
         let lid = Path::line(
             Point::new(cx - radius, cy + 0.5),
             Point::new(cx + radius, cy + 0.5),
         );
-        frame.stroke(&lid, stroke_round(color, 2.8));
+        frame.stroke(&lid, stroke_round(color, scaled_stroke_width(2.2, scale)));
         return;
     }
-    let rx = radius;
-    let ry = radius * open;
-    let eye = Path::new(|b| {
-        b.ellipse(canvas::path::arc::Elliptical {
-            center: Point::new(cx + ex * 0.65, cy + ey * 0.65),
-            radii: Vector::new(rx, ry),
-            rotation: Radians(0.0),
-            start_angle: Radians(0.0),
-            end_angle: Radians(2.0 * PI - 0.001),
+    if open > 0.96 {
+        frame.fill(&Path::circle(Point::new(px, py), radius), color);
+    } else {
+        frame.with_save(|e| {
+            e.translate(Vector::new(px, py));
+            e.scale_nonuniform(Vector::new(1.0, open));
+            e.fill(&Path::circle(Point::ORIGIN, radius), color);
         });
-        b.close();
-    });
-    frame.fill(&eye, color);
+    }
     if open > 0.55 {
         let glint = Path::circle(
             Point::new(cx - 1.6 + ex * 0.95, cy - 1.9 + ey * 0.9),
-            (radius * 0.33).max(1.2),
+            (radius * 0.32).max(1.1),
         );
         frame.fill(&glint, Color::WHITE);
     }
@@ -294,6 +301,7 @@ impl<M: Clone + 'static> canvas::Program<M> for OptiCanvas<M> {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let scale = (bounds.width.min(bounds.height) / 96.0).max(0.1);
+        let sw = |w: f32| scaled_stroke_width(w, scale);
         let ox = (bounds.width - 96.0 * scale) * 0.5;
         let oy = (bounds.height - 96.0 * scale) * 0.5;
         let c = mood_colors(self.mood, self.dark);
@@ -367,28 +375,22 @@ impl<M: Clone + 'static> canvas::Program<M> for OptiCanvas<M> {
             // Halo discret au survol
             if state.hovered {
                 f.fill(
-                    &Path::circle(Point::new(48.0, 49.0), 42.0),
-                    Color { a: 0.12, ..c.accent },
+                    &Path::circle(Point::new(48.0, 49.0), 41.0),
+                    Color { a: 0.10, ..c.accent },
                 );
             }
 
-            // Socle (reste stable pendant que la tête respire)
-            let base = rounded_rect(34.0, 79.0, 28.0, 7.0, 3.5);
+            // Socle (stable pendant que la tête respire)
+            let base = rounded_rect(35.0, 79.5, 26.0, 6.2, 3.1);
             f.fill(&base, c.body_top);
-            f.stroke(&base, Stroke::default().with_color(c.accent).with_width(2.0));
+            f.stroke(&base, stroke_round(c.accent, sw(1.6)));
 
             // Ombre portée douce sous la tête
-            let shadow = Path::new(|b| {
-                b.ellipse(canvas::path::arc::Elliptical {
-                    center: Point::new(48.0, 78.0),
-                    radii: Vector::new((20.0 - float_y * 0.5).max(12.0), 2.5),
-                    rotation: Radians(0.0),
-                    start_angle: Radians(0.0),
-                    end_angle: Radians(2.0 * PI - 0.001),
-                });
-                b.close();
+            f.with_save(|sh| {
+                sh.translate(Vector::new(48.0, 78.2));
+                sh.scale_nonuniform(Vector::new((20.0 - float_y * 0.5).max(12.0), 2.4));
+                sh.fill(&Path::circle(Point::ORIGIN, 1.0), hex_rgba(0x000000, 0.22));
             });
-            f.fill(&shadow, hex_rgba(0x000000, 0.22));
 
             // Corps animé (respiration + réaction + tilt autour du centre)
             f.with_save(|body| {
@@ -404,8 +406,8 @@ impl<M: Clone + 'static> canvas::Program<M> for OptiCanvas<M> {
                     ant.rotate(Radians(antenna_sway));
                     ant.translate(Vector::new(-48.0, -23.0));
 
-                    let stem = Path::line(Point::new(48.0, 12.0), Point::new(48.0, 23.0));
-                    ant.stroke(&stem, stroke_round(c.accent, 4.0));
+                    let stem = Path::line(Point::new(48.0, 12.5), Point::new(48.0, 23.0));
+                    ant.stroke(&stem, stroke_round(c.accent, sw(3.0)));
 
                     // Onde radar / alerte sur l'antenne
                     if matches!(self.mood, OptiMood::Scanning | OptiMood::Alert) {
@@ -415,29 +417,30 @@ impl<M: Clone + 'static> canvas::Program<M> for OptiCanvas<M> {
                             0.35
                         };
                         ant.stroke(
-                            &Path::circle(Point::new(48.0, 10.0), 6.0 + pulse * 9.0),
-                            Stroke::default()
-                                .with_color(Color {
+                            &Path::circle(Point::new(48.0, 10.5), 5.6 + pulse * 8.5),
+                            stroke_round(
+                                Color {
                                     a: (1.0 - pulse) * 0.65,
                                     ..c.accent
-                                })
-                                .with_width(1.8),
+                                },
+                                sw(1.5),
+                            ),
                         );
                     }
 
-                    ant.fill(&Path::circle(Point::new(48.0, 10.0), 6.0), c.accent);
-                    ant.fill(&Path::circle(Point::new(46.0, 8.0), 2.0), c.spark);
+                    ant.fill(&Path::circle(Point::new(48.0, 10.5), 5.6), c.accent);
+                    ant.fill(&Path::circle(Point::new(46.2, 8.6), 1.8), c.spark);
                 });
 
-                // Oreilles latérales
-                let ear_l = rounded_rect(8.0, 40.0 + ear_jitter, 11.0, 22.0, 5.5);
-                let ear_r = rounded_rect(77.0, 40.0 - ear_jitter, 11.0, 22.0, 5.5);
+                // Oreilles latérales fines
+                let ear_l = rounded_rect(8.5, 40.5 + ear_jitter, 10.0, 21.0, 5.0);
+                let ear_r = rounded_rect(77.5, 40.5 - ear_jitter, 10.0, 21.0, 5.0);
                 body.fill(&ear_l, c.body_top);
-                body.stroke(&ear_l, Stroke::default().with_color(c.accent).with_width(2.5));
+                body.stroke(&ear_l, stroke_round(c.accent, sw(1.9)));
                 body.fill(&ear_r, c.body_top);
-                body.stroke(&ear_r, Stroke::default().with_color(c.accent2).with_width(2.5));
+                body.stroke(&ear_r, stroke_round(c.accent2, sw(1.9)));
 
-                // Boîtier tête avec dégradé
+                // Boîtier tête HD avec dégradé unique et reflet supérieur subtil
                 let head_grad = Linear::new(Point::new(16.0, 23.0), Point::new(80.0, 77.0))
                     .add_stop(0.0, c.body_top)
                     .add_stop(1.0, c.body_bot);
@@ -446,49 +449,58 @@ impl<M: Clone + 'static> canvas::Program<M> for OptiCanvas<M> {
                     .add_stop(1.0, c.accent2);
                 let head = rounded_rect(16.0, 23.0, 64.0, 54.0, 20.0);
                 body.fill(&head, head_grad);
-                body.stroke(&head, Stroke::default().with_color(c.accent).with_width(3.4));
-                // Accent subtil bas-droit en dégradé
-                let rim = rounded_rect(17.5, 24.5, 61.0, 51.0, 18.5);
+
+                // Fin éclat supérieur sur la coque
+                let top_sheen = rounded_rect(22.0, 25.5, 52.0, 9.0, 4.5);
+                body.fill(&top_sheen, Color { a: 0.08, ..Color::WHITE });
+
                 body.stroke(
-                    &rim,
+                    &head,
                     Stroke {
                         style: canvas::Style::Gradient(border_grad.into()),
-                        width: 1.0,
+                        width: sw(2.6),
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
                         ..Stroke::default()
                     },
                 );
 
-                // Visière
+                // Visière nette avec léger reflet verre diagonal
                 let visor = rounded_rect(25.0, 34.0, 46.0, 29.0, 12.0);
                 body.fill(&visor, c.visor_bg);
-                body.stroke(
-                    &visor,
-                    Stroke::default().with_color(c.visor_border).with_width(1.6),
-                );
+                let glass = Path::new(|b| {
+                    b.move_to(Point::new(29.0, 35.5));
+                    b.line_to(Point::new(42.0, 35.5));
+                    b.line_to(Point::new(31.0, 61.5));
+                    b.line_to(Point::new(27.0, 57.5));
+                    b.close();
+                });
+                body.fill(&glass, Color { a: 0.055, ..Color::WHITE });
+                body.stroke(&visor, stroke_round(c.visor_border, sw(1.3)));
 
-                // Expressions faciales
+                // Expressions faciales aux traits calibrés
                 let open_l = 1.0 - blink;
                 let open_r = if is_wink { 0.1 } else { 1.0 - blink };
 
                 match self.mood {
                     OptiMood::Happy => {
-                        draw_round_eye(body, 37.0, 47.0, 6.2, open_l, ex, ey, c.accent);
-                        draw_round_eye(body, 59.0, 47.0, 6.2, open_r, ex, ey, c.accent);
+                        draw_round_eye(body, 37.0, 47.0, 5.8, open_l, ex, ey, scale, c.accent);
+                        draw_round_eye(body, 59.0, 47.0, 5.8, open_r, ex, ey, scale, c.accent);
                         let smile = Path::new(|b| {
-                            b.move_to(Point::new(41.0, 56.5));
+                            b.move_to(Point::new(41.5, 56.5));
                             b.quadratic_curve_to(
-                                Point::new(48.0, 62.5 + if is_wink { 1.5 } else { 0.0 }),
-                                Point::new(55.0, 56.5),
+                                Point::new(48.0, 62.0 + if is_wink { 1.5 } else { 0.0 }),
+                                Point::new(54.5, 56.5),
                             );
                         });
-                        body.stroke(&smile, stroke_round(c.accent, 2.8));
-                        let cheek_a = if is_wink { 0.55 } else { 0.35 };
+                        body.stroke(&smile, stroke_round(c.accent, sw(2.2)));
+                        let cheek_a = if is_wink { 0.50 } else { 0.30 };
                         body.fill(
-                            &Path::circle(Point::new(29.0, 53.0), 2.5),
+                            &Path::circle(Point::new(29.5, 53.0), 2.3),
                             Color { a: cheek_a, ..c.accent },
                         );
                         body.fill(
-                            &Path::circle(Point::new(67.0, 53.0), 2.5),
+                            &Path::circle(Point::new(66.5, 53.0), 2.3),
                             Color { a: cheek_a, ..c.accent },
                         );
                     }
@@ -500,24 +512,19 @@ impl<M: Clone + 'static> canvas::Program<M> for OptiCanvas<M> {
                         };
                         body.stroke(
                             &Path::line(Point::new(27.0, scan_y), Point::new(69.0, scan_y)),
-                            stroke_round(Color { a: 0.48, ..c.accent }, 2.0),
+                            stroke_round(Color { a: 0.45, ..c.accent }, sw(1.5)),
                         );
-                        // Réticule radar gauche
                         let rc = Point::new(38.0 + ex * 0.35, 48.5 + ey * 0.35);
-                        body.stroke(
-                            &Path::circle(rc, 7.5),
-                            Stroke::default().with_color(c.accent).with_width(2.2),
-                        );
-                        body.fill(&Path::circle(rc, 2.8), c.accent2);
+                        body.stroke(&Path::circle(rc, 7.2), stroke_round(c.accent, sw(1.8)));
+                        body.fill(&Path::circle(rc, 2.5), c.accent2);
                         let sweep = if self.anim.enabled { t * 4.5 } else { -0.8 };
                         body.stroke(
                             &Path::line(
                                 rc,
-                                Point::new(rc.x + sweep.cos() * 7.2, rc.y + sweep.sin() * 7.2),
+                                Point::new(rc.x + sweep.cos() * 7.0, rc.y + sweep.sin() * 7.0),
                             ),
-                            stroke_round(c.spark, 1.8),
+                            stroke_round(c.spark, sw(1.5)),
                         );
-                        // Module données droit
                         let pulse_w = if self.anim.enabled {
                             5.5 + (t * 6.0).sin().abs() * 3.0
                         } else {
@@ -529,117 +536,113 @@ impl<M: Clone + 'static> canvas::Program<M> for OptiCanvas<M> {
                     }
                     OptiMood::Gaming => {
                         let eye_l = Path::new(|b| {
-                            b.move_to(Point::new(31.0 + ex * 0.4, 44.0 + ey * 0.4));
-                            b.line_to(Point::new(44.0 + ex * 0.4, 48.0 + ey * 0.4));
-                            b.line_to(Point::new(31.0 + ex * 0.4, 51.0 + ey * 0.4));
+                            b.move_to(Point::new(31.5 + ex * 0.4, 44.0 + ey * 0.4));
+                            b.line_to(Point::new(43.5 + ex * 0.4, 48.0 + ey * 0.4));
+                            b.line_to(Point::new(31.5 + ex * 0.4, 51.0 + ey * 0.4));
                             b.close();
                         });
                         let eye_r = Path::new(|b| {
-                            b.move_to(Point::new(65.0 + ex * 0.4, 44.0 + ey * 0.4));
-                            b.line_to(Point::new(52.0 + ex * 0.4, 48.0 + ey * 0.4));
-                            b.line_to(Point::new(65.0 + ex * 0.4, 51.0 + ey * 0.4));
+                            b.move_to(Point::new(64.5 + ex * 0.4, 44.0 + ey * 0.4));
+                            b.line_to(Point::new(52.5 + ex * 0.4, 48.0 + ey * 0.4));
+                            b.line_to(Point::new(64.5 + ex * 0.4, 51.0 + ey * 0.4));
                             b.close();
                         });
                         body.fill(&eye_l, c.accent);
                         body.fill(&eye_r, c.accent);
                         let bolt_alpha = if self.anim.enabled {
-                            0.65 + (t * 6.5).sin().abs() * 0.35
+                            0.68 + (t * 6.5).sin().abs() * 0.32
                         } else {
-                            0.9
+                            0.92
                         };
                         let bolt = Path::new(|b| {
-                            b.move_to(Point::new(49.0, 36.0));
-                            b.line_to(Point::new(44.0, 46.0));
+                            b.move_to(Point::new(49.0, 36.5));
+                            b.line_to(Point::new(44.2, 46.0));
                             b.line_to(Point::new(48.5, 46.0));
-                            b.line_to(Point::new(46.5, 55.0));
-                            b.line_to(Point::new(53.5, 44.0));
+                            b.line_to(Point::new(46.5, 54.5));
+                            b.line_to(Point::new(53.2, 44.0));
                             b.line_to(Point::new(49.0, 44.0));
                             b.close();
                         });
                         body.fill(&bolt, Color { a: bolt_alpha, ..c.accent });
                         let smile = Path::new(|b| {
-                            b.move_to(Point::new(40.0, 57.5));
-                            b.quadratic_curve_to(Point::new(48.0, 61.5), Point::new(56.0, 57.5));
+                            b.move_to(Point::new(40.5, 57.5));
+                            b.quadratic_curve_to(Point::new(48.0, 61.2), Point::new(55.5, 57.5));
                         });
-                        body.stroke(&smile, stroke_round(c.accent, 2.4));
+                        body.stroke(&smile, stroke_round(c.accent, sw(2.1)));
                     }
                     OptiMood::Proud => {
-                        draw_arc_eye(body, 37.0, 49.0, 6.0, 8.5, c.accent, 3.4);
-                        draw_arc_eye(body, 59.0, 49.0, 6.0, 8.5, c.accent, 3.4);
+                        draw_arc_eye(body, 37.0, 49.0, 5.6, 8.0, c.accent, sw(2.7));
+                        draw_arc_eye(body, 59.0, 49.0, 5.6, 8.0, c.accent, sw(2.7));
                         let smile = Path::new(|b| {
-                            b.move_to(Point::new(40.0, 54.5));
-                            b.quadratic_curve_to(Point::new(48.0, 63.0), Point::new(56.0, 54.5));
+                            b.move_to(Point::new(40.5, 54.5));
+                            b.quadratic_curve_to(Point::new(48.0, 62.5), Point::new(55.5, 54.5));
                         });
-                        body.stroke(&smile, stroke_round(c.accent2, 2.8));
+                        body.stroke(&smile, stroke_round(c.accent2, sw(2.3)));
                         let star_r = if self.anim.enabled {
-                            6.5 + (t * 4.5).sin() * 1.8
+                            6.0 + (t * 4.5).sin() * 1.6
                         } else {
-                            7.5
+                            6.8
                         };
                         draw_sparkle(body, 77.0, 20.0, star_r, c.accent);
                     }
                     OptiMood::Alert => {
-                        draw_round_eye(body, 37.0, 48.0, 5.2, open_l, ex * 0.6, ey * 0.6, c.accent);
-                        draw_round_eye(body, 59.0, 48.0, 5.2, open_r, ex * 0.6, ey * 0.6, c.accent);
-                        // Sourcils attentifs
+                        draw_round_eye(body, 37.0, 48.0, 5.0, open_l, ex * 0.6, ey * 0.6, scale, c.accent);
+                        draw_round_eye(body, 59.0, 48.0, 5.0, open_r, ex * 0.6, ey * 0.6, scale, c.accent);
                         body.stroke(
                             &Path::line(Point::new(32.0, 40.0), Point::new(42.0, 42.5)),
-                            stroke_round(c.accent2, 2.4),
+                            stroke_round(c.accent2, sw(2.0)),
                         );
                         body.stroke(
                             &Path::line(Point::new(64.0, 40.0), Point::new(54.0, 42.5)),
-                            stroke_round(c.accent2, 2.4),
+                            stroke_round(c.accent2, sw(2.0)),
                         );
-                        // Bouche neutre / concernée
                         body.stroke(
                             &Path::line(Point::new(42.0, 57.5), Point::new(54.0, 57.5)),
-                            stroke_round(c.accent, 2.5),
+                            stroke_round(c.accent, sw(2.0)),
                         );
-                        // Mini badge « ! » en haut à droite
-                        body.fill(&Path::circle(Point::new(77.0, 22.0), 7.0), c.accent);
+                        body.fill(&Path::circle(Point::new(77.0, 22.0), 6.5), c.accent);
                         body.stroke(
-                            &Path::line(Point::new(77.0, 17.5), Point::new(77.0, 22.2)),
-                            stroke_round(c.visor_bg, 2.4),
+                            &Path::line(Point::new(77.0, 17.8), Point::new(77.0, 22.0)),
+                            stroke_round(c.visor_bg, sw(1.8)),
                         );
-                        body.fill(&Path::circle(Point::new(77.0, 25.3), 1.3), c.visor_bg);
+                        body.fill(&Path::circle(Point::new(77.0, 25.1), 1.2), c.visor_bg);
                     }
                     OptiMood::Thinking => {
                         let look_x = ex * 0.5 + 1.4;
                         let look_y = ey * 0.4 - 1.3;
-                        draw_round_eye(body, 37.0, 45.5, 5.2, open_l, look_x, look_y, c.accent);
-                        draw_round_eye(body, 59.0, 45.5, 5.2, open_r, look_x, look_y, c.accent2);
-                        // 3 points de réflexion animés
+                        draw_round_eye(body, 37.0, 45.5, 5.0, open_l, look_x, look_y, scale, c.accent);
+                        draw_round_eye(body, 59.0, 45.5, 5.0, open_r, look_x, look_y, scale, c.accent2);
                         for i in 0..3 {
                             let phase = if self.anim.enabled {
                                 ((t * 5.0) - i as f32 * 0.7).sin().max(0.0)
+                            } else if i == 1 {
+                                0.8
                             } else {
-                                if i == 1 { 0.8 } else { 0.3 }
+                                0.3
                             };
                             let px = 41.0 + i as f32 * 7.0;
                             let py = 56.5 - phase * 2.2;
                             body.fill(
-                                &Path::circle(Point::new(px, py), 1.9 + phase * 0.5),
+                                &Path::circle(Point::new(px, py), 1.8 + phase * 0.45),
                                 if i % 2 == 0 { c.accent } else { c.accent2 },
                             );
                         }
                     }
                     OptiMood::Sleepy => {
-                        // Paupières calmes
                         let lid_l = Path::new(|b| {
-                            b.move_to(Point::new(31.0, 47.0));
-                            b.quadratic_curve_to(Point::new(37.0, 50.5), Point::new(43.0, 47.0));
+                            b.move_to(Point::new(31.5, 47.0));
+                            b.quadratic_curve_to(Point::new(37.0, 50.2), Point::new(42.5, 47.0));
                         });
                         let lid_r = Path::new(|b| {
-                            b.move_to(Point::new(53.0, 47.0));
-                            b.quadratic_curve_to(Point::new(59.0, 50.5), Point::new(65.0, 47.0));
+                            b.move_to(Point::new(53.5, 47.0));
+                            b.quadratic_curve_to(Point::new(59.0, 50.2), Point::new(64.5, 47.0));
                         });
-                        body.stroke(&lid_l, stroke_round(c.accent, 2.8));
-                        body.stroke(&lid_r, stroke_round(c.accent, 2.8));
+                        body.stroke(&lid_l, stroke_round(c.accent, sw(2.3)));
+                        body.stroke(&lid_r, stroke_round(c.accent, sw(2.3)));
                         body.stroke(
                             &Path::line(Point::new(44.0, 57.0), Point::new(52.0, 57.0)),
-                            stroke_round(c.accent2, 2.2),
+                            stroke_round(c.accent2, sw(1.9)),
                         );
-                        // Petits traits "z" flottants
                         let drift = if self.anim.enabled { (t * 0.8) % 1.0 } else { 0.3 };
                         let z_alpha = (1.0 - drift).clamp(0.15, 0.85);
                         let z_color = Color { a: z_alpha, ..c.accent };
@@ -651,7 +654,7 @@ impl<M: Clone + 'static> canvas::Program<M> for OptiCanvas<M> {
                             b.line_to(Point::new(zx, zy + 6.0));
                             b.line_to(Point::new(zx + 6.0, zy + 6.0));
                         });
-                        body.stroke(&z_path, stroke_round(z_color, 1.8));
+                        body.stroke(&z_path, stroke_round(z_color, sw(1.5)));
                     }
                 }
             });
@@ -665,7 +668,7 @@ impl<M: Clone + 'static> canvas::Program<M> for OptiCanvas<M> {
                     let cx = 48.0 + (a + rp * 0.4).cos() * dist;
                     let cy = 42.0 + (a + rp * 0.4).sin() * dist * 0.82;
                     let col = if idx % 2 == 0 { c.accent } else { c.accent2 };
-                    draw_sparkle(f, cx, cy, 5.2 * (1.0 - rp * 0.35), Color { a: alpha, ..col });
+                    draw_sparkle(f, cx, cy, 5.0 * (1.0 - rp * 0.35), Color { a: alpha, ..col });
                 }
             }
         });
@@ -699,6 +702,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stroke_width_scales_down_for_hd_sizes() {
+        let scale_54 = 54.0 / 96.0;
+        let w = scaled_stroke_width(2.6, scale_54);
+        assert!(w > 1.2 && w < 1.8, "width was {w}");
+        assert_eq!(scaled_stroke_width(1.0, 0.1), 0.75);
+    }
+
+    #[test]
     fn eye_offset_is_strictly_clamped() {
         let (x1, y1) = clamp_eye_offset(500.0, -500.0, 100.0);
         assert_eq!(x1, MAX_EYE_OFFSET_X);
@@ -720,7 +731,6 @@ mod tests {
         assert_eq!(st.reaction, OptiReaction::Poke);
         assert!(st.is_high_rate(OptiMood::Happy));
 
-        // Avance par pas bornés jusqu'à la fin de la réaction Poke (0.9 s)
         for _ in 0..25 {
             st.advance(0.05);
         }
@@ -728,7 +738,6 @@ mod tests {
         assert!(!st.is_high_rate(OptiMood::Happy));
         assert!(st.is_high_rate(OptiMood::Scanning));
 
-        // Parcourt un cycle complet de clignement et vérifie les bornes 0..=1
         let mut max_blink = 0.0f32;
         for _ in 0..100 {
             st.advance(0.05);
@@ -737,7 +746,6 @@ mod tests {
         }
         assert!(max_blink > 0.5, "Opti doit cligner naturellement");
 
-        // Désactivé : gel total
         st.enabled = false;
         st.trigger(OptiReaction::Celebrate);
         st.advance(0.05);

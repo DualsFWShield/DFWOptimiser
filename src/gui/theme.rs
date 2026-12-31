@@ -912,3 +912,41 @@ pub fn opti_preset_card(p: Palette, recommended: bool) -> container::Style {
         ..Default::default()
     }
 }
+
+pub fn chat_surface(p: Palette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(p.bg)),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn chat_bubble_user(p: Palette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(p.accent_soft)),
+        border: Border {
+            color: p.accent_border,
+            width: 1.0,
+            radius: Radius::new(12.0).bottom_right(4.0),
+        },
+        text_color: Some(p.text),
+        ..Default::default()
+    }
+}
+
+pub fn chat_bubble_opti(p: Palette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(p.surface_alt)),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: Radius::new(12.0).bottom_left(4.0),
+        },
+        text_color: Some(p.text),
+        ..Default::default()
+    }
+}

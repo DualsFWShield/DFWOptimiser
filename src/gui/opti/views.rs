@@ -1,12 +1,16 @@
-//! Composants UI `iced` pour **Opti** : carte Accueil, bandeau contextuel 6 onglets,
-//! widget sidebar/topbar, Centre d'aide **Hub Opti** (3 onglets) et tutoriel d'onboarding.
+//! Composants UI `iced` pour **Opti** :
+//! - Strictement **un seul Opti visible** à la fois (sidebar/topbar utilisent l'icône `sparkles` ;
+//!   les avatars d'arrière-plan sont masqués quand une modale Opti est ouverte).
+//! - Toujours en mode **Complet** (plus de mode compact ni bouton de réduction).
+//! - Onglet **Chat Opti** capable d'exécuter les actions demandées par l'utilisateur.
 
 use crate::auto_config::{self, AutoConfigurePlan, OptiPreset};
 use crate::gui::opti::advisor::{
-    OptiActionBtn, OptiContextBanner, OptiHealthReport, OptiHelpAnswer, OptiTabGuide,
+    OptiActionBtn, OptiContextBanner, OptiHealthReport, OptiTabGuide,
 };
 use crate::gui::opti::avatar::animated_avatar;
-use crate::gui::opti::{OptiAction, OptiAnimState, OptiHubTab, OptiMood, OptiSymptom};
+use crate::gui::opti::chat::{self, ChatSender, OptiChatMessage};
+use crate::gui::opti::{OptiAction, OptiAnimState, OptiHubTab, OptiMood};
 use crate::gui::theme::{self, Palette, Tone};
 use crate::gui::widgets::{self, IconHandles};
 use crate::i18n::{tr, Lang};
@@ -61,10 +65,26 @@ fn action_button<'a, M: Clone + 'a>(
     .into()
 }
 
+pub fn avatar_slot<'a, M: Clone + 'static>(
+    show_avatar: bool,
+    mood: OptiMood,
+    anim: OptiAnimState,
+    dark: bool,
+    size: f32,
+    on_press: Option<M>,
+) -> Element<'a, M> {
+    if show_avatar {
+        animated_avatar(mood, anim, dark, size, true, on_press)
+    } else {
+        Space::new().width(size).height(size).into()
+    }
+}
+
 pub struct OptiCardProps<M> {
     pub banner: OptiContextBanner,
     pub anim: OptiAnimState,
     pub dark: bool,
+    pub show_avatar: bool,
     pub health_score: u8,
     pub lang: Lang,
     pub inner_w: f32,
@@ -128,19 +148,20 @@ pub fn view_home_card<'a, M: Clone + 'static>(
         .any(|a| matches!(a.action, OptiAction::OpenHub(_)))
     {
         let hub_btn = OptiActionBtn::secondary(
-            tr(lang, "Hub Opti", "Opti Hub"),
-            OptiAction::OpenHub(OptiHubTab::Checkup),
+            tr(lang, "Chat Opti", "Chat Opti"),
+            OptiAction::OpenHub(OptiHubTab::Chat),
         );
         buttons = buttons.push(action_button(p, &hub_btn, &props.on_action, false));
     }
     let buttons = buttons.wrap();
 
-    let av = animated_avatar(
+    let av_size = if props.inner_w >= 760.0 { 60.0 } else { 54.0 };
+    let av = avatar_slot(
+        props.show_avatar,
         props.banner.mood,
         props.anim,
         props.dark,
-        if props.inner_w >= 760.0 { 58.0 } else { 52.0 },
-        true,
+        av_size,
         Some(props.on_poke),
     );
 
@@ -165,38 +186,43 @@ pub fn view_home_card<'a, M: Clone + 'static>(
         .into()
 }
 
-pub struct ContextStripProps<'a, M> {
+pub struct ContextStripProps<M> {
     pub banner: OptiContextBanner,
     pub guide: OptiTabGuide,
     pub guide_open: bool,
-    pub compact: bool,
+    pub show_avatar: bool,
     pub anim: OptiAnimState,
     pub dark: bool,
-    pub icons: &'a IconHandles,
     pub lang: Lang,
     pub inner_w: f32,
     pub on_poke: M,
     pub on_toggle_guide: M,
-    pub on_toggle_compact: M,
     pub on_action: fn(OptiAction) -> M,
 }
 
 pub fn view_context_strip<'a, M: Clone + 'static>(
     p: Palette,
-    props: ContextStripProps<'a, M>,
+    props: ContextStripProps<M>,
 ) -> Element<'a, M> {
     let lang = props.lang;
     let tone = mood_tone(props.banner.mood);
-
     let guide_open = props.guide_open;
+
+    // Bouton `?` parfaitement centré horizontalement et verticalement dans 28x28
     let help_btn = tooltip(
         button(
-            text("?")
-                .size(11.5)
-                .color(if guide_open { p.accent } else { p.text_dim }),
+            container(
+                text("?")
+                    .size(12.5)
+                    .color(if guide_open { p.accent } else { p.text_dim }),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
         )
-        .width(26)
-        .height(26)
+        .width(28)
+        .height(28)
         .padding(0)
         .on_press(props.on_toggle_guide)
         .style(move |t, s| {
@@ -221,110 +247,60 @@ pub fn view_context_strip<'a, M: Clone + 'static>(
     )
     .delay(Duration::from_millis(280));
 
-    let fold_icon = if props.compact {
-        &props.icons.chevron_down
-    } else {
-        &props.icons.chevron_up
-    };
-    let fold_btn = tooltip(
-        button(container(widgets::icon(fold_icon, 13.0, p.text_dim)).center(Length::Fill))
-            .width(26)
-            .height(26)
-            .padding(0)
-            .on_press(props.on_toggle_compact)
-            .style(theme::btn_ghost(p)),
-        container(
-            text(if props.compact {
-                tr(lang, "Déplier Opti", "Expand Opti")
-            } else {
-                tr(lang, "Réduire Opti", "Collapse Opti")
-            })
-            .size(11.0)
-            .color(p.text),
-        )
-        .padding([5, 9])
-        .style(move |_| theme::tooltip_box(p)),
-        tooltip::Position::Top,
-    )
-    .delay(Duration::from_millis(280));
-
-    let header_bar: Element<'a, M> = if props.compact {
-        let mut r = row![
-            animated_avatar(
-                props.banner.mood,
-                props.anim,
-                props.dark,
-                28.0,
-                true,
-                Some(props.on_poke),
-            ),
-            text(props.banner.title.clone())
-                .size(12.2)
-                .color(p.text)
-                .width(Length::Fill),
+    let body = column![
+        row![
+            text(props.banner.title.clone()).size(13.0).color(p.text),
+            widgets::pill_badge(p, props.banner.badge.clone(), tone, true),
         ]
         .spacing(8)
-        .align_y(Alignment::Center);
-        if let Some(first) = props.banner.actions.first() {
-            r = r.push(action_button(p, first, &props.on_action, true));
-        }
-        r = r.push(help_btn).push(fold_btn);
-        r.into()
-    } else {
-        let body = column![
-            row![
-                text(props.banner.title.clone()).size(12.8).color(p.text),
-                widgets::pill_badge(p, props.banner.badge.clone(), tone, true),
-            ]
-            .spacing(8)
+        .align_y(Alignment::Center)
+        .wrap(),
+        text(props.banner.message.clone())
+            .size(11.8)
+            .color(p.text_dim),
+    ]
+    .spacing(3)
+    .width(Length::Fill);
+
+    let mut act_row = row![].spacing(7).align_y(Alignment::Center);
+    for a in &props.banner.actions {
+        act_row = act_row.push(action_button(p, a, &props.on_action, false));
+    }
+    act_row = act_row.push(help_btn);
+
+    let av = avatar_slot(
+        props.show_avatar,
+        props.banner.mood,
+        props.anim,
+        props.dark,
+        54.0,
+        Some(props.on_poke),
+    );
+
+    let header_bar: Element<'a, M> = if props.inner_w >= 760.0 {
+        row![av, body, act_row.wrap()]
+            .spacing(12)
             .align_y(Alignment::Center)
-            .wrap(),
-            text(props.banner.message.clone())
-                .size(11.6)
-                .color(p.text_dim),
-        ]
-        .spacing(2)
-        .width(Length::Fill);
-
-        let mut act_row = row![].spacing(6).align_y(Alignment::Center);
-        for a in &props.banner.actions {
-            act_row = act_row.push(action_button(p, a, &props.on_action, true));
-        }
-        act_row = act_row.push(help_btn).push(fold_btn);
-
-        let av = animated_avatar(
-            props.banner.mood,
-            props.anim,
-            props.dark,
-            44.0,
-            true,
-            Some(props.on_poke),
-        );
-
-        if props.inner_w >= 760.0 {
-            row![av, body, act_row.wrap()]
-                .spacing(12)
-                .align_y(Alignment::Center)
-                .into()
-        } else {
-            column![
-                row![av, body].spacing(10).align_y(Alignment::Center),
-                act_row.wrap(),
-            ]
-            .spacing(8)
             .into()
-        }
+    } else {
+        column![
+            row![av, body].spacing(10).align_y(Alignment::Center),
+            act_row.wrap(),
+        ]
+        .spacing(8)
+        .into()
     };
 
     let mut stack_col = column![container(header_bar)
-        .padding(if props.compact { [6, 12] } else { [10, 14] })
+        .padding([10, 14])
         .width(Length::Fill)
         .style(move |_| theme::opti_strip(p, tone))]
     .spacing(6)
     .width(Length::Fill);
 
     if props.guide_open {
-        let mut bullets = column![text(props.guide.title.clone()).size(12.2).color(p.text)].spacing(4);
+        let mut bullets =
+            column![text(props.guide.title.clone()).size(12.2).color(p.text)].spacing(4);
         for (fr, en) in &props.guide.bullets {
             bullets = bullets.push(
                 text(format!("• {}", tr(lang, fr, en)))
@@ -343,12 +319,11 @@ pub fn view_context_strip<'a, M: Clone + 'static>(
     stack_col.into()
 }
 
+/// Raccourci sidebar sans second visage Opti (utilise l'icône `sparkles`).
 #[allow(clippy::too_many_arguments)]
 pub fn view_sidebar_widget<'a, M: Clone + 'static>(
     p: Palette,
-    mood: OptiMood,
-    anim: OptiAnimState,
-    dark: bool,
+    icons: &'a IconHandles,
     score: u8,
     urgent_count: usize,
     rail: bool,
@@ -356,20 +331,21 @@ pub fn view_sidebar_widget<'a, M: Clone + 'static>(
     on_open_hub: M,
 ) -> Element<'a, M> {
     let has_alert = urgent_count > 0;
+    let icon_fg = if has_alert { p.warning } else { p.accent };
     let tip = if lang == Lang::En {
         if has_alert {
-            format!("Opti Assistant — Health {score}/100 ({urgent_count} tip(s))")
+            format!("Opti Chat & Checkup — Health {score}/100 ({urgent_count} tip(s))")
         } else {
-            format!("Opti Assistant — Health {score}/100")
+            format!("Opti Chat & Checkup — Health {score}/100")
         }
     } else if has_alert {
-        format!("Assistant Opti — Santé {score}/100 ({urgent_count} conseil(s))")
+        format!("Chat & Bilan Opti — Santé {score}/100 ({urgent_count} conseil(s))")
     } else {
-        format!("Assistant Opti — Santé {score}/100")
+        format!("Chat & Bilan Opti — Santé {score}/100")
     };
 
     let content: Element<'a, M> = if rail {
-        container(animated_avatar(mood, anim, dark, 30.0, false, None))
+        container(widgets::icon(&icons.sparkles, 18.0, icon_fg))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Horizontal::Center)
@@ -377,9 +353,14 @@ pub fn view_sidebar_widget<'a, M: Clone + 'static>(
             .into()
     } else {
         let mut r = row![
-            animated_avatar(mood, anim, dark, 34.0, true, None),
+            container(widgets::icon(&icons.sparkles, 16.0, icon_fg))
+                .padding(6)
+                .style(move |_| theme::badge(
+                    p,
+                    if has_alert { Tone::Warning } else { Tone::Accent }
+                )),
             column![
-                text(tr(lang, "Assistant Opti", "Opti Assistant"))
+                text(tr(lang, "Chat Opti", "Opti Chat"))
                     .size(12.2)
                     .color(p.text),
                 text(if lang == Lang::En {
@@ -413,7 +394,7 @@ pub fn view_sidebar_widget<'a, M: Clone + 'static>(
             Length::Fill
         })
         .height(if rail {
-            Length::Fixed(42.0)
+            Length::Fixed(40.0)
         } else {
             Length::Shrink
         })
@@ -432,24 +413,25 @@ pub fn view_sidebar_widget<'a, M: Clone + 'static>(
     .into()
 }
 
+/// Raccourci topbar compact (< 660 px) sans second visage Opti.
 #[allow(clippy::too_many_arguments)]
 pub fn view_topbar_button<'a, M: Clone + 'static>(
     p: Palette,
-    mood: OptiMood,
-    anim: OptiAnimState,
-    dark: bool,
+    icons: &'a IconHandles,
     score: u8,
     urgent_count: usize,
     lang: Lang,
     on_open_hub: M,
 ) -> Element<'a, M> {
+    let has_alert = urgent_count > 0;
+    let icon_fg = if has_alert { p.warning } else { p.accent };
     let tip = if lang == Lang::En {
-        format!("Opti Help Center — Health {score}/100")
+        format!("Opti Chat — Health {score}/100")
     } else {
-        format!("Centre d'aide Opti — Santé {score}/100")
+        format!("Chat Opti — Santé {score}/100")
     };
     let btn = button(
-        container(animated_avatar(mood, anim, dark, 24.0, false, None))
+        container(widgets::icon(&icons.sparkles, 16.0, icon_fg))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Horizontal::Center)
@@ -459,7 +441,7 @@ pub fn view_topbar_button<'a, M: Clone + 'static>(
     .height(32)
     .padding(0)
     .on_press(on_open_hub)
-    .style(theme::opti_sidebar_btn(p, urgent_count > 0));
+    .style(theme::opti_sidebar_btn(p, has_alert));
 
     tooltip(
         btn,
@@ -478,16 +460,18 @@ pub struct HubModalProps<'a, M> {
     pub dark: bool,
     pub lang: Lang,
     pub tab: OptiHubTab,
+    pub chat_mood: Option<OptiMood>,
     pub health: OptiHealthReport,
-    pub query: &'a str,
-    pub selected_symptom: Option<OptiSymptom>,
-    pub answers: Vec<OptiHelpAnswer>,
+    pub chat_input: &'a str,
+    pub chat_messages: &'a [OptiChatMessage],
     pub plan: Option<&'a AutoConfigurePlan>,
     pub on_close: M,
     pub on_poke: M,
     pub on_tab: fn(OptiHubTab) -> M,
-    pub on_query: fn(String) -> M,
-    pub on_symptom: fn(Option<OptiSymptom>) -> M,
+    pub on_chat_input: fn(String) -> M,
+    pub on_chat_send: M,
+    pub on_chat_prompt: fn(String) -> M,
+    pub on_chat_clear: M,
     pub on_action: fn(OptiAction) -> M,
 }
 
@@ -497,7 +481,7 @@ pub fn view_hub_modal<'a, M: Clone + 'static>(
 ) -> Element<'a, M> {
     let lang = props.lang;
     let header_mood = match props.tab {
-        OptiHubTab::Ask => OptiMood::Thinking,
+        OptiHubTab::Chat => props.chat_mood.unwrap_or(OptiMood::Happy),
         OptiHubTab::Presets => OptiMood::Scanning,
         OptiHubTab::Checkup => props.health.mood,
     };
@@ -514,7 +498,7 @@ pub fn view_hub_modal<'a, M: Clone + 'static>(
             header_mood,
             props.anim,
             props.dark,
-            58.0,
+            60.0,
             true,
             Some(props.on_poke),
         ),
@@ -554,6 +538,18 @@ pub fn view_hub_modal<'a, M: Clone + 'static>(
     let tabs = container(
         row![
             button(
+                text(tr(lang, "Chat Opti", "Opti Chat"))
+                    .size(12.0)
+                    .color(if props.tab == OptiHubTab::Chat {
+                        p.text
+                    } else {
+                        p.text_dim
+                    }),
+            )
+            .padding([6, 12])
+            .on_press((props.on_tab)(OptiHubTab::Chat))
+            .style(theme::btn_seg(p, props.tab == OptiHubTab::Chat)),
+            button(
                 text(tr(lang, "Bilan Santé", "Health Checkup"))
                     .size(12.0)
                     .color(if props.tab == OptiHubTab::Checkup {
@@ -565,18 +561,6 @@ pub fn view_hub_modal<'a, M: Clone + 'static>(
             .padding([6, 12])
             .on_press((props.on_tab)(OptiHubTab::Checkup))
             .style(theme::btn_seg(p, props.tab == OptiHubTab::Checkup)),
-            button(
-                text(tr(lang, "Demander à Opti", "Ask Opti"))
-                    .size(12.0)
-                    .color(if props.tab == OptiHubTab::Ask {
-                        p.text
-                    } else {
-                        p.text_dim
-                    }),
-            )
-            .padding([6, 12])
-            .on_press((props.on_tab)(OptiHubTab::Ask))
-            .style(theme::btn_seg(p, props.tab == OptiHubTab::Ask)),
             button(
                 text(tr(lang, "Profils & Presets", "Profiles & Presets"))
                     .size(12.0)
@@ -596,6 +580,116 @@ pub fn view_hub_modal<'a, M: Clone + 'static>(
     .style(move |_| theme::segmented_wrap(p));
 
     let body: Element<'a, M> = match props.tab {
+        OptiHubTab::Chat => {
+            let mut msg_col = column![].spacing(8).width(Length::Fill).padding(12);
+            for msg in props.chat_messages {
+                match msg.sender {
+                    ChatSender::User => {
+                        let bubble = container(text(msg.text.clone()).size(12.2).color(p.text))
+                            .padding([8, 12])
+                            .max_width(520.0)
+                            .style(move |_| theme::chat_bubble_user(p));
+                        msg_col = msg_col.push(
+                            row![Space::new().width(Length::Fill), bubble].width(Length::Fill),
+                        );
+                    }
+                    ChatSender::Opti => {
+                        let mut inner = column![].spacing(5);
+                        if let Some(ref badge) = msg.executed_badge {
+                            inner = inner.push(widgets::pill_badge(
+                                p,
+                                format!("✓ {badge}"),
+                                Tone::Success,
+                                false,
+                            ));
+                        }
+                        inner = inner.push(text(msg.text.clone()).size(12.2).color(p.text));
+                        if !msg.actions.is_empty() {
+                            let mut btns = row![].spacing(6);
+                            for a in &msg.actions {
+                                btns = btns.push(action_button(p, a, &props.on_action, true));
+                            }
+                            inner = inner.push(btns.wrap());
+                        }
+                        let bubble = container(inner)
+                            .padding([9, 12])
+                            .max_width(560.0)
+                            .style(move |_| theme::chat_bubble_opti(p));
+                        msg_col = msg_col.push(
+                            row![bubble, Space::new().width(Length::Fill)].width(Length::Fill),
+                        );
+                    }
+                }
+            }
+
+            let feed = container(
+                scrollable(msg_col)
+                    .anchor_bottom()
+                    .height(Length::Fixed(300.0))
+                    .width(Length::Fill)
+                    .style(theme::scrollable_style(p)),
+            )
+            .width(Length::Fill)
+            .style(move |_| theme::chat_surface(p));
+
+            let mut col = column![feed].spacing(8).width(Length::Fill);
+
+            // Discrètes suggestions de démarrage quand la conversation est vide / à l'accueil
+            if props.chat_messages.len() <= 1 {
+                let mut starters = row![].spacing(6);
+                for prompt in chat::starter_prompts(lang) {
+                    starters = starters.push(
+                        button(text(prompt).size(11.0))
+                            .padding([4, 10])
+                            .on_press((props.on_chat_prompt)(prompt.to_string()))
+                            .style(theme::btn_secondary(p)),
+                    );
+                }
+                col = col.push(starters.wrap());
+            }
+
+            let can_send = !props.chat_input.trim().is_empty();
+            let input_row = row![
+                text_input(
+                    tr(
+                        lang,
+                        "Demande une action à Opti (ex. « nettoie ma RAM », « protège OBS »)…",
+                        "Ask Opti to do something (e.g. \"clean my RAM\", \"protect OBS\")…",
+                    ),
+                    props.chat_input,
+                )
+                .on_input(props.on_chat_input)
+                .on_submit(props.on_chat_send.clone())
+                .padding([8, 12])
+                .size(12.4)
+                .width(Length::Fill)
+                .style(theme::text_input_style(p)),
+                button(
+                    text(tr(lang, "Envoyer", "Send"))
+                        .size(12.2)
+                        .color(p.on_accent),
+                )
+                .padding([8, 14])
+                .on_press_maybe(can_send.then_some(props.on_chat_send))
+                .style(theme::btn_semantic_solid(p.accent, p.on_accent, 8.0)),
+                button(
+                    container(widgets::icon(&props.icons.trash, 14.0, p.text_dim))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center),
+                )
+                .width(34)
+                .height(34)
+                .padding(0)
+                .on_press(props.on_chat_clear)
+                .style(theme::btn_ghost(p)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            col.push(input_row).into()
+        }
         OptiHubTab::Checkup => {
             let bundle_bar = container(
                 row![
@@ -671,73 +765,7 @@ pub fn view_hub_modal<'a, M: Clone + 'static>(
             column![
                 bundle_bar,
                 scrollable(list)
-                    .height(Length::Fixed(310.0))
-                    .width(Length::Fill)
-                    .style(theme::scrollable_style(p)),
-            ]
-            .spacing(10)
-            .into()
-        }
-        OptiHubTab::Ask => {
-            let input = text_input(
-                tr(
-                    lang,
-                    "Ex. ping, saccades, RAM, Discord, disque, anti-cheat…",
-                    "e.g. ping, stutters, RAM, Discord, disk, anti-cheat…",
-                ),
-                props.query,
-            )
-            .on_input(props.on_query)
-            .padding([8, 12])
-            .size(12.5)
-            .style(theme::text_input_style(p));
-
-            let mut chips = row![].spacing(6);
-            for sym in OptiSymptom::ALL {
-                let active = props.selected_symptom == Some(*sym);
-                let next = if active { None } else { Some(*sym) };
-                chips = chips.push(
-                    button(text(crate::gui::opti::symptom_label(*sym, lang)).size(11.0))
-                        .padding([4, 9])
-                        .on_press((props.on_symptom)(next))
-                        .style(theme::btn_pill(p, active)),
-                );
-            }
-
-            let mut ans_col = column![].spacing(8).width(Length::Fill);
-            for ans in &props.answers {
-                let mut inner = column![
-                    text(ans.title.clone()).size(13.0).color(p.text),
-                    text(ans.body.clone()).size(11.6).color(p.text_dim),
-                ]
-                .spacing(4);
-                if let Some(ref note) = ans.live_note {
-                    inner = inner.push(
-                        container(text(note.clone()).size(11.2).color(p.accent))
-                            .padding([4, 8])
-                            .style(move |_| theme::alert(p, Tone::Accent)),
-                    );
-                }
-                if !ans.actions.is_empty() {
-                    let mut act_row = row![].spacing(6);
-                    for a in &ans.actions {
-                        act_row = act_row.push(action_button(p, a, &props.on_action, true));
-                    }
-                    inner = inner.push(act_row.wrap());
-                }
-                ans_col = ans_col.push(
-                    container(inner)
-                        .padding([10, 12])
-                        .width(Length::Fill)
-                        .style(move |_| theme::list_row(p, false, false)),
-                );
-            }
-
-            column![
-                input,
-                chips.wrap(),
-                scrollable(ans_col)
-                    .height(Length::Fixed(275.0))
+                    .height(Length::Fixed(300.0))
                     .width(Length::Fill)
                     .style(theme::scrollable_style(p)),
             ]
@@ -986,8 +1014,8 @@ pub fn view_onboarding_modal<'a, M: Clone + 'static>(
             tr(lang, "Visite rapide des 6 onglets", "Quick tour of the 6 tabs"),
             tr(
                 lang,
-                "Je reste à tes côtés dans chaque onglet avec des conseils et actions en 1 clic.",
-                "I stay by your side in every tab with live tips and 1-click actions.",
+                "Je reste à tes côtés dans chaque onglet et dans le Chat Opti pour agir sur demande.",
+                "I stay by your side in every tab and in Opti Chat to act on your requests.",
             ),
         ),
         2 => (
@@ -1014,8 +1042,8 @@ pub fn view_onboarding_modal<'a, M: Clone + 'static>(
             tr(lang, "Tu es prêt à jouer !", "You're ready to play!"),
             tr(
                 lang,
-                "Ta config est prête. Je reste disponible dans la barre latérale et sur chaque onglet.",
-                "Your setup is ready. I'll stay right in your sidebar and on every tab.",
+                "Ta config est prête. Je reste disponible dans chaque onglet et via le Chat Opti.",
+                "Your setup is ready. I'll stay right in every tab and via Opti Chat.",
             ),
         ),
     };
@@ -1025,7 +1053,7 @@ pub fn view_onboarding_modal<'a, M: Clone + 'static>(
             mood,
             props.anim,
             props.dark,
-            58.0,
+            60.0,
             true,
             Some(props.on_poke),
         ),
@@ -1299,7 +1327,6 @@ pub fn view_onboarding_modal<'a, M: Clone + 'static>(
                 .width(Length::Fill)
                 .style(move |_| theme::alert(p, Tone::Accent));
 
-                // Sélecteur rapide de preset pour pré-cocher la liste
                 let preset_bar = row![
                     text(tr(lang, "Présélection rapide :", "Quick preset:"))
                         .size(11.2)
@@ -1579,12 +1606,12 @@ pub fn view_onboarding_modal<'a, M: Clone + 'static>(
             ),
             info_card(
                 p,
-                &props.icons.gamepad,
-                tr(lang, "3. Raccourcis & Centre d'aide Opti", "3. Shortcuts & Opti Help Center"),
+                &props.icons.sparkles,
+                tr(lang, "3. Raccourcis & Chat Opti", "3. Shortcuts & Opti Chat"),
                 tr(
                     lang,
-                    "Utilise Ctrl+Shift+M pour vider la RAM en jeu, et clique sur le widget Opti en bas à gauche pour le bilan santé, les profils et le diagnostic par symptôme.",
-                    "Press Ctrl+Shift+M to purge RAM anytime, and click the Opti widget in the bottom-left sidebar for health checks, presets, and symptom Q&A.",
+                    "Utilise Ctrl+Shift+M pour vider la RAM en jeu, et ouvre le Chat Opti dans la barre latérale pour me donner des ordres directs.",
+                    "Press Ctrl+Shift+M to purge RAM anytime, and open Opti Chat in the sidebar to ask me to perform actions directly.",
                 ),
                 Tone::Protect,
             ),
@@ -1677,8 +1704,8 @@ pub fn view_onboarding_modal<'a, M: Clone + 'static>(
 
             let hint = text(tr(
                 lang,
-                "Opti reste dans chaque onglet et dans la barre latérale. Ce tutoriel peut être relancé à tout moment depuis Paramètres.",
-                "Opti stays in every tab and in the sidebar. You can relaunch this tutorial anytime from Settings.",
+                "Opti reste dans chaque onglet et via le Chat Opti. Ce tutoriel peut être relancé à tout moment depuis Paramètres.",
+                "Opti stays in every tab and via Opti Chat. You can relaunch this tutorial anytime from Settings.",
             ))
             .size(11.6)
             .color(p.text_dim);

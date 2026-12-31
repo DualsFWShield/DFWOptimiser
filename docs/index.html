@@ -432,21 +432,20 @@
 
         <div class="card opti-ask-card reveal">
           <div class="opti-ask-head">
-            <h3 class="card-title" data-i18n="opti.askTitle">Opti vous guide dans les 6 onglets</h3>
-            <p class="card-desc" data-i18n="opti.askDesc">Cliquez sur un symptôme fréquent pour voir comment le Centre d’aide Opti diagnostique et corrige en 1 clic.</p>
+            <h3 class="card-title" data-i18n="opti.chatTitle">Chat Opti — donnez-lui des ordres directs</h3>
+            <p class="card-desc" data-i18n="opti.chatDesc">Testez en direct : demandez « active le mode jeu », « profil compétitif », « profil doux » ou « j’ai des lags ».</p>
           </div>
-          <div class="opti-symptom-row" role="group" aria-label="Symptômes fréquents" data-i18n-aria="opti.askAria">
-            <button type="button" class="btn-pill opti-symptom-btn is-active" data-opti-symptom="stutters" aria-pressed="true" data-i18n="opti.symStutters">Micro-saccades</button>
-            <button type="button" class="btn-pill opti-symptom-btn" data-opti-symptom="ping" aria-pressed="false" data-i18n="opti.symPing">Ping instable</button>
-            <button type="button" class="btn-pill opti-symptom-btn" data-opti-symptom="ram" aria-pressed="false" data-i18n="opti.symRam">RAM saturée</button>
-            <button type="button" class="btn-pill opti-symptom-btn" data-opti-symptom="companions" aria-pressed="false" data-i18n="opti.symCompanions">Discord protégé</button>
-            <button type="button" class="btn-pill opti-symptom-btn" data-opti-symptom="disk" aria-pressed="false" data-i18n="opti.symDisk">Disque sans risque</button>
-            <button type="button" class="btn-pill opti-symptom-btn" data-opti-symptom="tray" aria-pressed="false" data-i18n="opti.symTray">Veille 2,7 Mo</button>
+          <div class="opti-chat-feed" id="opti-chat-feed" role="log" aria-live="polite" aria-label="Conversation avec Opti" data-i18n-aria="opti.chatAria"></div>
+          <div class="opti-symptom-row" id="opti-chat-starters" role="group" aria-label="Exemples de commandes" data-i18n-aria="opti.chatStartersAria">
+            <button type="button" class="btn-pill opti-starter-btn" data-chat-prompt="active le mode jeu" data-i18n="opti.promptGameMode">Active le mode jeu</button>
+            <button type="button" class="btn-pill opti-starter-btn" data-chat-prompt="profil compétitif" data-i18n="opti.promptComp">Profil compétitif</button>
+            <button type="button" class="btn-pill opti-starter-btn" data-chat-prompt="j’ai des micro-saccades" data-i18n="opti.promptStutters">J’ai des saccades</button>
+            <button type="button" class="btn-pill opti-starter-btn" data-chat-prompt="protège Discord" data-i18n="opti.promptDiscord">Protège Discord</button>
           </div>
-          <div class="opti-ask-answer" id="opti-ask-answer">
-            <span class="opti-ask-tab" id="opti-ask-tab">Nettoyage · RAM &amp; Système</span>
-            <p class="opti-ask-text" id="opti-ask-text"></p>
-          </div>
+          <form class="opti-chat-form" id="opti-chat-form" autocomplete="off">
+            <input type="text" class="opti-chat-input" id="opti-chat-input" placeholder="Ex. « active le mode jeu », « profil doux », « ping »…" aria-label="Message pour Opti" data-i18n-placeholder="opti.chatPlaceholder" />
+            <button type="submit" class="btn btn--primary btn--sm" data-i18n="opti.chatSend">Envoyer</button>
+          </form>
         </div>
       </div>
     </section>
