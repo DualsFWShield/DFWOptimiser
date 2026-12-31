@@ -836,3 +836,79 @@ pub fn opti_card(p: Palette, game_active: bool) -> container::Style {
         ..Default::default()
     }
 }
+
+pub fn opti_strip(p: Palette, tone: Tone) -> container::Style {
+    let (bg, border, _) = tone.colors(p);
+    container::Style {
+        background: Some(Background::Color(if tone == Tone::Neutral {
+            p.surface_alt
+        } else {
+            bg
+        })),
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 13.0.into(),
+        },
+        text_color: Some(p.text),
+        ..Default::default()
+    }
+}
+
+pub fn opti_guide_box(p: Palette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(p.surface)),
+        border: Border {
+            color: p.accent_border,
+            width: 1.0,
+            radius: 11.0.into(),
+        },
+        text_color: Some(p.text),
+        ..Default::default()
+    }
+}
+
+pub fn opti_sidebar_btn(
+    p: Palette,
+    has_alert: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_t, status| {
+        let base_bg = if has_alert {
+            p.warning_soft
+        } else {
+            p.accent_soft
+        };
+        let border = if has_alert {
+            p.warning_border
+        } else {
+            p.accent_border
+        };
+        let bg = match status {
+            button::Status::Hovered => p.surface_hover,
+            button::Status::Pressed => p.surface,
+            _ => base_bg,
+        };
+        base_btn(Some(bg), p.text, border, 10.0)
+    }
+}
+
+pub fn opti_preset_card(p: Palette, recommended: bool) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(if recommended {
+            p.accent_soft
+        } else {
+            p.surface_alt
+        })),
+        border: Border {
+            color: if recommended {
+                p.accent_border
+            } else {
+                p.border
+            },
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        text_color: Some(p.text),
+        ..Default::default()
+    }
+}

@@ -1,3 +1,5 @@
+import { OptiLiveCanvas } from './opti-canvas.js';
+
 const SITE_DATA_URL = './data/site-data.json';
 const TIMELINE_INTERVAL_MS = 4500;
 const OPTI_INTERVAL_MS = 3800;
@@ -85,7 +87,7 @@ const BUILTIN_SESSIONS = [
   }
 ];
 
-const OPTI_MOOD_ORDER = ['happy', 'scanning', 'gaming', 'proud'];
+const OPTI_MOOD_ORDER = ['happy', 'scanning', 'gaming', 'proud', 'alert', 'thinking', 'sleepy'];
 
 const OPTI_MOODS = {
   happy: {
@@ -107,6 +109,79 @@ const OPTI_MOODS = {
     asset: './assets/opti-proud.svg',
     fr: '41,1 Go de RAM libérés et 10,13 Go nettoyés sur la machine de test, avec restauration automatique après chaque partie.',
     en: '41.1 GB RAM freed and 10.13 GB disk cleaned on the test PC, with automatic restore after every session.'
+  },
+  alert: {
+    asset: './assets/opti-happy.svg',
+    fr: 'Attention : RAM > 80 % ou droits Admin manquants détectés ! Je te propose une action directe en 1 clic dans le bandeau.',
+    en: 'Heads up: RAM > 80% or missing Admin rights detected! I surface a direct 1-click fix right in the tab banner.'
+  },
+  thinking: {
+    asset: './assets/opti-scanning.svg',
+    fr: 'Dis-moi ton symptôme (ping, saccades, RAM, Discord…) : je croise ta config réelle en local pour te guider.',
+    en: 'Tell me your symptom (ping, stutters, RAM, Discord…): I inspect your live setup locally to guide you.'
+  },
+  sleepy: {
+    asset: './assets/opti-happy.svg',
+    fr: 'Surveillance en pause ou fenêtre fermée : mes animations passent à 0 Hz et l’app consomme 0 % CPU en veille.',
+    en: 'Monitoring paused or window closed: my animations drop to 0 Hz and the app idles at 0% CPU.'
+  }
+};
+
+const OPTI_POKE_QUIPS = [
+  { fr: 'Hé ! Prêt à booster tes FPS ✨', en: 'Hey! Ready to boost your FPS ✨' },
+  { fr: 'Discord et Spotify sont en sécurité, promis !', en: 'Discord and Spotify are safe, I promise!' },
+  { fr: 'Je passe à 0 Hz quand la fenêtre est fermée.', en: 'I drop to 0 Hz whenever the window closes.' },
+  { fr: 'Psst : Ctrl+Shift+M libère la RAM même en plein jeu !', en: 'Psst: Ctrl+Shift+M frees RAM even mid-match!' }
+];
+
+const OPTI_PRESET_APPS = {
+  soft: ['widgets-win11', 'onedrive-updaters'],
+  balanced: ['wallpaper-engine', 'browsers', 'ide-webview2'],
+  competitive: ['wallpaper-engine', 'browsers', 'ide-webview2', 'widgets-win11', 'onedrive-updaters']
+};
+
+const OPTI_SYMPTOMS = {
+  stutters: {
+    mood: 'alert',
+    tabFr: 'Nettoyage · RAM & Diagnostic Gamer',
+    tabEn: 'Cleaning · RAM & Gaming Diagnostics',
+    fr: 'Opti vérifie en direct la pression RAM, active l’anti-saccades auto (< 20 % libre) et propose le premier correctif Windows sûr en 1 clic.',
+    en: 'Opti checks live RAM pressure, enables auto anti-stutter (< 20% free), and offers the top safe Windows fix in 1 click.'
+  },
+  ping: {
+    mood: 'scanning',
+    tabFr: 'Système · Réseau & Ping',
+    tabEn: 'System · Network & Ping',
+    fr: 'Opti compare Ethernet et Wi-Fi, repère la perte de paquets et recommande le DNS mesuré le plus rapide — le tout sauvegardé et réversible.',
+    en: 'Opti compares Ethernet vs Wi-Fi, spots packet loss, and recommends the fastest measured DNS — backed up and fully reversible.'
+  },
+  ram: {
+    mood: 'alert',
+    tabFr: 'Nettoyage · Mémoire RAM',
+    tabEn: 'Cleaning · RAM Memory',
+    fr: 'Purge immédiate en 1 clic (ou Ctrl+Shift+M en plein écran) et prévisualisation des gains des applis armées en arrière-plan.',
+    en: '1-click instant purge (or Ctrl+Shift+M fullscreen) plus live memory savings preview from armed background apps.'
+  },
+  companions: {
+    mood: 'proud',
+    tabFr: 'Applications · Whitelist & Mes Jeux',
+    tabEn: 'Apps · Whitelist & My Games',
+    fr: 'Discord, Spotify, Blitz.gg, Overwolf, Valorant Tracker et Medal.tv sont protégés par une double garde backend — impossible de les armer par erreur.',
+    en: 'Discord, Spotify, Blitz.gg, Overwolf, Valorant Tracker and Medal.tv are shielded by a backend double guard — never closed by mistake.'
+  },
+  disk: {
+    mood: 'happy',
+    tabFr: 'Nettoyage · Disque',
+    tabEn: 'Cleaning · Disk',
+    fr: 'Opti vous alerte si un preset avancé est actif et protège par défaut vos mots de passe, cookies, Corbeille et caches de shaders GPU.',
+    en: 'Opti alerts you if an advanced preset is active and keeps passwords, cookies, Recycle Bin and GPU shader caches safe by default.'
+  },
+  tray: {
+    mood: 'sleepy',
+    tabFr: 'Paramètres · Opti & Veille',
+    tabEn: 'Settings · Opti & Tray',
+    fr: 'À la fermeture (×), la fenêtre et le rendu graphique sont détruits : animations à 0 Hz, 2,7 Mo de RAM et 0 Mo VRAM pendant vos parties.',
+    en: 'When closed (×), window and graphics surface are destroyed: 0 Hz animations, 2.7 MB RAM and 0 MB VRAM while gaming.'
   }
 };
 
@@ -162,6 +237,11 @@ const state = {
   gameModeActive: false,
   ramMode: 'minimized',
   optiMood: 'happy',
+  optiPreset: 'balanced',
+  optiSymptom: 'stutters',
+  pokeIndex: 0,
+  optiMainCanvas: null,
+  optiMiniCanvas: null,
   activeStepIndex: 0,
   activeSessionIndex: 0,
   compareFilter: 'all',
@@ -355,9 +435,12 @@ const renderGameMode = (lang) => {
     pingVal.textContent = `${formatDecimal(4.2, lang)} ms`;
   }
   if (miniOpti) {
-    miniOpti.setAttribute('src', active ? './assets/opti-gaming.svg' : './assets/opti-happy.svg');
+    if (state.optiMiniCanvas) {
+      state.optiMiniCanvas.setMood(active ? 'gaming' : 'happy');
+      if (active) state.optiMiniCanvas.triggerReaction('celebrate');
+    }
     miniOpti.setAttribute(
-      'alt',
+      'aria-label',
       active
         ? (lang === 'en' ? 'Opti in Game Mode' : 'Opti en mode jeu')
         : (lang === 'en' ? 'Opti in standby' : 'Opti en veille')
@@ -421,16 +504,100 @@ const renderOptiMood = (lang, animate = false) => {
     }
   });
 
-  const avatar = document.getElementById('opti-avatar-img');
-  if (avatar) {
-    avatar.setAttribute('src', moodConfig.asset);
-    if (animate) retriggerClass(avatar, 'is-popping', 420);
+  if (state.optiMainCanvas) {
+    state.optiMainCanvas.setMood(state.optiMood);
+    if (animate) state.optiMainCanvas.triggerReaction(state.optiMood === 'proud' ? 'celebrate' : 'nudge');
   }
 
   const speech = document.getElementById('opti-speech-text');
   if (speech) {
     speech.textContent = lang === 'en' ? moodConfig.en : moodConfig.fr;
     if (animate) retriggerClass(speech, 'is-switching', 360);
+  }
+};
+
+const renderOptiSymptom = (lang) => {
+  const entry = OPTI_SYMPTOMS[state.optiSymptom] || OPTI_SYMPTOMS.stutters;
+  document.querySelectorAll('[data-opti-symptom]').forEach((btn) => {
+    const active = btn.getAttribute('data-opti-symptom') === state.optiSymptom;
+    btn.setAttribute('aria-pressed', String(active));
+    btn.classList.toggle('is-active', active);
+  });
+  const tabEl = document.getElementById('opti-ask-tab');
+  const textEl = document.getElementById('opti-ask-text');
+  if (tabEl) tabEl.textContent = lang === 'en' ? entry.tabEn : entry.tabFr;
+  if (textEl) textEl.textContent = lang === 'en' ? entry.en : entry.fr;
+};
+
+const bindOptiPresetsAndAsk = () => {
+  document.querySelectorAll('[data-opti-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const preset = btn.getAttribute('data-opti-preset');
+      if (!preset || !Object.hasOwn(OPTI_PRESET_APPS, preset)) return;
+      state.optiPreset = preset;
+      document.querySelectorAll('[data-opti-preset]').forEach((b) => {
+        const active = b.getAttribute('data-opti-preset') === preset;
+        b.setAttribute('aria-pressed', String(active));
+        b.classList.toggle('is-active', active);
+      });
+      const wanted = new Set(OPTI_PRESET_APPS[preset]);
+      state.selectedAppIds = new Set(
+        state.simApps.filter((a) => wanted.has(a.id)).map((a) => a.id)
+      );
+      renderOptiSimChips(state.getLang());
+      renderOptiSimTotals(state.getLang(), true);
+      if (state.optiMainCanvas) {
+        state.optiMainCanvas.triggerReaction('celebrate');
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-opti-symptom]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sym = btn.getAttribute('data-opti-symptom');
+      if (!sym || !Object.hasOwn(OPTI_SYMPTOMS, sym)) return;
+      state.optiSymptom = sym;
+      renderOptiSymptom(state.getLang());
+      const entry = OPTI_SYMPTOMS[sym];
+      state.optiMood = entry.mood;
+      renderOptiMood(state.getLang(), true);
+    });
+  });
+};
+
+const initOptiCanvases = () => {
+  const mainEl = document.getElementById('opti-avatar-canvas');
+  const stageEl = document.getElementById('opti') || mainEl;
+  if (mainEl) {
+    state.optiMainCanvas = new OptiLiveCanvas(mainEl, {
+      size: 140,
+      mood: state.optiMood,
+      interactiveEyes: true,
+      trackContainer: stageEl,
+      onPoke: () => {
+        const quip = OPTI_POKE_QUIPS[state.pokeIndex % OPTI_POKE_QUIPS.length];
+        state.pokeIndex += 1;
+        const speech = document.getElementById('opti-speech-text');
+        if (speech) {
+          speech.textContent = state.getLang() === 'en' ? quip.en : quip.fr;
+          retriggerClass(speech, 'is-switching', 320);
+        }
+      }
+    });
+  }
+
+  const miniEl = document.getElementById('demo-opti-mini');
+  const heroEl = document.querySelector('.hero-visual') || miniEl;
+  if (miniEl) {
+    state.optiMiniCanvas = new OptiLiveCanvas(miniEl, {
+      size: 38,
+      mood: state.gameModeActive ? 'gaming' : 'happy',
+      interactiveEyes: true,
+      trackContainer: heroEl,
+      onPoke: () => {
+        state.optiMiniCanvas?.triggerReaction('celebrate');
+      }
+    });
   }
 };
 
@@ -1089,6 +1256,7 @@ export const refreshDemoLocalization = (lang) => {
   renderRamMode(currentLang);
   renderOptiMood(currentLang, false);
   renderOptiSimChips(currentLang);
+  renderOptiSymptom(currentLang);
   renderTimelineStep(currentLang, false);
   renderReplaceSummary(currentLang);
   renderCompareFilter();
@@ -1102,7 +1270,9 @@ export const initDemos = async (getLang = () => 'fr') => {
 
   bindGameMode();
   bindRamToggle();
+  initOptiCanvases();
   bindOptiMoods();
+  bindOptiPresetsAndAsk();
   bindTimeline();
   bindWhyDfw();
   bindBenchmarkTabs();
@@ -1116,6 +1286,7 @@ export const initDemos = async (getLang = () => 'fr') => {
   renderRamMode(lang);
   renderOptiMood(lang, false);
   renderOptiSimChips(lang);
+  renderOptiSymptom(lang);
   renderTimelineStep(lang, false);
   renderReplaceSummary(lang);
   renderCompareFilter();

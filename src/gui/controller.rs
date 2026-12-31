@@ -71,6 +71,9 @@ pub enum WorkerCommand {
     SetOnboardingCompleted(bool),
     PreviewAutoConfigure,
     ApplyAutoConfigure(crate::auto_config::AutoConfigureRequest),
+    ApplyOptiPreset(crate::auto_config::OptiPreset),
+    ArmRecommendedServices,
+    ProtectCompanionsForGame(String),
     ToggleStartWithWindows,
     ToggleMinimizeToTrayOnGameMode,
     CheckForUpdates {
@@ -3686,6 +3689,287 @@ fn worker_loop(
                                     format!("Sauvegarde impossible : {err}"),
                                 );
                             });
+                        }
+                    }
+                }
+                WorkerCommand::ApplyOptiPreset(preset) => {
+                    let apps = analyzer.sample(&active_config);
+                    let svcs = optimizer::enumerate_windows_services();
+                    let plan = crate::auto_config::build_plan(&active_config, &apps, &svcs);
+                    let req = crate::auto_config::request_for_preset(preset, &plan);
+                    let summary = crate::auto_config::apply_plan(&mut active_config, &req);
+                    if preset == crate::auto_config::OptiPreset::Competitive {
+                        active_config.network.optimize_on_game_start = true;
+                        active_config.minimize_to_tray_on_game_mode = true;
+                    }
+                    match active_config.save_to_path(&opts.config_path) {
+                        Ok(()) => {
+                            let warnings = active_config
+                                .validate()
+                                .map(|r| warnings_from_report(&r))
+                                .unwrap_or_default();
+                            let refreshed_apps = analyzer.sample(&active_config);
+                            let refreshed_plan =
+                                crate::auto_config::build_plan(&active_config, &refreshed_apps, &svcs);
+                            let svcs_arc = Arc::new(svcs);
+                            last_services_tick = Instant::now();
+                            let is_en = active_config.language == Lang::En;
+                            let preset_name = match preset {
+                                crate::auto_config::OptiPreset::Soft => {
+                                    if is_en { "Soft" } else { "Doux" }
+                                }
+                                crate::auto_config::OptiPreset::Balanced => {
+                                    if is_en { "Balanced" } else { "Équilibré" }
+                                }
+                                crate::auto_config::OptiPreset::Competitive => {
+                                    if is_en { "Competitive" } else { "Compétitif" }
+                                }
+                            };
+                            let title = tr(
+                                active_config.language,
+                                "Opti — Profil appliqué",
+                                "Opti — Profile applied",
+                            )
+                            .to_string();
+                            let msg = if is_en {
+                                format!(
+                                    "{preset_name}: {} added, {} re-enabled, {} service(s) armed, companions preserved.",
+                                    summary.apps_added,
+                                    summary.apps_reenabled,
+                                    summary.services_enabled,
+                                )
+                            } else {
+                                format!(
+                                    "{preset_name} : {} ajoutée(s), {} réactivée(s), {} service(s) armé(s), compagnons protégés.",
+                                    summary.apps_added,
+                                    summary.apps_reenabled,
+                                    summary.services_enabled,
+                                )
+                            };
+                            update_and_notify(&shared, notify.as_ref(), |s| {
+                                s.config = Arc::new(active_config.clone());
+                                s.config_rev = s.config_rev.wrapping_add(1);
+                                s.blocked_warnings = Arc::new(warnings);
+                                s.analyzed_apps = Arc::new(refreshed_apps);
+                                s.apps_rev = s.apps_rev.wrapping_add(1);
+                                s.live_services = svcs_arc;
+                                s.services_rev = s.services_rev.wrapping_add(1);
+                                s.auto_config_plan = Some(Arc::new(refreshed_plan));
+                                s.last_auto_config_summary = Some(summary);
+                                s.push_log(format!("[OPTI] {msg}"));
+                                notify_user(s, NoticeTone::Success, title, msg);
+                            });
+                        }
+                        Err(err) => {
+                            update_and_notify(&shared, notify.as_ref(), |s| {
+                                s.push_log(format!("[ERREUR] Sauvegarde profil Opti : {err}"));
+                                notify_user(
+                                    s,
+                                    NoticeTone::Error,
+                                    "Opti — Erreur",
+                                    format!("Sauvegarde impossible : {err}"),
+                                );
+                            });
+                        }
+                    }
+                }
+                WorkerCommand::ArmRecommendedServices => {
+                    let svcs = optimizer::enumerate_windows_services();
+                    let plan = crate::auto_config::build_plan(&active_config, &[], &svcs);
+                    let mut armed_count = 0usize;
+                    for svc in &plan.services {
+                        if !svc.recommended || safety::is_service_denied(&svc.name) {
+                            continue;
+                        }
+                        let norm = safety::normalize_service_name(&svc.name);
+                        if let Some(existing) = active_config
+                            .stop_services
+                            .iter_mut()
+                            .find(|s| safety::normalize_service_name(&s.name) == norm)
+                        {
+                            if !existing.enabled {
+                                existing.enabled = true;
+                                armed_count += 1;
+                            }
+                        } else {
+                            active_config.stop_services.push(config::ServiceRule {
+                                name: svc.name.clone(),
+                                enabled: true,
+                                note: format!("Auto-config (Opti) : {}", svc.reason_fr),
+                            });
+                            armed_count += 1;
+                        }
+                    }
+                    match active_config.save_to_path(&opts.config_path) {
+                        Ok(()) => {
+                            let svcs_arc = Arc::new(svcs);
+                            last_services_tick = Instant::now();
+                            let is_en = active_config.language == Lang::En;
+                            let title = tr(
+                                active_config.language,
+                                "Opti — Services sûrs armés",
+                                "Opti — Safe services armed",
+                            )
+                            .to_string();
+                            let msg = if is_en {
+                                if armed_count == 0 {
+                                    "All recommended safe Windows services are already armed."
+                                        .to_string()
+                                } else {
+                                    format!("{armed_count} safe Windows service(s) armed for gaming.")
+                                }
+                            } else if armed_count == 0 {
+                                "Tous les services Windows sûrs recommandés sont déjà armés."
+                                    .to_string()
+                            } else {
+                                format!("{armed_count} service(s) Windows sûr(s) armé(s) pour le jeu.")
+                            };
+                            update_and_notify(&shared, notify.as_ref(), |s| {
+                                s.config = Arc::new(active_config.clone());
+                                s.config_rev = s.config_rev.wrapping_add(1);
+                                s.live_services = svcs_arc;
+                                s.services_rev = s.services_rev.wrapping_add(1);
+                                s.push_log(format!("[OPTI] {msg}"));
+                                notify_user(s, NoticeTone::Success, title, msg);
+                            });
+                        }
+                        Err(err) => {
+                            update_and_notify(&shared, notify.as_ref(), |s| {
+                                s.push_log(format!("[ERREUR] Sauvegarde services Opti : {err}"));
+                                notify_user(
+                                    s,
+                                    NoticeTone::Error,
+                                    "Opti — Erreur",
+                                    format!("Sauvegarde impossible : {err}"),
+                                );
+                            });
+                        }
+                    }
+                }
+                WorkerCommand::ProtectCompanionsForGame(game) => {
+                    let game_trimmed = game.trim().to_string();
+                    if game_trimmed.is_empty() || detect::is_game_launcher_or_non_game(&game_trimmed)
+                    {
+                        let title = tr(
+                            active_config.language,
+                            "Opti — Compagnons protégés",
+                            "Opti — Companions protected",
+                        )
+                        .to_string();
+                        update_and_notify(&shared, notify.as_ref(), |s| {
+                            notify_user(
+                                s,
+                                NoticeTone::Warning,
+                                title,
+                                tr(
+                                    active_config.language,
+                                    "Sélectionne d'abord un jeu valide.",
+                                    "Please select a valid game first.",
+                                ),
+                            );
+                        });
+                    } else {
+                        let apps = analyzer.sample(&active_config);
+                        let mut candidates: Vec<String> = Vec::new();
+                        let mut seen = std::collections::HashSet::new();
+                        for app in &apps {
+                            if safety::is_in_game_companion_app(&app.name) {
+                                let norm = safety::normalize_process_name(&app.name);
+                                if seen.insert(norm) {
+                                    candidates.push(app.name.clone());
+                                }
+                            }
+                        }
+                        if candidates.is_empty() {
+                            for fallback in [
+                                "Discord.exe",
+                                "Spotify.exe",
+                                "Blitz.exe",
+                                "Overwolf.exe",
+                                "Valorant Tracker.exe",
+                            ] {
+                                candidates.push(fallback.to_string());
+                            }
+                        }
+                        let game_norm = safety::normalize_process_name(&game_trimmed);
+                        let entry = match active_config
+                            .game_whitelists
+                            .iter_mut()
+                            .find(|e| safety::normalize_process_name(&e.game) == game_norm)
+                        {
+                            Some(e) => e,
+                            None => {
+                                active_config.game_whitelists.push(config::GameWhitelist {
+                                    game: game_trimmed.clone(),
+                                    processes: Vec::new(),
+                                });
+                                active_config.game_whitelists.last_mut().unwrap()
+                            }
+                        };
+                        let mut added = 0usize;
+                        let mut removed_from_kill = 0usize;
+                        for proc_name in candidates {
+                            let pnorm = safety::normalize_process_name(&proc_name);
+                            if !entry
+                                .processes
+                                .iter()
+                                .any(|p| safety::normalize_process_name(p) == pnorm)
+                            {
+                                entry.processes.push(proc_name);
+                                added += 1;
+                            }
+                            if let Some(prof) = active_config
+                                .game_profiles
+                                .iter_mut()
+                                .find(|p| safety::normalize_process_name(&p.game) == game_norm)
+                            {
+                                let before = prof.extra_kill_processes.len();
+                                prof.extra_kill_processes
+                                    .retain(|p| safety::normalize_process_name(p) != pnorm);
+                                removed_from_kill += before - prof.extra_kill_processes.len();
+                            }
+                        }
+                        active_config
+                            .game_profiles
+                            .retain(|p| !p.is_empty());
+                        match active_config.save_to_path(&opts.config_path) {
+                            Ok(()) => {
+                                let is_en = active_config.language == Lang::En;
+                                let title = tr(
+                                    active_config.language,
+                                    "Opti — Compagnons protégés",
+                                    "Opti — Companions protected",
+                                )
+                                .to_string();
+                                let msg = if is_en {
+                                    format!(
+                                        "{added} companion(s) protected for {game_trimmed} ({removed_from_kill} removed from kill list)."
+                                    )
+                                } else {
+                                    format!(
+                                        "{added} compagnon(s) protégé(s) pour {game_trimmed} ({removed_from_kill} retiré(s) des fermetures)."
+                                    )
+                                };
+                                update_and_notify(&shared, notify.as_ref(), |s| {
+                                    s.config = Arc::new(active_config.clone());
+                                    s.config_rev = s.config_rev.wrapping_add(1);
+                                    s.push_log(format!("[OPTI] {msg}"));
+                                    notify_user(s, NoticeTone::Success, title, msg);
+                                });
+                            }
+                            Err(err) => {
+                                update_and_notify(&shared, notify.as_ref(), |s| {
+                                    s.push_log(format!(
+                                        "[ERREUR] Sauvegarde compagnons Opti : {err}"
+                                    ));
+                                    notify_user(
+                                        s,
+                                        NoticeTone::Error,
+                                        "Opti — Erreur",
+                                        format!("Sauvegarde impossible : {err}"),
+                                    );
+                                });
+                            }
                         }
                     }
                 }

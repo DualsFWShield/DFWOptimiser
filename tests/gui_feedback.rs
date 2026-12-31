@@ -562,3 +562,88 @@ fn opti_preview_apply_auto_configure_and_onboarding_completed() {
     let (disk_cfg, _) = Config::load_from_path(&h.dir.join("config.json")).unwrap();
     assert!(disk_cfg.onboarding_completed);
 }
+
+#[test]
+fn opti_presets_services_and_protect_companions_commands_work() {
+    let h = Harness::new("opti_presets_and_companions", |_| {});
+    h.wait_ready();
+
+    // 1. ApplyOptiPreset(Soft) : arme les utilitaires légers sans fermer chrome/brave ni compagnons
+    let seq0 = h.snapshot().notification_seq;
+    h.ctrl
+        .send(WorkerCommand::ApplyOptiPreset(dfw_optimizer::auto_config::OptiPreset::Soft));
+    let snap = h.wait_until("soft preset applied", Duration::from_secs(20), |s| {
+        Harness::notices_since(s, seq0)
+            .iter()
+            .any(|n| n.title.starts_with("Opti —") && n.tone == NoticeTone::Success)
+    });
+    for protected in ["discord", "spotify", "blitz", "overwolf", "valoranttracker"] {
+        assert!(
+            !snap.config.kill_processes.iter().any(|r| {
+                dfw_optimizer::safety::normalize_process_name(&r.name) == protected && r.enabled
+            }),
+            "{protected} ne doit jamais être armée par Soft"
+        );
+    }
+    assert!(
+        !snap.config.kill_processes.iter().any(|r| {
+            let n = dfw_optimizer::safety::normalize_process_name(&r.name);
+            (n == "chrome" || n == "brave") && r.enabled
+        }),
+        "Soft ne doit pas activer la fermeture des navigateurs"
+    );
+
+    // 2. ApplyOptiPreset(Competitive) : active network on game start & tray, protège compagnons et Spooler
+    let seq1 = snap.notification_seq;
+    h.ctrl.send(WorkerCommand::ApplyOptiPreset(
+        dfw_optimizer::auto_config::OptiPreset::Competitive,
+    ));
+    let snap = h.wait_until("competitive preset applied", Duration::from_secs(20), |s| {
+        Harness::notices_since(s, seq1)
+            .iter()
+            .any(|n| n.title.starts_with("Opti —") && n.tone == NoticeTone::Success)
+    });
+    assert!(snap.config.network.optimize_on_game_start);
+    assert!(snap.config.minimize_to_tray_on_game_mode);
+    assert!(!snap
+        .config
+        .stop_services
+        .iter()
+        .any(|svc| svc.name.eq_ignore_ascii_case("Spooler") && svc.enabled));
+
+    // 3. ArmRecommendedServices
+    let seq2 = snap.notification_seq;
+    h.ctrl.send(WorkerCommand::ArmRecommendedServices);
+    let snap = h.wait_until("recommended services armed", Duration::from_secs(20), |s| {
+        Harness::notices_since(s, seq2)
+            .iter()
+            .any(|n| n.title.starts_with("Opti —") && n.tone == NoticeTone::Success)
+    });
+    assert!(snap.config.stop_services.iter().any(|s| s.enabled));
+
+    // 4. ProtectCompanionsForGame
+    let seq3 = snap.notification_seq;
+    h.ctrl.send(WorkerCommand::ProtectCompanionsForGame(
+        "VALORANT-Win64-Shipping.exe".to_string(),
+    ));
+    let snap = h.wait_until("companions protected for game", Duration::from_secs(20), |s| {
+        Harness::notices_since(s, seq3)
+            .iter()
+            .any(|n| n.title.starts_with("Opti —") && n.tone == NoticeTone::Success)
+    });
+    let gw = snap
+        .config
+        .game_whitelists
+        .iter()
+        .find(|e| e.game.eq_ignore_ascii_case("VALORANT-Win64-Shipping.exe"))
+        .expect("whitelist VALORANT créée");
+    assert!(!gw.processes.is_empty());
+
+    // Vérifier persistance disque
+    let (disk_cfg, _) = Config::load_from_path(&h.dir.join("config.json")).unwrap();
+    assert!(disk_cfg.network.optimize_on_game_start);
+    assert!(disk_cfg
+        .game_whitelists
+        .iter()
+        .any(|e| e.game.eq_ignore_ascii_case("VALORANT-Win64-Shipping.exe")));
+}

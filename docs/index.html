@@ -167,7 +167,7 @@
           <div class="demo-panel card">
             <div class="demo-header">
               <div class="demo-identity">
-                <img id="demo-opti-mini" class="demo-opti-mini" src="./assets/opti-happy.svg" alt="Assistant Opti" width="36" height="36" />
+                <canvas id="demo-opti-mini" class="demo-opti-mini demo-opti-mini-canvas" width="76" height="76" role="img" tabindex="0" aria-label="Assistant Opti interactif" data-i18n-aria="opti.pokeAria"></canvas>
                 <div>
                   <span class="demo-title" data-i18n="demo.title">Simulation Mode Jeu</span>
                   <span class="status-pill" id="demo-status-pill" data-i18n="demo.statusIdle">Veille · 2,7 Mo RAM</span>
@@ -323,9 +323,10 @@
         <div class="opti-grid">
           <div class="card opti-stage reveal">
             <div class="opti-avatar-wrap">
-              <img id="opti-avatar-img" class="opti-avatar-img" src="./assets/opti-happy.svg" alt="Avatar de l’assistant Opti" width="160" height="160" />
+              <canvas id="opti-avatar-canvas" class="opti-avatar-canvas" width="280" height="280" role="img" tabindex="0" aria-label="Avatar animé et interactif de l’assistant Opti" data-i18n-aria="opti.pokeAria"></canvas>
             </div>
-            <blockquote class="opti-speech" id="opti-speech-text" data-i18n="opti.speechHappy">Salut ! Je configure ton PC en 30 secondes pour tes jeux, sans jamais fermer Discord, Spotify ni tes trackers.</blockquote>
+            <p class="opti-poke-hint" data-i18n="opti.pokeHint">Bougez le curseur ou cliquez sur Opti ✨</p>
+            <blockquote class="opti-speech" id="opti-speech-text" data-i18n="opti.speechHappy">Salut ! Dès que tu fermes ma fenêtre, je veille dans les icônes cachées à 2,7 Mo de RAM et 0 Mo de VRAM.</blockquote>
 
             <div class="opti-controls">
               <div class="opti-moods" role="group" aria-label="Changer l’humeur d’Opti" data-i18n-aria="opti.moodsAria">
@@ -345,6 +346,18 @@
                   <span data-i18n="opti.moodProud">Restauré</span>
                   <span class="mood-progress" aria-hidden="true"></span>
                 </button>
+                <button type="button" class="btn-pill mood-btn" data-opti-mood="alert" aria-pressed="false">
+                  <span data-i18n="opti.moodAlert">Alerte</span>
+                  <span class="mood-progress" aria-hidden="true"></span>
+                </button>
+                <button type="button" class="btn-pill mood-btn" data-opti-mood="thinking" aria-pressed="false">
+                  <span data-i18n="opti.moodThinking">Réflexion</span>
+                  <span class="mood-progress" aria-hidden="true"></span>
+                </button>
+                <button type="button" class="btn-pill mood-btn" data-opti-mood="sleepy" aria-pressed="false">
+                  <span data-i18n="opti.moodSleepy">Veille</span>
+                  <span class="mood-progress" aria-hidden="true"></span>
+                </button>
               </div>
               <button type="button" class="btn-pill autoplay-btn" id="btn-opti-autoplay" aria-pressed="true" data-i18n="ui.pause" data-i18n-aria="opti.autoplayAria">Pause</button>
             </div>
@@ -353,7 +366,13 @@
           <div class="card opti-simulator reveal">
             <div class="opti-sim-head">
               <h3 class="card-title" data-i18n="opti.simTitle">Simulateur de pause intelligente</h3>
-              <p class="card-desc" data-i18n="opti.simDesc">Cochez les applications que vous gardez ouvertes et voyez immédiatement la mémoire libérée.</p>
+              <p class="card-desc" data-i18n="opti.simDesc">Choisissez un profil Opti ou cochez vos apps pour voir la mémoire libérée instantanément.</p>
+            </div>
+
+            <div class="opti-presets" role="group" aria-label="Profils Opti" data-i18n-aria="opti.presetsAria">
+              <button type="button" class="btn-pill opti-preset-btn" data-opti-preset="soft" aria-pressed="false" data-i18n="opti.presetSoft">Doux / Safe</button>
+              <button type="button" class="btn-pill opti-preset-btn is-active" data-opti-preset="balanced" aria-pressed="true" data-i18n="opti.presetBalanced">Équilibré ★</button>
+              <button type="button" class="btn-pill opti-preset-btn" data-opti-preset="competitive" aria-pressed="false" data-i18n="opti.presetCompetitive">Compétitif</button>
             </div>
 
             <div class="opti-sim-group">
@@ -410,6 +429,25 @@
             </div>
           </div>
         </div>
+
+        <div class="card opti-ask-card reveal">
+          <div class="opti-ask-head">
+            <h3 class="card-title" data-i18n="opti.askTitle">Opti vous guide dans les 6 onglets</h3>
+            <p class="card-desc" data-i18n="opti.askDesc">Cliquez sur un symptôme fréquent pour voir comment le Centre d’aide Opti diagnostique et corrige en 1 clic.</p>
+          </div>
+          <div class="opti-symptom-row" role="group" aria-label="Symptômes fréquents" data-i18n-aria="opti.askAria">
+            <button type="button" class="btn-pill opti-symptom-btn is-active" data-opti-symptom="stutters" aria-pressed="true" data-i18n="opti.symStutters">Micro-saccades</button>
+            <button type="button" class="btn-pill opti-symptom-btn" data-opti-symptom="ping" aria-pressed="false" data-i18n="opti.symPing">Ping instable</button>
+            <button type="button" class="btn-pill opti-symptom-btn" data-opti-symptom="ram" aria-pressed="false" data-i18n="opti.symRam">RAM saturée</button>
+            <button type="button" class="btn-pill opti-symptom-btn" data-opti-symptom="companions" aria-pressed="false" data-i18n="opti.symCompanions">Discord protégé</button>
+            <button type="button" class="btn-pill opti-symptom-btn" data-opti-symptom="disk" aria-pressed="false" data-i18n="opti.symDisk">Disque sans risque</button>
+            <button type="button" class="btn-pill opti-symptom-btn" data-opti-symptom="tray" aria-pressed="false" data-i18n="opti.symTray">Veille 2,7 Mo</button>
+          </div>
+          <div class="opti-ask-answer" id="opti-ask-answer">
+            <span class="opti-ask-tab" id="opti-ask-tab">Nettoyage · RAM &amp; Système</span>
+            <p class="opti-ask-text" id="opti-ask-text"></p>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -428,7 +466,7 @@
               <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /><polyline points="9 22 9 12 15 12 15 22" /></svg>
             </div>
             <h3 class="bento-title" data-i18n="features.m1Title">Accueil &amp; assistant Opti</h3>
-            <p class="bento-desc" data-i18n="features.m1Desc">Deux actions directes : « Activer le mode jeu » pour tout préparer ou « Optimiser sans fermer d’app » pour purger RAM, réseau et disque sans toucher à vos fenêtres. Inclut la télémétrie en direct et l’historique de vos gains cumulés.</p>
+            <p class="bento-desc" data-i18n="features.m1Desc">Opti animé et présent dans les 6 onglets : score santé /100, diagnostic par symptôme, profils 1-clic (Doux, Équilibré, Compétitif) et actions directes « Activer le mode jeu » ou « Optimiser sans fermer d’app ».</p>
             <div class="bento-tags">
               <span class="badge">Ctrl+Shift+M</span>
               <span class="badge" data-i18n="features.m1Tag">Configurateur 30 s</span>

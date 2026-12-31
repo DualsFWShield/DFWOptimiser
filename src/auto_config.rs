@@ -56,6 +56,22 @@ pub struct AutoConfigurePlan {
     pub running_detected_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptiPreset {
+    Soft,
+    #[default]
+    Balanced,
+    Competitive,
+}
+
+impl OptiPreset {
+    pub const ALL: &'static [OptiPreset] = &[
+        OptiPreset::Soft,
+        OptiPreset::Balanced,
+        OptiPreset::Competitive,
+    ];
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AutoConfigureRequest {
     pub selected_apps: Vec<String>,
@@ -81,6 +97,21 @@ const KEY_PRESERVED_COMPANIONS: &[(&str, &str, &str)] = &[
 ];
 
 const DEFAULT_RECOMMENDED_SERVICES: &[&str] = &["diagtrack", "mapsbroker", "wsearch", "sysmain"];
+
+const SOFT_EXCLUDED_APPS: &[&str] = &[
+    "chrome",
+    "msedge",
+    "brave",
+    "firefox",
+    "opera",
+    "vivaldi",
+    "code",
+    "devenv",
+    "cursor",
+    "antigravity",
+    "wallpaper32",
+    "wallpaper64",
+];
 
 const LIVE_STK_RECOMMENDED_SERVICES: &[&str] = &[
     "dps",
@@ -417,6 +448,68 @@ pub fn apply_plan(cfg: &mut Config, req: &AutoConfigureRequest) -> AutoConfigure
     }
 }
 
+fn app_matches_preset(preset: OptiPreset, item: &AutoConfigureAppItem) -> bool {
+    match preset {
+        OptiPreset::Soft => {
+            item.recommended && !SOFT_EXCLUDED_APPS.contains(&item.normalized_name.as_str())
+        }
+        OptiPreset::Balanced => item.recommended,
+        OptiPreset::Competitive => true,
+    }
+}
+
+fn service_matches_preset(preset: OptiPreset, svc: &AutoConfigureServiceItem) -> bool {
+    let norm = safety::normalize_service_name(&svc.name);
+    match preset {
+        OptiPreset::Soft => DEFAULT_RECOMMENDED_SERVICES.contains(&norm.as_str()),
+        OptiPreset::Balanced => svc.recommended,
+        OptiPreset::Competitive => norm != "spooler",
+    }
+}
+
+/// Construit une requête prête à appliquer pour un profil Opti (`Soft`, `Balanced`, `Competitive`).
+pub fn request_for_preset(preset: OptiPreset, plan: &AutoConfigurePlan) -> AutoConfigureRequest {
+    let selected_apps = plan
+        .apps
+        .iter()
+        .filter(|a| app_matches_preset(preset, a))
+        .map(|a| a.exe_name.clone())
+        .collect();
+    let selected_services = plan
+        .services
+        .iter()
+        .filter(|s| service_matches_preset(preset, s))
+        .map(|s| s.name.clone())
+        .collect();
+    AutoConfigureRequest {
+        selected_apps,
+        selected_services,
+        apply_recommended_settings: true,
+    }
+}
+
+/// Calcule `(nb_apps, nb_services, ram_est_mo, vram_est_mo)` pour prévisualiser un profil Opti.
+pub fn preset_preview_counts(preset: OptiPreset, plan: &AutoConfigurePlan) -> (usize, usize, u64, u64) {
+    let mut apps_count = 0usize;
+    let mut est_ram = 0u64;
+    let mut est_vram = 0u64;
+    for a in &plan.apps {
+        if app_matches_preset(preset, a) {
+            apps_count += 1;
+            if a.currently_running {
+                est_ram = est_ram.saturating_add(a.ram_mb);
+                est_vram = est_vram.saturating_add(a.vram_mb);
+            }
+        }
+    }
+    let services_count = plan
+        .services
+        .iter()
+        .filter(|s| service_matches_preset(preset, s))
+        .count();
+    (apps_count, services_count, est_ram, est_vram)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,5 +699,57 @@ mod tests {
             );
         }
         assert_eq!(plan.preserved_companions.len(), 5);
+    }
+
+    #[test]
+    fn opti_presets_respect_scope_and_companion_guards() {
+        let cfg = Config::default();
+        let running = vec![
+            mock_app("chrome.exe", 1100, 200),
+            mock_app("brave.exe", 800, 140),
+            mock_app("Widgets.exe", 150, 40),
+            mock_app("Discord.exe", 420, 80),
+            mock_app("Spotify.exe", 220, 15),
+        ];
+        let live_svcs = vec![mock_svc("DPS", true), mock_svc("Spooler", true)];
+        let plan = build_plan(&cfg, &running, &live_svcs);
+
+        let soft_req = request_for_preset(OptiPreset::Soft, &plan);
+        let soft_norms: HashSet<String> = soft_req
+            .selected_apps
+            .iter()
+            .map(|n| safety::normalize_process_name(n))
+            .collect();
+        assert!(!soft_norms.contains("chrome"));
+        assert!(!soft_norms.contains("brave"));
+        assert!(!soft_norms.contains("discord"));
+        assert!(!soft_norms.contains("spotify"));
+        assert!(soft_norms.contains("widgets"));
+        assert!(soft_req.selected_services.iter().all(|s| {
+            let n = safety::normalize_service_name(s);
+            DEFAULT_RECOMMENDED_SERVICES.contains(&n.as_str())
+        }));
+
+        let bal_req = request_for_preset(OptiPreset::Balanced, &plan);
+        let bal_norms: HashSet<String> = bal_req
+            .selected_apps
+            .iter()
+            .map(|n| safety::normalize_process_name(n))
+            .collect();
+        assert!(bal_norms.contains("chrome"));
+        assert!(bal_norms.contains("brave"));
+        assert!(!bal_norms.contains("discord"));
+        assert!(bal_req.selected_services.iter().any(|s| s == "DPS"));
+        assert!(!bal_req.selected_services.iter().any(|s| s == "Spooler"));
+
+        let comp_req = request_for_preset(OptiPreset::Competitive, &plan);
+        assert!(!comp_req.selected_services.iter().any(|s| s == "Spooler"));
+        assert!(!comp_req.selected_apps.iter().any(|n| safety::is_in_game_companion_app(n)));
+
+        let (soft_a, _, soft_ram, _) = preset_preview_counts(OptiPreset::Soft, &plan);
+        let (bal_a, _, bal_ram, _) = preset_preview_counts(OptiPreset::Balanced, &plan);
+        assert!(soft_a < bal_a);
+        assert_eq!(soft_ram, 150);
+        assert_eq!(bal_ram, 2050);
     }
 }

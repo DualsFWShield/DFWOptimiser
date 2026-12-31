@@ -1,290 +1,902 @@
-//! Mascotte **Opti**, tutoriel interactif (5 étapes) et carte compagnon sur l'Accueil.
-//!
-//! 100 % vectoriel SVG embarqué (zéro dépendance externe, zéro bitmap lourd), bilingue FR/EN,
-//! compatible thèmes Sombre et Clair.
+//! Composants UI `iced` pour **Opti** : carte Accueil, bandeau contextuel 6 onglets,
+//! widget sidebar/topbar, Centre d'aide **Hub Opti** (3 onglets) et tutoriel d'onboarding.
 
-use crate::auto_config::AutoConfigurePlan;
+use crate::auto_config::{self, AutoConfigurePlan, OptiPreset};
+use crate::gui::opti::advisor::{
+    OptiActionBtn, OptiContextBanner, OptiHealthReport, OptiHelpAnswer, OptiTabGuide,
+};
+use crate::gui::opti::avatar::animated_avatar;
+use crate::gui::opti::{OptiAction, OptiAnimState, OptiHubTab, OptiMood, OptiSymptom};
 use crate::gui::theme::{self, Palette, Tone};
 use crate::gui::widgets::{self, IconHandles};
 use crate::i18n::{tr, Lang};
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{button, column, container, row, scrollable, svg, text, toggler, Space};
+use iced::widget::{
+    button, column, container, row, scrollable, text, text_input, toggler, tooltip, Space,
+};
 use iced::{Alignment, Color, Element, Length};
 use std::collections::HashSet;
+use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OptiMood {
-    Happy,
-    Scanning,
-    Gaming,
-    Proud,
-}
-
-const OPTI_HAPPY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
-  <defs>
-    <linearGradient id="optiBodyH" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1E293B"/>
-      <stop offset="100%" stop-color="#0F172A"/>
-    </linearGradient>
-    <linearGradient id="optiGlowH" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#0EA5E9"/>
-    </linearGradient>
-  </defs>
-  <line x1="48" y1="12" x2="48" y2="23" stroke="#38BDF8" stroke-width="4" stroke-linecap="round"/>
-  <circle cx="48" cy="10" r="6" fill="#38BDF8"/>
-  <circle cx="46" cy="8" r="2" fill="#E0F2FE"/>
-  <rect x="8" y="40" width="11" height="22" rx="5.5" fill="#1E293B" stroke="#38BDF8" stroke-width="2.5"/>
-  <rect x="77" y="40" width="11" height="22" rx="5.5" fill="#1E293B" stroke="#38BDF8" stroke-width="2.5"/>
-  <rect x="16" y="23" width="64" height="54" rx="20" fill="url(#optiBodyH)" stroke="url(#optiGlowH)" stroke-width="3.5"/>
-  <rect x="25" y="34" width="46" height="29" rx="12" fill="#060B14" stroke="#1E3A5F" stroke-width="1.5"/>
-  <circle cx="37" cy="47" r="6.2" fill="#38BDF8"/>
-  <circle cx="35.2" cy="44.8" r="2.2" fill="#FFFFFF"/>
-  <circle cx="59" cy="47" r="6.2" fill="#38BDF8"/>
-  <circle cx="57.2" cy="44.8" r="2.2" fill="#FFFFFF"/>
-  <path d="M41 56.5 Q48 62.5 55 56.5" fill="none" stroke="#38BDF8" stroke-width="2.8" stroke-linecap="round"/>
-  <circle cx="29" cy="53" r="2.5" fill="#38BDF8" opacity="0.35"/>
-  <circle cx="67" cy="53" r="2.5" fill="#38BDF8" opacity="0.35"/>
-  <rect x="34" y="79" width="28" height="7" rx="3.5" fill="#1E293B" stroke="#38BDF8" stroke-width="2"/>
-</svg>"##;
-
-const OPTI_SCANNING_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
-  <defs>
-    <linearGradient id="optiBodyS" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1E293B"/>
-      <stop offset="100%" stop-color="#0F172A"/>
-    </linearGradient>
-  </defs>
-  <line x1="48" y1="12" x2="48" y2="23" stroke="#38BDF8" stroke-width="4" stroke-linecap="round"/>
-  <circle cx="48" cy="10" r="6" fill="#7DD3FC"/>
-  <circle cx="48" cy="10" r="10" fill="none" stroke="#38BDF8" stroke-width="1.8" opacity="0.55"/>
-  <rect x="8" y="40" width="11" height="22" rx="5.5" fill="#1E293B" stroke="#38BDF8" stroke-width="2.5"/>
-  <rect x="77" y="40" width="11" height="22" rx="5.5" fill="#1E293B" stroke="#38BDF8" stroke-width="2.5"/>
-  <rect x="16" y="23" width="64" height="54" rx="20" fill="url(#optiBodyS)" stroke="#38BDF8" stroke-width="3.5"/>
-  <rect x="25" y="34" width="46" height="29" rx="12" fill="#060B14" stroke="#0EA5E9" stroke-width="1.5"/>
-  <line x1="27" y1="48.5" x2="69" y2="48.5" stroke="#38BDF8" stroke-width="2" opacity="0.45"/>
-  <circle cx="38" cy="48.5" r="7.5" fill="none" stroke="#38BDF8" stroke-width="2.4"/>
-  <circle cx="38" cy="48.5" r="3" fill="#7DD3FC"/>
-  <line x1="38" y1="38.5" x2="38" y2="41.5" stroke="#38BDF8" stroke-width="2"/>
-  <line x1="38" y1="55.5" x2="38" y2="58.5" stroke="#38BDF8" stroke-width="2"/>
-  <rect x="52" y="44" width="12" height="9" rx="4" fill="#38BDF8" opacity="0.9"/>
-  <rect x="54.5" y="46.5" width="7" height="4" rx="2" fill="#060B14"/>
-  <rect x="34" y="79" width="28" height="7" rx="3.5" fill="#1E293B" stroke="#38BDF8" stroke-width="2"/>
-</svg>"##;
-
-const OPTI_GAMING_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
-  <defs>
-    <linearGradient id="optiBodyG" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1A2636"/>
-      <stop offset="100%" stop-color="#0B131E"/>
-    </linearGradient>
-    <linearGradient id="optiGlowG" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#4ADE80"/>
-      <stop offset="100%" stop-color="#16A34A"/>
-    </linearGradient>
-  </defs>
-  <line x1="48" y1="12" x2="48" y2="23" stroke="#22C55E" stroke-width="4" stroke-linecap="round"/>
-  <circle cx="48" cy="10" r="6" fill="#4ADE80"/>
-  <rect x="8" y="39" width="11" height="24" rx="5.5" fill="#1E293B" stroke="#22C55E" stroke-width="2.5"/>
-  <rect x="77" y="39" width="11" height="24" rx="5.5" fill="#1E293B" stroke="#22C55E" stroke-width="2.5"/>
-  <rect x="16" y="23" width="64" height="54" rx="20" fill="url(#optiBodyG)" stroke="url(#optiGlowG)" stroke-width="3.5"/>
-  <rect x="25" y="34" width="46" height="29" rx="12" fill="#041309" stroke="#166534" stroke-width="1.5"/>
-  <path d="M31 44 L44 48 L31 51 Z" fill="#4ADE80"/>
-  <path d="M65 44 L52 48 L65 51 Z" fill="#4ADE80"/>
-  <path d="M49 36 L44 46 L48.5 46 L46.5 55 L53.5 44 L49 44 Z" fill="#22C55E" opacity="0.9"/>
-  <path d="M40 57.5 Q48 61.5 56 57.5" fill="none" stroke="#4ADE80" stroke-width="2.4" stroke-linecap="round"/>
-  <rect x="34" y="79" width="28" height="7" rx="3.5" fill="#1E293B" stroke="#22C55E" stroke-width="2"/>
-</svg>"##;
-
-const OPTI_PROUD_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
-  <defs>
-    <linearGradient id="optiBodyP" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1E293B"/>
-      <stop offset="100%" stop-color="#0F172A"/>
-    </linearGradient>
-    <linearGradient id="optiGlowP" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#22C55E"/>
-    </linearGradient>
-  </defs>
-  <line x1="48" y1="12" x2="48" y2="23" stroke="#22C55E" stroke-width="4" stroke-linecap="round"/>
-  <circle cx="48" cy="10" r="6" fill="#4ADE80"/>
-  <path d="M77 12 L79 18 L85 20 L79 22 L77 28 L75 22 L69 20 L75 18 Z" fill="#4ADE80"/>
-  <rect x="8" y="40" width="11" height="22" rx="5.5" fill="#1E293B" stroke="#38BDF8" stroke-width="2.5"/>
-  <rect x="77" y="40" width="11" height="22" rx="5.5" fill="#1E293B" stroke="#22C55E" stroke-width="2.5"/>
-  <rect x="16" y="23" width="64" height="54" rx="20" fill="url(#optiBodyP)" stroke="url(#optiGlowP)" stroke-width="3.5"/>
-  <rect x="25" y="34" width="46" height="29" rx="12" fill="#060E14" stroke="#1E3A5F" stroke-width="1.5"/>
-  <path d="M31 49 Q37 40 43 49" fill="none" stroke="#4ADE80" stroke-width="3.4" stroke-linecap="round"/>
-  <path d="M53 49 Q59 40 65 49" fill="none" stroke="#4ADE80" stroke-width="3.4" stroke-linecap="round"/>
-  <path d="M40 54.5 Q48 63 56 54.5" fill="none" stroke="#38BDF8" stroke-width="2.8" stroke-linecap="round"/>
-  <rect x="34" y="79" width="28" height="7" rx="3.5" fill="#1E293B" stroke="#22C55E" stroke-width="2"/>
-</svg>"##;
-
-#[derive(Debug, Clone)]
-pub struct OptiHandles {
-    happy: svg::Handle,
-    scanning: svg::Handle,
-    gaming: svg::Handle,
-    proud: svg::Handle,
-}
-
-impl OptiHandles {
-    pub fn new() -> Self {
-        Self {
-            happy: svg::Handle::from_memory(OPTI_HAPPY_SVG),
-            scanning: svg::Handle::from_memory(OPTI_SCANNING_SVG),
-            gaming: svg::Handle::from_memory(OPTI_GAMING_SVG),
-            proud: svg::Handle::from_memory(OPTI_PROUD_SVG),
-        }
-    }
-
-    pub fn handle(&self, mood: OptiMood) -> &svg::Handle {
-        match mood {
-            OptiMood::Happy => &self.happy,
-            OptiMood::Scanning => &self.scanning,
-            OptiMood::Gaming => &self.gaming,
-            OptiMood::Proud => &self.proud,
-        }
+fn mood_tone(mood: OptiMood) -> Tone {
+    match mood {
+        OptiMood::Happy | OptiMood::Scanning => Tone::Accent,
+        OptiMood::Gaming | OptiMood::Proud => Tone::Success,
+        OptiMood::Alert => Tone::Warning,
+        OptiMood::Thinking => Tone::Analyze,
+        OptiMood::Sleepy => Tone::Neutral,
     }
 }
 
-pub fn avatar<'a, M: 'a>(handles: &OptiHandles, mood: OptiMood, size: f32) -> Element<'a, M> {
-    svg(handles.handle(mood).clone())
-        .width(size)
-        .height(size)
-        .into()
+fn action_button<'a, M: Clone + 'a>(
+    p: Palette,
+    btn_spec: &OptiActionBtn,
+    on_action: &impl Fn(OptiAction) -> M,
+    compact: bool,
+) -> Element<'a, M> {
+    let fg = if btn_spec.primary {
+        p.on_accent
+    } else {
+        p.text
+    };
+    let accent = btn_spec.primary;
+    let label = btn_spec.label.clone();
+    let msg = on_action(btn_spec.action.clone());
+    button(
+        text(label)
+            .size(if compact { 11.0 } else { 11.5 })
+            .color(fg)
+            .wrapping(text::Wrapping::None)
+            .align_x(Horizontal::Center),
+    )
+    .padding(if compact { [4, 9] } else { [6, 11] })
+    .on_press(msg)
+    .style(move |t, s| {
+        if accent {
+            theme::btn_semantic_solid(p.accent, p.on_accent, 8.0)(t, s)
+        } else {
+            theme::btn_secondary(p)(t, s)
+        }
+    })
+    .into()
 }
 
-pub const fn onboarding_step_count() -> usize {
-    5
-}
-
-pub fn home_tip(lang: Lang, idx: usize) -> &'static str {
-    const TIPS: &[(&str, &str)] = &[
-        (
-            "Astuce : ferme la fenêtre ! Je reste caché dans la barre des tâches (2,7 Mo de RAM) et j'active le mode jeu dès qu'un jeu démarre.",
-            "Tip: close the window! I stay in your system tray (~2.7 MB RAM) and enable Game Mode automatically when a game starts.",
-        ),
-        (
-            "Tes applis en jeu (Discord, Spotify, Blitz, Overwolf, Valorant Tracker…) ne sont jamais fermées par la config automatique.",
-            "Your in-game companions (Discord, Spotify, Blitz, Overwolf, Valorant Tracker…) are never closed by Auto Config.",
-        ),
-        (
-            "Besoin de RAM instantanément ? Appuie sur Ctrl+Shift+M n'importe où, même en plein jeu.",
-            "Need instant RAM relief? Press Ctrl+Shift+M anywhere, even in the middle of a match.",
-        ),
-        (
-            "« Optimiser sans fermer d'app » nettoie RAM, VRAM, réseau et disque tout en gardant tes fenêtres ouvertes.",
-            "\"Optimize without closing apps\" cleans RAM, VRAM, network, and disk while keeping all your windows open.",
-        ),
-        (
-            "Dans « Mes Jeux », crée des règles dédiées par jeu (alimentation, RAM, réseau ou applis à protéger/fermer).",
-            "In \"My Games\", configure per-game rules (power plan, RAM, network, or apps to protect/close).",
-        ),
-    ];
-    let (fr, en) = TIPS[idx % TIPS.len()];
-    tr(lang, fr, en)
-}
-
-pub struct OptiCardProps<'a, M> {
-    pub handles: &'a OptiHandles,
-    pub mood: OptiMood,
-    pub game_active: bool,
-    pub title: String,
-    pub message: String,
+pub struct OptiCardProps<M> {
+    pub banner: OptiContextBanner,
+    pub anim: OptiAnimState,
+    pub dark: bool,
+    pub health_score: u8,
     pub lang: Lang,
     pub inner_w: f32,
-    pub on_next_tip: M,
-    pub on_auto_config: M,
-    pub on_open_guide: M,
+    pub on_poke: M,
+    pub on_open_hub: M,
+    pub on_action: fn(OptiAction) -> M,
 }
 
-pub fn view_home_card<'a, M: Clone + 'a>(p: Palette, props: OptiCardProps<'a, M>) -> Element<'a, M> {
+pub fn view_home_card<'a, M: Clone + 'static>(
+    p: Palette,
+    props: OptiCardProps<M>,
+) -> Element<'a, M> {
     let lang = props.lang;
+    let tone = mood_tone(props.banner.mood);
+    let score_tone = if props.health_score >= 80 {
+        Tone::Success
+    } else if props.health_score >= 55 {
+        Tone::Warning
+    } else {
+        Tone::Danger
+    };
+
+    let score_pill = button(widgets::pill_badge(
+        p,
+        if lang == Lang::En {
+            format!("Health {}/100", props.health_score)
+        } else {
+            format!("Santé {}/100", props.health_score)
+        },
+        score_tone,
+        true,
+    ))
+    .padding(0)
+    .on_press(props.on_open_hub.clone())
+    .style(theme::btn_ghost(p));
+
     let body = column![
         row![
-            text(props.title).size(13.5).color(p.text),
-            widgets::pill_badge(
-                p,
-                tr(lang, "Assistant Opti", "Opti Assistant").to_string(),
-                if props.game_active {
-                    Tone::Success
-                } else {
-                    Tone::Accent
-                },
-                true,
-            ),
+            text(props.banner.title.clone()).size(13.8).color(p.text),
+            widgets::pill_badge(p, props.banner.badge.clone(), tone, true),
+            score_pill,
         ]
         .spacing(8)
         .align_y(Alignment::Center)
         .wrap(),
-        text(props.message).size(12.2).color(p.text_dim),
+        text(props.banner.message.clone())
+            .size(12.2)
+            .color(p.text_dim),
     ]
     .spacing(4)
     .width(Length::Fill);
 
-    let action_btn = |lbl: &'static str, msg: M, accent: bool| -> Element<'a, M> {
-        let fg = if accent { p.on_accent } else { p.text };
-        button(
-            text(lbl)
-                .size(11.5)
-                .color(fg)
-                .wrapping(text::Wrapping::None)
-                .align_x(Horizontal::Center),
-        )
-        .padding([6, 12])
-        .on_press(msg)
-        .style(move |t, s| {
-            if accent {
-                theme::btn_semantic_solid(p.accent, p.on_accent, 8.0)(t, s)
-            } else {
-                theme::btn_secondary(p)(t, s)
-            }
-        })
-        .into()
-    };
+    let mut buttons = row![].spacing(7).align_y(Alignment::Center);
+    for a in &props.banner.actions {
+        buttons = buttons.push(action_button(p, a, &props.on_action, false));
+    }
+    if !props
+        .banner
+        .actions
+        .iter()
+        .any(|a| matches!(a.action, OptiAction::OpenHub(_)))
+    {
+        let hub_btn = OptiActionBtn::secondary(
+            tr(lang, "Hub Opti", "Opti Hub"),
+            OptiAction::OpenHub(OptiHubTab::Checkup),
+        );
+        buttons = buttons.push(action_button(p, &hub_btn, &props.on_action, false));
+    }
+    let buttons = buttons.wrap();
 
-    let buttons = row![
-        action_btn(tr(lang, "Config auto", "Auto config"), props.on_auto_config, true),
-        action_btn(tr(lang, "Guide", "Guide"), props.on_open_guide, false),
-        action_btn(tr(lang, "Autre conseil", "Next tip"), props.on_next_tip, false),
-    ]
-    .spacing(8)
-    .wrap();
+    let av = animated_avatar(
+        props.banner.mood,
+        props.anim,
+        props.dark,
+        if props.inner_w >= 760.0 { 58.0 } else { 52.0 },
+        true,
+        Some(props.on_poke),
+    );
 
-    let content: Element<'a, M> = if props.inner_w >= 760.0 {
-        row![
-            avatar(props.handles, props.mood, 52.0),
-            body,
-            buttons,
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center)
-        .into()
+    let content: Element<'a, M> = if props.inner_w >= 820.0 {
+        row![av, body, buttons]
+            .spacing(14)
+            .align_y(Alignment::Center)
+            .into()
     } else {
         column![
-            row![avatar(props.handles, props.mood, 48.0), body]
-                .spacing(12)
-                .align_y(Alignment::Center),
+            row![av, body].spacing(12).align_y(Alignment::Center),
             buttons,
         ]
         .spacing(10)
         .into()
     };
 
-    let active = props.game_active;
     container(content)
         .padding([12, 16])
         .width(Length::Fill)
-        .style(move |_| theme::opti_card(p, active))
+        .style(move |_| theme::opti_strip(p, tone))
+        .into()
+}
+
+pub struct ContextStripProps<'a, M> {
+    pub banner: OptiContextBanner,
+    pub guide: OptiTabGuide,
+    pub guide_open: bool,
+    pub compact: bool,
+    pub anim: OptiAnimState,
+    pub dark: bool,
+    pub icons: &'a IconHandles,
+    pub lang: Lang,
+    pub inner_w: f32,
+    pub on_poke: M,
+    pub on_toggle_guide: M,
+    pub on_toggle_compact: M,
+    pub on_action: fn(OptiAction) -> M,
+}
+
+pub fn view_context_strip<'a, M: Clone + 'static>(
+    p: Palette,
+    props: ContextStripProps<'a, M>,
+) -> Element<'a, M> {
+    let lang = props.lang;
+    let tone = mood_tone(props.banner.mood);
+
+    let guide_open = props.guide_open;
+    let help_btn = tooltip(
+        button(
+            text("?")
+                .size(11.5)
+                .color(if guide_open { p.accent } else { p.text_dim }),
+        )
+        .width(26)
+        .height(26)
+        .padding(0)
+        .on_press(props.on_toggle_guide)
+        .style(move |t, s| {
+            if guide_open {
+                theme::btn_nav(p, true)(t, s)
+            } else {
+                theme::btn_secondary(p)(t, s)
+            }
+        }),
+        container(
+            text(tr(
+                lang,
+                "Mini-guide de cet onglet",
+                "Mini-guide for this tab",
+            ))
+            .size(11.0)
+            .color(p.text),
+        )
+        .padding([5, 9])
+        .style(move |_| theme::tooltip_box(p)),
+        tooltip::Position::Top,
+    )
+    .delay(Duration::from_millis(280));
+
+    let fold_icon = if props.compact {
+        &props.icons.chevron_down
+    } else {
+        &props.icons.chevron_up
+    };
+    let fold_btn = tooltip(
+        button(container(widgets::icon(fold_icon, 13.0, p.text_dim)).center(Length::Fill))
+            .width(26)
+            .height(26)
+            .padding(0)
+            .on_press(props.on_toggle_compact)
+            .style(theme::btn_ghost(p)),
+        container(
+            text(if props.compact {
+                tr(lang, "Déplier Opti", "Expand Opti")
+            } else {
+                tr(lang, "Réduire Opti", "Collapse Opti")
+            })
+            .size(11.0)
+            .color(p.text),
+        )
+        .padding([5, 9])
+        .style(move |_| theme::tooltip_box(p)),
+        tooltip::Position::Top,
+    )
+    .delay(Duration::from_millis(280));
+
+    let header_bar: Element<'a, M> = if props.compact {
+        let mut r = row![
+            animated_avatar(
+                props.banner.mood,
+                props.anim,
+                props.dark,
+                28.0,
+                true,
+                Some(props.on_poke),
+            ),
+            text(props.banner.title.clone())
+                .size(12.2)
+                .color(p.text)
+                .width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if let Some(first) = props.banner.actions.first() {
+            r = r.push(action_button(p, first, &props.on_action, true));
+        }
+        r = r.push(help_btn).push(fold_btn);
+        r.into()
+    } else {
+        let body = column![
+            row![
+                text(props.banner.title.clone()).size(12.8).color(p.text),
+                widgets::pill_badge(p, props.banner.badge.clone(), tone, true),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+            text(props.banner.message.clone())
+                .size(11.6)
+                .color(p.text_dim),
+        ]
+        .spacing(2)
+        .width(Length::Fill);
+
+        let mut act_row = row![].spacing(6).align_y(Alignment::Center);
+        for a in &props.banner.actions {
+            act_row = act_row.push(action_button(p, a, &props.on_action, true));
+        }
+        act_row = act_row.push(help_btn).push(fold_btn);
+
+        let av = animated_avatar(
+            props.banner.mood,
+            props.anim,
+            props.dark,
+            44.0,
+            true,
+            Some(props.on_poke),
+        );
+
+        if props.inner_w >= 760.0 {
+            row![av, body, act_row.wrap()]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .into()
+        } else {
+            column![
+                row![av, body].spacing(10).align_y(Alignment::Center),
+                act_row.wrap(),
+            ]
+            .spacing(8)
+            .into()
+        }
+    };
+
+    let mut stack_col = column![container(header_bar)
+        .padding(if props.compact { [6, 12] } else { [10, 14] })
+        .width(Length::Fill)
+        .style(move |_| theme::opti_strip(p, tone))]
+    .spacing(6)
+    .width(Length::Fill);
+
+    if props.guide_open {
+        let mut bullets = column![text(props.guide.title.clone()).size(12.2).color(p.text)].spacing(4);
+        for (fr, en) in &props.guide.bullets {
+            bullets = bullets.push(
+                text(format!("• {}", tr(lang, fr, en)))
+                    .size(11.4)
+                    .color(p.text_dim),
+            );
+        }
+        stack_col = stack_col.push(
+            container(bullets)
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(move |_| theme::opti_guide_box(p)),
+        );
+    }
+
+    stack_col.into()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn view_sidebar_widget<'a, M: Clone + 'static>(
+    p: Palette,
+    mood: OptiMood,
+    anim: OptiAnimState,
+    dark: bool,
+    score: u8,
+    urgent_count: usize,
+    rail: bool,
+    lang: Lang,
+    on_open_hub: M,
+) -> Element<'a, M> {
+    let has_alert = urgent_count > 0;
+    let tip = if lang == Lang::En {
+        if has_alert {
+            format!("Opti Assistant — Health {score}/100 ({urgent_count} tip(s))")
+        } else {
+            format!("Opti Assistant — Health {score}/100")
+        }
+    } else if has_alert {
+        format!("Assistant Opti — Santé {score}/100 ({urgent_count} conseil(s))")
+    } else {
+        format!("Assistant Opti — Santé {score}/100")
+    };
+
+    let content: Element<'a, M> = if rail {
+        container(animated_avatar(mood, anim, dark, 30.0, false, None))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
+    } else {
+        let mut r = row![
+            animated_avatar(mood, anim, dark, 34.0, true, None),
+            column![
+                text(tr(lang, "Assistant Opti", "Opti Assistant"))
+                    .size(12.2)
+                    .color(p.text),
+                text(if lang == Lang::En {
+                    format!("Health {score}/100")
+                } else {
+                    format!("Santé {score}/100")
+                })
+                .size(10.8)
+                .color(if has_alert { p.warning } else { p.text_dim }),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if has_alert {
+            r = r.push(widgets::pill_badge(
+                p,
+                urgent_count.to_string(),
+                Tone::Warning,
+                false,
+            ));
+        }
+        r.into()
+    };
+
+    let btn = button(content)
+        .width(if rail {
+            Length::Fixed(44.0)
+        } else {
+            Length::Fill
+        })
+        .height(if rail {
+            Length::Fixed(42.0)
+        } else {
+            Length::Shrink
+        })
+        .padding(if rail { [0, 0] } else { [7, 9] })
+        .on_press(on_open_hub)
+        .style(theme::opti_sidebar_btn(p, has_alert));
+
+    tooltip(
+        btn,
+        container(text(tip).size(11.2).color(p.text))
+            .padding([5, 9])
+            .style(move |_| theme::tooltip_box(p)),
+        tooltip::Position::Right,
+    )
+    .delay(Duration::from_millis(280))
+    .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn view_topbar_button<'a, M: Clone + 'static>(
+    p: Palette,
+    mood: OptiMood,
+    anim: OptiAnimState,
+    dark: bool,
+    score: u8,
+    urgent_count: usize,
+    lang: Lang,
+    on_open_hub: M,
+) -> Element<'a, M> {
+    let tip = if lang == Lang::En {
+        format!("Opti Help Center — Health {score}/100")
+    } else {
+        format!("Centre d'aide Opti — Santé {score}/100")
+    };
+    let btn = button(
+        container(animated_avatar(mood, anim, dark, 24.0, false, None))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .width(32)
+    .height(32)
+    .padding(0)
+    .on_press(on_open_hub)
+    .style(theme::opti_sidebar_btn(p, urgent_count > 0));
+
+    tooltip(
+        btn,
+        container(text(tip).size(11.0).color(p.text))
+            .padding([5, 9])
+            .style(move |_| theme::tooltip_box(p)),
+        tooltip::Position::Bottom,
+    )
+    .delay(Duration::from_millis(280))
+    .into()
+}
+
+pub struct HubModalProps<'a, M> {
+    pub icons: &'a IconHandles,
+    pub anim: OptiAnimState,
+    pub dark: bool,
+    pub lang: Lang,
+    pub tab: OptiHubTab,
+    pub health: OptiHealthReport,
+    pub query: &'a str,
+    pub selected_symptom: Option<OptiSymptom>,
+    pub answers: Vec<OptiHelpAnswer>,
+    pub plan: Option<&'a AutoConfigurePlan>,
+    pub on_close: M,
+    pub on_poke: M,
+    pub on_tab: fn(OptiHubTab) -> M,
+    pub on_query: fn(String) -> M,
+    pub on_symptom: fn(Option<OptiSymptom>) -> M,
+    pub on_action: fn(OptiAction) -> M,
+}
+
+pub fn view_hub_modal<'a, M: Clone + 'static>(
+    p: Palette,
+    props: HubModalProps<'a, M>,
+) -> Element<'a, M> {
+    let lang = props.lang;
+    let header_mood = match props.tab {
+        OptiHubTab::Ask => OptiMood::Thinking,
+        OptiHubTab::Presets => OptiMood::Scanning,
+        OptiHubTab::Checkup => props.health.mood,
+    };
+    let score_tone = if props.health.score >= 80 {
+        Tone::Success
+    } else if props.health.score >= 55 {
+        Tone::Warning
+    } else {
+        Tone::Danger
+    };
+
+    let header = row![
+        animated_avatar(
+            header_mood,
+            props.anim,
+            props.dark,
+            58.0,
+            true,
+            Some(props.on_poke),
+        ),
+        column![
+            row![
+                text(tr(lang, "Centre d'aide Opti", "Opti Help Center"))
+                    .size(19)
+                    .color(p.text),
+                widgets::pill_badge(
+                    p,
+                    if lang == Lang::En {
+                        format!("Health {}/100", props.health.score)
+                    } else {
+                        format!("Santé {}/100", props.health.score)
+                    },
+                    score_tone,
+                    true,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+            text(props.health.summary.clone())
+                .size(12.0)
+                .color(p.text_dim),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        button(widgets::icon(&props.icons.x, 15.0, p.text_dim))
+            .padding(6)
+            .on_press(props.on_close.clone())
+            .style(theme::btn_ghost(p)),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let tabs = container(
+        row![
+            button(
+                text(tr(lang, "Bilan Santé", "Health Checkup"))
+                    .size(12.0)
+                    .color(if props.tab == OptiHubTab::Checkup {
+                        p.text
+                    } else {
+                        p.text_dim
+                    }),
+            )
+            .padding([6, 12])
+            .on_press((props.on_tab)(OptiHubTab::Checkup))
+            .style(theme::btn_seg(p, props.tab == OptiHubTab::Checkup)),
+            button(
+                text(tr(lang, "Demander à Opti", "Ask Opti"))
+                    .size(12.0)
+                    .color(if props.tab == OptiHubTab::Ask {
+                        p.text
+                    } else {
+                        p.text_dim
+                    }),
+            )
+            .padding([6, 12])
+            .on_press((props.on_tab)(OptiHubTab::Ask))
+            .style(theme::btn_seg(p, props.tab == OptiHubTab::Ask)),
+            button(
+                text(tr(lang, "Profils & Presets", "Profiles & Presets"))
+                    .size(12.0)
+                    .color(if props.tab == OptiHubTab::Presets {
+                        p.text
+                    } else {
+                        p.text_dim
+                    }),
+            )
+            .padding([6, 12])
+            .on_press((props.on_tab)(OptiHubTab::Presets))
+            .style(theme::btn_seg(p, props.tab == OptiHubTab::Presets)),
+        ]
+        .spacing(2),
+    )
+    .padding(3)
+    .style(move |_| theme::segmented_wrap(p));
+
+    let body: Element<'a, M> = match props.tab {
+        OptiHubTab::Checkup => {
+            let bundle_bar = container(
+                row![
+                    column![
+                        text(tr(
+                            lang,
+                            "Tout régler en sécurité (recommandé)",
+                            "Apply safe baseline (recommended)",
+                        ))
+                        .size(12.8)
+                        .color(p.text),
+                        text(tr(
+                            lang,
+                            "Applique le profil Équilibré (compagnons protégés) et purge la RAM si tu es en Admin.",
+                            "Applies the Balanced preset (companions safe) and cleans RAM if elevated.",
+                        ))
+                        .size(11.3)
+                        .color(p.text_dim),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    action_button(
+                        p,
+                        &OptiActionBtn::primary(
+                            tr(lang, "Tout optimiser en sécurité", "Optimize safely"),
+                            OptiAction::SafeOptimizeBundle,
+                        ),
+                        &props.on_action,
+                        false,
+                    ),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(move |_| theme::alert(p, Tone::Accent));
+
+            let mut list = column![].spacing(6).width(Length::Fill);
+            for item in &props.health.items {
+                let ic_tone = if item.ok { Tone::Success } else { Tone::Warning };
+                let (_, _, fg) = ic_tone.colors(p);
+                let ic = if item.ok {
+                    &props.icons.check
+                } else {
+                    &props.icons.warn
+                };
+                let mut r = row![
+                    container(widgets::icon(ic, 14.0, fg))
+                        .padding(6)
+                        .style(move |_| theme::badge(p, ic_tone)),
+                    column![
+                        text(item.title.clone()).size(12.3).color(p.text),
+                        text(item.detail.clone()).size(11.1).color(p.text_dim),
+                    ]
+                    .spacing(1)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center);
+                if let Some(ref act) = item.action {
+                    r = r.push(action_button(p, act, &props.on_action, true));
+                }
+                let is_warn = !item.ok;
+                list = list.push(
+                    container(r)
+                        .padding([8, 12])
+                        .width(Length::Fill)
+                        .style(move |_| theme::list_row(p, false, is_warn)),
+                );
+            }
+
+            column![
+                bundle_bar,
+                scrollable(list)
+                    .height(Length::Fixed(310.0))
+                    .width(Length::Fill)
+                    .style(theme::scrollable_style(p)),
+            ]
+            .spacing(10)
+            .into()
+        }
+        OptiHubTab::Ask => {
+            let input = text_input(
+                tr(
+                    lang,
+                    "Ex. ping, saccades, RAM, Discord, disque, anti-cheat…",
+                    "e.g. ping, stutters, RAM, Discord, disk, anti-cheat…",
+                ),
+                props.query,
+            )
+            .on_input(props.on_query)
+            .padding([8, 12])
+            .size(12.5)
+            .style(theme::text_input_style(p));
+
+            let mut chips = row![].spacing(6);
+            for sym in OptiSymptom::ALL {
+                let active = props.selected_symptom == Some(*sym);
+                let next = if active { None } else { Some(*sym) };
+                chips = chips.push(
+                    button(text(crate::gui::opti::symptom_label(*sym, lang)).size(11.0))
+                        .padding([4, 9])
+                        .on_press((props.on_symptom)(next))
+                        .style(theme::btn_pill(p, active)),
+                );
+            }
+
+            let mut ans_col = column![].spacing(8).width(Length::Fill);
+            for ans in &props.answers {
+                let mut inner = column![
+                    text(ans.title.clone()).size(13.0).color(p.text),
+                    text(ans.body.clone()).size(11.6).color(p.text_dim),
+                ]
+                .spacing(4);
+                if let Some(ref note) = ans.live_note {
+                    inner = inner.push(
+                        container(text(note.clone()).size(11.2).color(p.accent))
+                            .padding([4, 8])
+                            .style(move |_| theme::alert(p, Tone::Accent)),
+                    );
+                }
+                if !ans.actions.is_empty() {
+                    let mut act_row = row![].spacing(6);
+                    for a in &ans.actions {
+                        act_row = act_row.push(action_button(p, a, &props.on_action, true));
+                    }
+                    inner = inner.push(act_row.wrap());
+                }
+                ans_col = ans_col.push(
+                    container(inner)
+                        .padding([10, 12])
+                        .width(Length::Fill)
+                        .style(move |_| theme::list_row(p, false, false)),
+                );
+            }
+
+            column![
+                input,
+                chips.wrap(),
+                scrollable(ans_col)
+                    .height(Length::Fixed(275.0))
+                    .width(Length::Fill)
+                    .style(theme::scrollable_style(p)),
+            ]
+            .spacing(10)
+            .into()
+        }
+        OptiHubTab::Presets => {
+            let preset_defs: &[(OptiPreset, &str, &str, &str, &str, bool)] = &[
+                (
+                    OptiPreset::Soft,
+                    tr(lang, "Doux / Safe", "Soft / Safe"),
+                    tr(
+                        lang,
+                        "Widgets & utilitaires légers uniquement. Tes navigateurs et IDE restent ouverts.",
+                        "Widgets & light helpers only. Browsers and IDEs stay open.",
+                    ),
+                    tr(lang, "Perturbation minimale", "Minimal disruption"),
+                    tr(lang, "Appliquer Doux", "Apply Soft"),
+                    false,
+                ),
+                (
+                    OptiPreset::Balanced,
+                    tr(lang, "Équilibré (Recommandé)", "Balanced (Recommended)"),
+                    tr(
+                        lang,
+                        "Plan sûr complet d'Opti : applis gourmandes armées, services sûrs, RAM auto et relance auto.",
+                        "Full safe plan: heavy background apps, safe services, auto RAM, and auto relaunch.",
+                    ),
+                    tr(lang, "Meilleur compromis", "Best balance"),
+                    tr(lang, "Appliquer Équilibré", "Apply Balanced"),
+                    true,
+                ),
+                (
+                    OptiPreset::Competitive,
+                    tr(lang, "Compétitif / Max FPS", "Competitive / Max FPS"),
+                    tr(
+                        lang,
+                        "Toutes les applis STK non-compagnons + services sûrs (hors Spooler) + réseau auto + tray auto en jeu.",
+                        "All non-companion STK apps + safe services (excl. Spooler) + auto network + auto tray in game.",
+                    ),
+                    tr(lang, "Focus performances", "Max performance"),
+                    tr(lang, "Appliquer Compétitif", "Apply Competitive"),
+                    false,
+                ),
+            ];
+
+            let mut cards = column![].spacing(8).width(Length::Fill);
+            for (preset, title, desc, tag, btn_lbl, rec) in preset_defs {
+                let preview = props.plan.map(|pl| {
+                    let (a, s, ram, vram) = auto_config::preset_preview_counts(*preset, pl);
+                    if lang == Lang::En {
+                        format!("{a} app(s) · {s} svc · +{ram} MB RAM / +{vram} MB VRAM")
+                    } else {
+                        format!("{a} appli(s) · {s} svc · +{ram} Mo RAM / +{vram} Mo VRAM")
+                    }
+                });
+
+                let mut left = column![
+                    row![
+                        text(*title).size(13.2).color(p.text),
+                        widgets::pill_badge(
+                            p,
+                            (*tag).to_string(),
+                            if *rec { Tone::Success } else { Tone::Neutral },
+                            *rec,
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+                    text(*desc).size(11.4).color(p.text_dim),
+                ]
+                .spacing(3)
+                .width(Length::Fill);
+                if let Some(prev) = preview {
+                    left = left.push(text(prev).size(11.0).color(p.accent));
+                }
+
+                let act = if *rec {
+                    OptiActionBtn::primary(*btn_lbl, OptiAction::ApplyOptiPreset(*preset))
+                } else {
+                    OptiActionBtn::secondary(*btn_lbl, OptiAction::ApplyOptiPreset(*preset))
+                };
+
+                let is_rec = *rec;
+                cards = cards.push(
+                    container(
+                        row![left, action_button(p, &act, &props.on_action, false)]
+                            .spacing(12)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding([12, 14])
+                    .width(Length::Fill)
+                    .style(move |_| theme::opti_preset_card(p, is_rec)),
+                );
+            }
+
+            let shield_note = container(
+                text(tr(
+                    lang,
+                    "Double garde active : Discord, Spotify, Blitz.gg, Overwolf, Valorant Tracker, Medal.tv et ta Whitelist ne sont JAMAIS fermés par aucun preset.",
+                    "Double guard active: Discord, Spotify, Blitz.gg, Overwolf, Valorant Tracker, Medal.tv, and your Whitelist are NEVER closed by any preset.",
+                ))
+                .size(11.3)
+                .color(p.success),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(move |_| theme::alert(p, Tone::Success));
+
+            column![cards, shield_note].spacing(10).into()
+        }
+    };
+
+    let card = container(
+        column![
+            header,
+            tabs,
+            widgets::hairline_h(p),
+            body,
+            widgets::hairline_h(p),
+            row![
+                text(tr(
+                    lang,
+                    "Astuce : appuie sur Échap pour fermer · 100 % local, zéro cloud.",
+                    "Tip: press Esc to close · 100% local, zero cloud.",
+                ))
+                .size(11.0)
+                .color(p.text_faint),
+                Space::new().width(Length::Fill),
+                button(text(tr(lang, "Fermer", "Close")).size(12.0))
+                    .padding([6, 14])
+                    .on_press(props.on_close)
+                    .style(theme::btn_secondary(p)),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12),
+    )
+    .padding(20)
+    .max_width(820.0)
+    .width(Length::Fill)
+    .style(move |_| theme::modal_card(p));
+
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .padding(20)
+        .style(move |_| theme::modal_backdrop(p))
         .into()
 }
 
 pub struct OnboardingProps<'a, M> {
-    pub handles: &'a OptiHandles,
     pub icons: &'a IconHandles,
-    pub lang: Lang,
+    pub anim: OptiAnimState,
     pub dark: bool,
+    pub lang: Lang,
     pub step: usize,
     pub elevated: bool,
     pub plan: Option<&'a AutoConfigurePlan>,
@@ -295,11 +907,13 @@ pub struct OnboardingProps<'a, M> {
     pub armed_apps_count: usize,
     pub armed_services_count: usize,
     pub auto_mode: bool,
+    pub on_poke: M,
     pub on_set_lang: fn(Lang) -> M,
     pub on_set_dark: fn(bool) -> M,
     pub on_toggle_app: fn(String) -> M,
     pub on_toggle_service: fn(String) -> M,
     pub on_toggle_defaults: fn(bool) -> M,
+    pub on_select_preset: fn(OptiPreset) -> M,
     pub on_rescan: M,
     pub on_apply_plan: M,
     pub on_relaunch_admin: M,
@@ -312,7 +926,7 @@ pub struct OnboardingProps<'a, M> {
 
 fn info_card<'a, M: 'a>(
     p: Palette,
-    icon_handle: &svg::Handle,
+    icon_handle: &iced::widget::svg::Handle,
     title: &'static str,
     desc: &'static str,
     tone: Tone,
@@ -339,12 +953,12 @@ fn info_card<'a, M: 'a>(
     .into()
 }
 
-pub fn view_onboarding_modal<'a, M: Clone + 'a>(
+pub fn view_onboarding_modal<'a, M: Clone + 'static>(
     p: Palette,
     props: OnboardingProps<'a, M>,
 ) -> Element<'a, M> {
     let lang = props.lang;
-    let total = onboarding_step_count();
+    let total = crate::gui::opti::onboarding_step_count();
     let step = props.step.min(total - 1);
 
     let mood = match step {
@@ -372,8 +986,8 @@ pub fn view_onboarding_modal<'a, M: Clone + 'a>(
             tr(lang, "Visite rapide des 6 onglets", "Quick tour of the 6 tabs"),
             tr(
                 lang,
-                "Tout est rangé au même endroit pour garder un PC léger et rapide.",
-                "Everything is organized in one place to keep your PC light and fast.",
+                "Je reste à tes côtés dans chaque onglet avec des conseils et actions en 1 clic.",
+                "I stay by your side in every tab with live tips and 1-click actions.",
             ),
         ),
         2 => (
@@ -400,14 +1014,21 @@ pub fn view_onboarding_modal<'a, M: Clone + 'a>(
             tr(lang, "Tu es prêt à jouer !", "You're ready to play!"),
             tr(
                 lang,
-                "Ta config est prête. Je reste disponible sur l'écran d'accueil à tout moment.",
-                "Your setup is ready. I'll stay right on your Home screen anytime you need me.",
+                "Ta config est prête. Je reste disponible dans la barre latérale et sur chaque onglet.",
+                "Your setup is ready. I'll stay right in your sidebar and on every tab.",
             ),
         ),
     };
 
     let top_header = row![
-        avatar(props.handles, mood, 54.0),
+        animated_avatar(
+            mood,
+            props.anim,
+            props.dark,
+            58.0,
+            true,
+            Some(props.on_poke),
+        ),
         column![
             text(title).size(19).color(p.text),
             text(subtitle).size(12.2).color(p.text_dim),
@@ -517,13 +1138,17 @@ pub fn view_onboarding_modal<'a, M: Clone + 'a>(
 
             let prefs_row = row![
                 column![
-                    text(tr(lang, "Langue", "Language")).size(11.5).color(p.text_dim),
+                    text(tr(lang, "Langue", "Language"))
+                        .size(11.5)
+                        .color(p.text_dim),
                     lang_picker,
                 ]
                 .spacing(5),
                 Space::new().width(Length::Fill),
                 column![
-                    text(tr(lang, "Thème", "Theme")).size(11.5).color(p.text_dim),
+                    text(tr(lang, "Thème", "Theme"))
+                        .size(11.5)
+                        .color(p.text_dim),
                     theme_picker,
                 ]
                 .spacing(5)
@@ -674,7 +1299,28 @@ pub fn view_onboarding_modal<'a, M: Clone + 'a>(
                 .width(Length::Fill)
                 .style(move |_| theme::alert(p, Tone::Accent));
 
-                // Bandeau rassurant compagnons protégés
+                // Sélecteur rapide de preset pour pré-cocher la liste
+                let preset_bar = row![
+                    text(tr(lang, "Présélection rapide :", "Quick preset:"))
+                        .size(11.2)
+                        .color(p.text_dim),
+                    button(text(tr(lang, "Doux", "Soft")).size(11.0))
+                        .padding([4, 10])
+                        .on_press((props.on_select_preset)(OptiPreset::Soft))
+                        .style(theme::btn_secondary(p)),
+                    button(text(tr(lang, "Équilibré ★", "Balanced ★")).size(11.0))
+                        .padding([4, 10])
+                        .on_press((props.on_select_preset)(OptiPreset::Balanced))
+                        .style(theme::btn_pill(p, true)),
+                    button(text(tr(lang, "Compétitif", "Competitive")).size(11.0))
+                        .padding([4, 10])
+                        .on_press((props.on_select_preset)(OptiPreset::Competitive))
+                        .style(theme::btn_secondary(p)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .wrap();
+
                 let mut companion_badges = row![].spacing(6);
                 for c in &plan.preserved_companions {
                     let lbl = if c.currently_running {
@@ -706,7 +1352,6 @@ pub fn view_onboarding_modal<'a, M: Clone + 'a>(
                 .width(Length::Fill)
                 .style(move |_| theme::alert(p, Tone::Success));
 
-                // Liste défilable des apps détectées & préventives
                 let mut list_col = column![].spacing(5);
                 for item in &plan.apps {
                     let checked = props.selected_apps.contains(&item.normalized_name);
@@ -787,7 +1432,7 @@ pub fn view_onboarding_modal<'a, M: Clone + 'a>(
                 }
 
                 let scroll_list = scrollable(list_col)
-                    .height(Length::Fixed(180.0))
+                    .height(Length::Fixed(165.0))
                     .width(Length::Fill)
                     .style(theme::scrollable_style(p));
 
@@ -871,9 +1516,16 @@ pub fn view_onboarding_modal<'a, M: Clone + 'a>(
                 .align_y(Alignment::Center)
                 .wrap();
 
-                column![summary_banner, protected_box, scroll_list, svc_section, apply_row]
-                    .spacing(10)
-                    .into()
+                column![
+                    summary_banner,
+                    preset_bar,
+                    protected_box,
+                    scroll_list,
+                    svc_section,
+                    apply_row
+                ]
+                .spacing(9)
+                .into()
             } else {
                 container(
                     column![
@@ -917,11 +1569,7 @@ pub fn view_onboarding_modal<'a, M: Clone + 'a>(
             info_card(
                 p,
                 &props.icons.bolt,
-                tr(
-                    lang,
-                    "2. Les 2 boutons de l'Accueil",
-                    "2. The 2 Home buttons",
-                ),
+                tr(lang, "2. Les 2 boutons de l'Accueil", "2. The 2 Home buttons"),
                 tr(
                     lang,
                     "« Activer le mode jeu » ferme tes applis armées et optimise tout. « Optimiser sans fermer d'app » nettoie RAM/VRAM/réseau/disque en gardant tes fenêtres ouvertes.",
@@ -932,15 +1580,11 @@ pub fn view_onboarding_modal<'a, M: Clone + 'a>(
             info_card(
                 p,
                 &props.icons.gamepad,
+                tr(lang, "3. Raccourcis & Centre d'aide Opti", "3. Shortcuts & Opti Help Center"),
                 tr(
                     lang,
-                    "3. Raccourcis & réglages fins",
-                    "3. Shortcuts & fine tuning",
-                ),
-                tr(
-                    lang,
-                    "Utilise Ctrl+Shift+M pour vider la RAM en jeu, ou clic droit sur l'icône près de l'horloge. Tu peux tout ajuster dans Applications et Mes Jeux.",
-                    "Press Ctrl+Shift+M to purge RAM anytime, or right-click the tray icon. Fine-tune everything anytime in Apps and My Games.",
+                    "Utilise Ctrl+Shift+M pour vider la RAM en jeu, et clique sur le widget Opti en bas à gauche pour le bilan santé, les profils et le diagnostic par symptôme.",
+                    "Press Ctrl+Shift+M to purge RAM anytime, and click the Opti widget in the bottom-left sidebar for health checks, presets, and symptom Q&A.",
                 ),
                 Tone::Protect,
             ),
@@ -1020,12 +1664,21 @@ pub fn view_onboarding_modal<'a, M: Clone + 'a>(
             )
             .padding([10, 12])
             .width(Length::Fill)
-            .style(move |_| theme::alert(p, if props.elevated { Tone::Success } else { Tone::Warning }));
+            .style(move |_| {
+                theme::alert(
+                    p,
+                    if props.elevated {
+                        Tone::Success
+                    } else {
+                        Tone::Warning
+                    },
+                )
+            });
 
             let hint = text(tr(
                 lang,
-                "Opti reste sur l'écran d'accueil, et ce tutoriel peut être relancé à tout moment depuis Paramètres.",
-                "Opti stays on your Home screen, and you can relaunch this tutorial anytime from Settings.",
+                "Opti reste dans chaque onglet et dans la barre latérale. Ce tutoriel peut être relancé à tout moment depuis Paramètres.",
+                "Opti stays in every tab and in the sidebar. You can relaunch this tutorial anytime from Settings.",
             ))
             .size(11.6)
             .color(p.text_dim);
@@ -1034,7 +1687,6 @@ pub fn view_onboarding_modal<'a, M: Clone + 'a>(
         }
     };
 
-    // Progress dots
     let mut dots = row![].spacing(6).align_y(Alignment::Center);
     for i in 0..total {
         let active = i == step;

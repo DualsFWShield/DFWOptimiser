@@ -15,7 +15,12 @@ use crate::gui::controller::{
     GuiController, NoticeTone, UiNotice, UiSnapshot, UpdateStatus, WorkerCommand,
 };
 use crate::gui::icon;
-use crate::gui::opti::{self, OnboardingProps, OptiCardProps, OptiHandles, OptiMood};
+use crate::auto_config::{self, OptiPreset};
+use crate::gui::opti::{
+    self, ContextStripProps, GamePresetKind, HubModalProps, OnboardingProps, OptiAction,
+    OptiAdvisorContext, OptiAnimState, OptiBannerMode, OptiCardProps, OptiHubTab, OptiMood,
+    OptiReaction, OptiSymptom,
+};
 use crate::gui::theme::{self, Palette, Tone};
 use crate::gui::tray::{self, TrayEvent, TrayHandle};
 use crate::gui::view_model::{
@@ -54,10 +59,79 @@ const MAX_CONTENT_WIDTH: f32 = 1200.0;
 enum AppEvent {
     StateUpdated,
     ExpireToasts,
+    OptiTick,
     GameIconsLoaded(Vec<(String, Option<Vec<u8>>)>),
     Tray(TrayEvent),
     ExportPathPicked(Option<PathBuf>),
     ImportPathPicked(Option<PathBuf>),
+}
+
+struct OptiAnimTimerState {
+    interval_ms: Option<u64>,
+    shutdown: bool,
+}
+
+struct OptiAnimTimer {
+    shared: Arc<(Mutex<OptiAnimTimerState>, Condvar)>,
+}
+
+impl OptiAnimTimer {
+    fn new(tx: UnboundedSender<AppEvent>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(OptiAnimTimerState {
+                interval_ms: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let shared_thread = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("dfw-opti-anim".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*shared_thread;
+                let mut guard = lock.lock().unwrap();
+                loop {
+                    if guard.shutdown {
+                        break;
+                    }
+                    let Some(ms) = guard.interval_ms else {
+                        guard = cvar.wait(guard).unwrap();
+                        continue;
+                    };
+                    let (next_guard, res) =
+                        cvar.wait_timeout(guard, Duration::from_millis(ms)).unwrap();
+                    guard = next_guard;
+                    if guard.shutdown {
+                        break;
+                    }
+                    if res.timed_out() && guard.interval_ms.is_some() {
+                        let _ = tx.unbounded_send(AppEvent::OptiTick);
+                    }
+                }
+            });
+        Self { shared }
+    }
+
+    fn schedule(&self, interval_ms: Option<u64>) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            if guard.interval_ms != interval_ms {
+                guard.interval_ms = interval_ms;
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
+impl Drop for OptiAnimTimer {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            guard.interval_ms = None;
+            cvar.notify_one();
+        }
+    }
 }
 
 struct ToastTimerState {
@@ -158,9 +232,17 @@ fn push_event(sink: &Arc<Mutex<EventSink>>, ev: AppEvent) {
     }
 }
 
+fn default_pref_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UiPrefs {
     dark: bool,
+    #[serde(default = "default_pref_true")]
+    opti_animations: bool,
+    #[serde(default)]
+    opti_banner_mode: OptiBannerMode,
 }
 
 fn prefs_path(config_path: &Path) -> PathBuf {
@@ -175,12 +257,16 @@ fn load_prefs(config_path: &Path) -> UiPrefs {
     std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(UiPrefs { dark: true })
+        .unwrap_or(UiPrefs {
+            dark: true,
+            opti_animations: true,
+            opti_banner_mode: OptiBannerMode::Full,
+        })
 }
 
-fn save_prefs(config_path: &Path, dark: bool) {
+fn save_prefs(config_path: &Path, prefs: &UiPrefs) {
     let path = prefs_path(config_path);
-    if let Ok(json) = serde_json::to_string_pretty(&UiPrefs { dark }) {
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
         let _ = std::fs::write(path, json);
     }
 }
@@ -215,6 +301,13 @@ fn event_stream() -> impl Stream<Item = Message> {
         if matches!(ev, AppEvent::StateUpdated) {
             while let Ok(next_ev) = rx.try_recv() {
                 if !matches!(next_ev, AppEvent::StateUpdated) {
+                    pending = Some(next_ev);
+                    break;
+                }
+            }
+        } else if matches!(ev, AppEvent::OptiTick) {
+            while let Ok(next_ev) = rx.try_recv() {
+                if !matches!(next_ev, AppEvent::OptiTick) {
                     pending = Some(next_ev);
                     break;
                 }
@@ -316,8 +409,20 @@ enum Message {
     OnboardingToggleApp(String),
     OnboardingToggleService(String),
     OnboardingToggleDefaults(bool),
+    OnboardingSelectPreset(OptiPreset),
     OnboardingApplyPlan,
-    OptiNextTip,
+    OptiPoke,
+    OptiOpenHub(OptiHubTab),
+    OptiCloseHub,
+    OptiHubTabChanged(OptiHubTab),
+    OptiQueryChanged(String),
+    OptiSelectSymptom(Option<OptiSymptom>),
+    OptiToggleTabGuide,
+    OptiToggleBannerCompact,
+    OptiSetBannerMode(OptiBannerMode),
+    OptiSetAnimations(bool),
+    OptiExecuteAction(OptiAction),
+    EscapePressed,
 }
 
 struct DfwApp {
@@ -336,7 +441,17 @@ struct DfwApp {
     logo_idle: svg::Handle,
     logo_active: svg::Handle,
     icons: IconHandles,
-    opti: OptiHandles,
+    opti_anim: OptiAnimState,
+    opti_last_tick: Instant,
+    opti_anim_timer: Option<OptiAnimTimer>,
+    opti_animations: bool,
+    opti_banner_mode: OptiBannerMode,
+    opti_tab_guide_open: bool,
+    opti_hub_open: bool,
+    opti_hub_tab: OptiHubTab,
+    opti_query: String,
+    opti_selected_symptom: Option<OptiSymptom>,
+    opti_poke_index: usize,
     onboarding_open: bool,
     onboarding_dismissed_session: bool,
     onboarding_step: usize,
@@ -562,12 +677,124 @@ impl DfwApp {
         }
     }
 
+    fn sync_opti_timer(&mut self) {
+        let should_run = !self.shutting_down
+            && self.window_id.is_some()
+            && self.window_focused
+            && self.opti_animations;
+        if !should_run {
+            if let Some(ref timer) = self.opti_anim_timer {
+                timer.schedule(None);
+            }
+            return;
+        }
+        if self.opti_anim_timer.is_none() {
+            self.opti_anim_timer = Some(OptiAnimTimer::new(self.event_tx.clone()));
+            self.opti_last_tick = Instant::now();
+        }
+        let mood = self.current_opti_mood();
+        let interval = if self.opti_anim.is_high_rate(mood)
+            || self.opti_hub_open
+            || self.onboarding_open
+        {
+            33
+        } else {
+            50
+        };
+        if let Some(ref timer) = self.opti_anim_timer {
+            timer.schedule(Some(interval));
+        }
+    }
+
+    fn current_opti_mood(&self) -> OptiMood {
+        if self.is_busy() {
+            OptiMood::Scanning
+        } else if self.snap.active {
+            OptiMood::Gaming
+        } else if !self.snap.watching {
+            OptiMood::Sleepy
+        } else if !self.snap.elevated
+            || self.snap.metrics.ram_load_percent > 80
+            || !self.snap.pending_restore_failures.is_empty()
+        {
+            OptiMood::Alert
+        } else if self.cached_armed_kill >= 3 {
+            OptiMood::Proud
+        } else {
+            OptiMood::Happy
+        }
+    }
+
+    fn save_ui_prefs(&self) {
+        let prefs = UiPrefs {
+            dark: self.dark,
+            opti_animations: self.opti_animations,
+            opti_banner_mode: self.opti_banner_mode,
+        };
+        save_prefs(&self.opts.config_path, &prefs);
+    }
+
+    fn opti_advisor_ctx<'a>(&'a self, selected_game: Option<&'a GameEntry>) -> OptiAdvisorContext<'a> {
+        OptiAdvisorContext {
+            snap: &self.snap,
+            armed_kill: self.cached_armed_kill,
+            selected_game,
+            tip_index: self.opti_tip_index,
+            busy: self.is_busy(),
+        }
+    }
+
+    fn render_opti_strip<'a>(
+        &'a self,
+        p: Palette,
+        inner_w: f32,
+        selected_game: Option<&GameEntry>,
+    ) -> Option<Element<'a, Message>> {
+        if self.opti_banner_mode == OptiBannerMode::Hidden {
+            return None;
+        }
+        let ctx = self.opti_advisor_ctx(selected_game);
+        let banner = opti::build_context_banner(
+            self.tab,
+            self.sub_apps,
+            self.sub_clean,
+            self.sub_system,
+            &ctx,
+        );
+        let guide = opti::tab_mini_guide(
+            self.tab,
+            self.sub_apps,
+            self.sub_clean,
+            self.sub_system,
+            self.lang(),
+        );
+        Some(opti::view_context_strip(
+            p,
+            ContextStripProps {
+                banner,
+                guide,
+                guide_open: self.opti_tab_guide_open,
+                compact: self.opti_banner_mode == OptiBannerMode::Compact,
+                anim: self.opti_anim.clone(),
+                dark: self.dark,
+                icons: &self.icons,
+                lang: self.lang(),
+                inner_w,
+                on_poke: Message::OptiPoke,
+                on_toggle_guide: Message::OptiToggleTabGuide,
+                on_toggle_compact: Message::OptiToggleBannerCompact,
+                on_action: Message::OptiExecuteAction,
+            },
+        ))
+    }
+
     fn open_onboarding_at(&mut self, step: usize) {
         self.onboarding_open = true;
         self.onboarding_step = step.min(opti::onboarding_step_count().saturating_sub(1));
         self.onboarding_applied_now = false;
         self.onboarding_plan_synced = false;
         self.sync_active_view_needs();
+        self.sync_opti_timer();
         self.controller.send(WorkerCommand::PreviewAutoConfigure);
     }
 
@@ -791,6 +1018,10 @@ impl DfwApp {
         for notice in pending {
             self.last_notif_seq = notice.seq;
             if self.window_id.is_some() {
+                if notice.tone == NoticeTone::Success {
+                    self.opti_anim.trigger(OptiReaction::Celebrate);
+                    self.sync_opti_timer();
+                }
                 self.push_toast(
                     format!("{} — {}", notice.title, notice.body),
                     tone_from_notice(notice.tone),
@@ -804,6 +1035,9 @@ impl DfwApp {
     fn shutdown_and_exit(&mut self) -> Task<Message> {
         if !self.shutting_down {
             self.shutting_down = true;
+            if let Some(ref timer) = self.opti_anim_timer {
+                timer.schedule(None);
+            }
             self.controller.shutdown();
             self.tray.shutdown();
             // En iced 0.14, `iced::exit()` n'arrête pas toujours la boucle d'événements
@@ -853,7 +1087,17 @@ fn boot() -> (DfwApp, Task<Message>) {
         logo_idle,
         logo_active,
         icons: IconHandles::new(),
-        opti: OptiHandles::new(),
+        opti_anim: OptiAnimState::new(prefs.opti_animations),
+        opti_last_tick: Instant::now(),
+        opti_anim_timer: None,
+        opti_animations: prefs.opti_animations,
+        opti_banner_mode: prefs.opti_banner_mode,
+        opti_tab_guide_open: false,
+        opti_hub_open: false,
+        opti_hub_tab: OptiHubTab::Checkup,
+        opti_query: String::new(),
+        opti_selected_symptom: None,
+        opti_poke_index: 0,
         onboarding_open: false,
         onboarding_dismissed_session: false,
         onboarding_step: 0,
@@ -958,6 +1202,10 @@ fn subscription(_app: &DfwApp) -> Subscription<Message> {
                 Some(Message::WindowResized(size))
             }
             iced::Event::Window(window::Event::Closed) => Some(Message::WindowClosed(id)),
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            }) => Some(Message::EscapePressed),
             _ => None,
         }),
     ])
@@ -965,6 +1213,21 @@ fn subscription(_app: &DfwApp) -> Subscription<Message> {
 
 fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
     match message {
+        Message::External(AppEvent::OptiTick) => {
+            let now = Instant::now();
+            let dt = now
+                .saturating_duration_since(app.opti_last_tick)
+                .as_secs_f32()
+                .min(0.1);
+            app.opti_last_tick = now;
+            if app.window_id.is_some() && app.window_focused && app.opti_animations {
+                app.opti_anim.advance(dt);
+                app.sync_opti_timer();
+            } else {
+                app.sync_opti_timer();
+            }
+            Task::none()
+        }
         Message::External(AppEvent::ExpireToasts) => {
             let now = Instant::now();
             app.toasts.retain(|t| t.expires_at > now);
@@ -1017,6 +1280,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                     app.window_raw_hwnd = 0;
                     app.window_focused = false;
                     app.release_hidden_ui_caches();
+                    app.sync_opti_timer();
                     app.controller.send(WorkerCommand::UpdateUiFocus {
                         hwnd: 0,
                         foreground: false,
@@ -1085,6 +1349,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.window_focused = true;
             tray::apply_dwm_dark_mode(raw, app.dark);
             tray::bring_window_to_front(raw);
+            app.sync_opti_timer();
             app.controller.send(WorkerCommand::UpdateUiFocus {
                 hwnd: raw,
                 foreground: true,
@@ -1094,6 +1359,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         Message::WindowFocusChanged(id, focused) => {
             if app.window_id == Some(id) {
                 app.window_focused = focused;
+                app.sync_opti_timer();
                 app.controller.send(WorkerCommand::UpdateUiFocus {
                     hwnd: app.window_raw_hwnd,
                     foreground: focused,
@@ -1115,6 +1381,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                 app.window_raw_hwnd = 0;
                 app.window_focused = false;
                 app.release_hidden_ui_caches();
+                app.sync_opti_timer();
                 app.controller.send(WorkerCommand::UpdateUiFocus {
                     hwnd: 0,
                     foreground: false,
@@ -1129,6 +1396,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
                 app.window_raw_hwnd = 0;
                 app.window_focused = false;
                 app.release_hidden_ui_caches();
+                app.sync_opti_timer();
                 app.controller.send(WorkerCommand::UpdateUiFocus {
                     hwnd: 0,
                     foreground: false,
@@ -1138,8 +1406,15 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             window::close(id)
         }
         Message::SelectTab(tab) => {
+            if app.tab != tab {
+                app.opti_tab_guide_open = false;
+                if app.opti_anim.reaction == OptiReaction::None {
+                    app.opti_anim.trigger(OptiReaction::Nudge);
+                }
+            }
             app.tab = tab;
             app.sync_active_view_needs();
+            app.sync_opti_timer();
             if app.refresh_view_caches() {
                 app.sync_pinned_order(false);
             }
@@ -1184,6 +1459,9 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::Goto(tab, sa, sc, ss) => {
+            if app.tab != tab || sa.is_some() || sc.is_some() || ss.is_some() {
+                app.opti_tab_guide_open = false;
+            }
             app.tab = tab;
             if let Some(v) = sa {
                 app.sub_apps = v;
@@ -1222,7 +1500,7 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
         Message::SetTheme(dark) => {
             if app.dark != dark {
                 app.dark = dark;
-                save_prefs(&app.opts.config_path, dark);
+                app.save_ui_prefs();
                 if app.window_raw_hwnd != 0 {
                     tray::apply_dwm_dark_mode(app.window_raw_hwnd, dark);
                 }
@@ -1641,6 +1919,22 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.onboarding_applied_now = false;
             Task::none()
         }
+        Message::OnboardingSelectPreset(preset) => {
+            if let Some(plan) = app.snap.auto_config_plan.as_ref() {
+                let req = auto_config::request_for_preset(preset, plan);
+                app.onboarding_selected_apps = req
+                    .selected_apps
+                    .iter()
+                    .map(|n| safety::normalize_process_name(n))
+                    .collect();
+                app.onboarding_selected_services = req.selected_services.into_iter().collect();
+                app.onboarding_apply_defaults = true;
+                app.onboarding_applied_now = false;
+                app.opti_anim.trigger(OptiReaction::Nudge);
+                app.sync_opti_timer();
+            }
+            Task::none()
+        }
         Message::OnboardingApplyPlan => {
             let selected_apps = if let Some(plan) = app.snap.auto_config_plan.as_ref() {
                 plan.apps
@@ -1662,8 +1956,243 @@ fn update(app: &mut DfwApp, message: Message) -> Task<Message> {
             app.controller.send(WorkerCommand::ApplyAutoConfigure(req));
             Task::none()
         }
-        Message::OptiNextTip => {
-            app.opti_tip_index = app.opti_tip_index.wrapping_add(1);
+        Message::OptiPoke => {
+            app.opti_anim.trigger(OptiReaction::Poke);
+            app.sync_opti_timer();
+            let quip = opti::poke_quip(app.lang(), app.opti_poke_index);
+            app.opti_poke_index = app.opti_poke_index.wrapping_add(1);
+            app.push_toast(quip, Tone::Accent);
+            Task::none()
+        }
+        Message::OptiOpenHub(tab) => {
+            app.opti_hub_open = true;
+            app.opti_hub_tab = tab;
+            app.opti_anim.trigger(OptiReaction::Poke);
+            app.sync_opti_timer();
+            if app.snap.auto_config_plan.is_none() {
+                app.controller.send(WorkerCommand::PreviewAutoConfigure);
+            }
+            Task::none()
+        }
+        Message::OptiCloseHub => {
+            app.opti_hub_open = false;
+            app.sync_opti_timer();
+            Task::none()
+        }
+        Message::OptiHubTabChanged(tab) => {
+            app.opti_hub_tab = tab;
+            if tab == OptiHubTab::Presets && app.snap.auto_config_plan.is_none() {
+                app.controller.send(WorkerCommand::PreviewAutoConfigure);
+            }
+            app.sync_opti_timer();
+            Task::none()
+        }
+        Message::OptiQueryChanged(q) => {
+            app.opti_query = q;
+            app.opti_selected_symptom = None;
+            Task::none()
+        }
+        Message::OptiSelectSymptom(sym) => {
+            app.opti_selected_symptom = sym;
+            if sym.is_some() {
+                app.opti_anim.trigger(OptiReaction::Nudge);
+                app.sync_opti_timer();
+            }
+            Task::none()
+        }
+        Message::OptiToggleTabGuide => {
+            app.opti_tab_guide_open = !app.opti_tab_guide_open;
+            Task::none()
+        }
+        Message::OptiToggleBannerCompact => {
+            app.opti_banner_mode = match app.opti_banner_mode {
+                OptiBannerMode::Full => OptiBannerMode::Compact,
+                OptiBannerMode::Compact => OptiBannerMode::Full,
+                OptiBannerMode::Hidden => OptiBannerMode::Full,
+            };
+            app.save_ui_prefs();
+            Task::none()
+        }
+        Message::OptiSetBannerMode(mode) => {
+            app.opti_banner_mode = mode;
+            if mode == OptiBannerMode::Hidden {
+                app.opti_tab_guide_open = false;
+            }
+            app.save_ui_prefs();
+            Task::none()
+        }
+        Message::OptiSetAnimations(enabled) => {
+            app.opti_animations = enabled;
+            app.opti_anim.enabled = enabled;
+            if !enabled {
+                app.opti_anim.blink_amount = 0.0;
+                app.opti_anim.reaction = OptiReaction::None;
+                app.opti_anim.reaction_progress = 0.0;
+            }
+            app.save_ui_prefs();
+            app.sync_opti_timer();
+            Task::none()
+        }
+        Message::EscapePressed => {
+            if app.opti_hub_open {
+                app.opti_hub_open = false;
+                app.sync_opti_timer();
+            } else if app.onboarding_open {
+                app.onboarding_open = false;
+                app.onboarding_dismissed_session = true;
+                app.sync_active_view_needs();
+                app.sync_opti_timer();
+            }
+            Task::none()
+        }
+        Message::OptiExecuteAction(action) => {
+            match action {
+                OptiAction::OpenHub(tab) => {
+                    app.opti_hub_open = true;
+                    app.opti_hub_tab = tab;
+                    if app.snap.auto_config_plan.is_none() {
+                        app.controller.send(WorkerCommand::PreviewAutoConfigure);
+                    }
+                    app.sync_opti_timer();
+                }
+                OptiAction::OpenOnboarding(step) => {
+                    app.opti_hub_open = false;
+                    app.open_onboarding_at(step);
+                }
+                OptiAction::Goto(tab, sa, sc, ss) => {
+                    app.opti_hub_open = false;
+                    app.opti_tab_guide_open = false;
+                    app.sync_opti_timer();
+                    return update(app, Message::Goto(tab, sa, sc, ss));
+                }
+                OptiAction::RelaunchAdmin => {
+                    return update(app, Message::RelaunchAdmin);
+                }
+                OptiAction::ActivateGameMode => {
+                    app.controller.send(WorkerCommand::ActivateNow);
+                }
+                OptiAction::RestoreGameMode => {
+                    app.controller.send(WorkerCommand::RestoreNow);
+                }
+                OptiAction::CleanRamNow => {
+                    app.controller
+                        .send(WorkerCommand::CleanMemoryNow("Opti (GUI)".to_string()));
+                }
+                OptiAction::EnableRamAntiStutter => {
+                    if !app.snap.config.memory_cleaner.clean_while_gaming {
+                        app.controller.send(WorkerCommand::ToggleCleanWhileGaming);
+                    }
+                }
+                OptiAction::LoadDisk => {
+                    app.disk_requested = true;
+                    app.controller.send(WorkerCommand::LoadDiskEntries);
+                }
+                OptiAction::ScanDiskSafe => {
+                    app.controller
+                        .send(WorkerCommand::ApplyDiskPreset(DiskCleanPreset::Default));
+                    app.controller.send(WorkerCommand::ScanDiskNow);
+                }
+                OptiAction::CleanDiskNow => {
+                    app.controller.send(WorkerCommand::CleanDiskNow);
+                }
+                OptiAction::ResetDiskPresetDefault => {
+                    app.controller
+                        .send(WorkerCommand::ApplyDiskPreset(DiskCleanPreset::Default));
+                }
+                OptiAction::AnalyzeNetwork => {
+                    app.controller.send(WorkerCommand::AnalyzeNetworkNow);
+                }
+                OptiAction::ApplyNetwork => {
+                    app.controller.send(WorkerCommand::ApplyNetworkNow);
+                }
+                OptiAction::RestoreNetwork => {
+                    app.controller.send(WorkerCommand::RestoreNetworkNow);
+                }
+                OptiAction::SetDnsPreset(preset) => {
+                    app.controller
+                        .send(WorkerCommand::SetNetworkDnsPreset(preset));
+                }
+                OptiAction::RunGamerDiagnostics => {
+                    app.controller.send(WorkerCommand::RunGamerDiagnostics);
+                }
+                OptiAction::ApplyGamerFix(id) => {
+                    app.controller.send(WorkerCommand::ApplyGamerCheckFix(id));
+                }
+                OptiAction::ArmApp { name, category } => {
+                    app.controller
+                        .send(WorkerCommand::ToggleKillByName { name, category });
+                }
+                OptiAction::ArmAllStkSafe => {
+                    app.controller.send(WorkerCommand::ArmAllStk {
+                        skip_voice_and_overlays: true,
+                    });
+                }
+                OptiAction::WhitelistApp(name) => {
+                    app.controller.send(WorkerCommand::AddToWhitelist { name });
+                }
+                OptiAction::ArmRecommendedServices => {
+                    app.controller.send(WorkerCommand::ArmRecommendedServices);
+                }
+                OptiAction::TogglePowerPlan => {
+                    app.controller.send(WorkerCommand::TogglePowerPlan);
+                }
+                OptiAction::ScanInstalledGames => {
+                    app.game_icons.clear();
+                    app.game_icons_in_flight.clear();
+                    app.controller.send(WorkerCommand::ScanInstalledGames);
+                }
+                OptiAction::ProtectCompanionsForGame(game) => {
+                    app.controller
+                        .send(WorkerCommand::ProtectCompanionsForGame(game));
+                }
+                OptiAction::ApplyGamePreset { game, kind } => {
+                    let mut prof = app
+                        .snap
+                        .config
+                        .find_game_profile(&game)
+                        .cloned()
+                        .unwrap_or_else(|| GameProfile::empty_for(game));
+                    match kind {
+                        GamePresetKind::Competitive => {
+                            prof.manage_power_plan = Some(true);
+                            prof.clean_ram_on_start = Some(true);
+                            prof.optimize_network = Some(true);
+                        }
+                        GamePresetKind::Balanced => {
+                            prof.manage_power_plan = Some(true);
+                            prof.clean_ram_on_start = Some(true);
+                            prof.optimize_network = Some(false);
+                        }
+                    }
+                    app.controller.send(WorkerCommand::UpsertGameProfile(prof));
+                }
+                OptiAction::ApplyOptiPreset(preset) => {
+                    app.controller.send(WorkerCommand::ApplyOptiPreset(preset));
+                }
+                OptiAction::SafeOptimizeBundle => {
+                    app.controller
+                        .send(WorkerCommand::ApplyOptiPreset(OptiPreset::Balanced));
+                    if app.snap.elevated {
+                        app.controller
+                            .send(WorkerCommand::CleanMemoryNow("Bilan Opti".to_string()));
+                    }
+                }
+                OptiAction::EnableWatching => {
+                    app.controller.send(WorkerCommand::SetWatching(true));
+                }
+                OptiAction::NextTip => {
+                    app.opti_tip_index = app.opti_tip_index.wrapping_add(1);
+                    app.opti_anim.trigger(OptiReaction::Nudge);
+                    app.sync_opti_timer();
+                }
+                OptiAction::CheckUpdates => {
+                    app.controller
+                        .send(WorkerCommand::CheckForUpdates { manual: true });
+                }
+                OptiAction::InstallUpdate => {
+                    app.controller.send(WorkerCommand::InstallUpdateAndRestart);
+                }
+            }
             Task::none()
         }
     }
@@ -1720,10 +2249,10 @@ fn view<'a>(app: &'a DfwApp, _id: window::Id) -> Element<'a, Message> {
         let modal = opti::view_onboarding_modal(
             p,
             OnboardingProps {
-                handles: &app.opti,
                 icons: &app.icons,
-                lang: app.lang(),
+                anim: app.opti_anim.clone(),
                 dark: app.dark,
+                lang: app.lang(),
                 step: app.onboarding_step,
                 elevated: app.snap.elevated,
                 plan: app.snap.auto_config_plan.as_deref(),
@@ -1734,11 +2263,13 @@ fn view<'a>(app: &'a DfwApp, _id: window::Id) -> Element<'a, Message> {
                 armed_apps_count: armed_apps,
                 armed_services_count: armed_services,
                 auto_mode: app.snap.config.auto_optimize_on_game_start,
+                on_poke: Message::OptiPoke,
                 on_set_lang: |l| Message::SendWorker(WorkerCommand::SetLanguage(l)),
                 on_set_dark: Message::SetTheme,
                 on_toggle_app: Message::OnboardingToggleApp,
                 on_toggle_service: Message::OnboardingToggleService,
                 on_toggle_defaults: Message::OnboardingToggleDefaults,
+                on_select_preset: Message::OnboardingSelectPreset,
                 on_rescan: Message::OnboardingRescan,
                 on_apply_plan: Message::OnboardingApplyPlan,
                 on_relaunch_admin: Message::RelaunchAdmin,
@@ -1747,6 +2278,43 @@ fn view<'a>(app: &'a DfwApp, _id: window::Id) -> Element<'a, Message> {
                 on_skip: Message::OnboardingSkip,
                 on_finish: Message::OnboardingFinish,
                 on_refine_apps: Message::OnboardingRefineApps,
+            },
+        );
+        let modal_overlay = iced::widget::opaque(modal);
+        if let Some(toasts) = toast_layer {
+            stack![base, modal_overlay, toasts].into()
+        } else {
+            stack![base, modal_overlay].into()
+        }
+    } else if app.opti_hub_open {
+        let health =
+            opti::compute_health_report(&app.snap, app.cached_armed_kill, app.lang());
+        let answers = opti::answer_help_query(
+            &app.opti_query,
+            app.opti_selected_symptom,
+            &app.snap,
+            app.cached_armed_kill,
+            app.lang(),
+        );
+        let modal = opti::view_hub_modal(
+            p,
+            HubModalProps {
+                icons: &app.icons,
+                anim: app.opti_anim.clone(),
+                dark: app.dark,
+                lang: app.lang(),
+                tab: app.opti_hub_tab,
+                health,
+                query: &app.opti_query,
+                selected_symptom: app.opti_selected_symptom,
+                answers,
+                plan: app.snap.auto_config_plan.as_deref(),
+                on_close: Message::OptiCloseHub,
+                on_poke: Message::OptiPoke,
+                on_tab: Message::OptiHubTabChanged,
+                on_query: Message::OptiQueryChanged,
+                on_symptom: Message::OptiSelectSymptom,
+                on_action: Message::OptiExecuteAction,
             },
         );
         let modal_overlay = iced::widget::opaque(modal);
@@ -2363,8 +2931,22 @@ fn view_sidebar<'a>(app: &'a DfwApp, p: Palette, rail: bool) -> Element<'a, Mess
         r.push(cfg_btn).into()
     };
 
+    let health = opti::compute_health_report(&app.snap, armed, lang);
+    let opti_widget = opti::view_sidebar_widget(
+        p,
+        app.current_opti_mood(),
+        app.opti_anim.clone(),
+        app.dark,
+        health.score,
+        health.urgent_count,
+        rail,
+        lang,
+        Message::OptiOpenHub(OptiHubTab::Checkup),
+    );
+
     let footer = column![
         widgets::hairline_h(p),
+        opti_widget,
         game_pill,
         watch_btn,
         footer_admin,
@@ -2438,7 +3020,19 @@ fn view_topbar<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
         ));
     }
 
-    let mut right = row![].spacing(4).align_y(Alignment::Center);
+    let health = opti::compute_health_report(&app.snap, app.cached_armed_kill, lang);
+    let mut right = row![opti::view_topbar_button(
+        p,
+        app.current_opti_mood(),
+        app.opti_anim.clone(),
+        app.dark,
+        health.score,
+        health.urgent_count,
+        lang,
+        Message::OptiOpenHub(OptiHubTab::Checkup),
+    )]
+    .spacing(4)
+    .align_y(Alignment::Center);
     if !app.snap.elevated {
         right = right.push(icon_square_btn(
             p,
@@ -3150,119 +3744,27 @@ fn view_dashboard<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         .into()
     });
 
-    let opti_mood = if app.snap.active {
-        OptiMood::Gaming
-    } else if busy {
-        OptiMood::Scanning
-    } else if kill_count > 0 && app.snap.metrics.ram_load_percent < 75 {
-        OptiMood::Proud
-    } else {
-        OptiMood::Happy
-    };
-    let (opti_title, opti_msg): (String, String) = if !app.snap.elevated {
-        (
-            tr(
-                lang,
-                "Mode standard actif",
-                "Standard mode active",
-            )
-            .to_string(),
-            tr(
-                lang,
-                "Relance DFWOptimizer en administrateur depuis Paramètres pour activer le nettoyeur RAM et les services Windows.",
-                "Relaunch DFWOptimizer as Administrator from Settings to enable RAM cleaning and Windows services.",
-            )
-            .to_string(),
-        )
-    } else if app.snap.active {
-        (
-            tr(
-                lang,
-                "Mode jeu actif — performances maximales !",
-                "Game Mode active — peak performance!",
-            )
-            .to_string(),
-            tr(
-                lang,
-                "Tes applis compagnon (Discord, Spotify, Blitz, Overwolf, Valorant Tracker) restent protégées. Je restaure tout dès que tu quittes.",
-                "Your in-game companions (Discord, Spotify, Blitz, Overwolf, Valorant Tracker) stay protected. Everything restores when you exit.",
-            )
-            .to_string(),
-        )
-    } else if kill_count <= 2 {
-        (
-            tr(
-                lang,
-                "Envie d'une configuration rapide ?",
-                "Want a quick automatic setup?",
-            )
-            .to_string(),
-            tr(
-                lang,
-                "Clique sur « Config auto » : je détecte tes applis gourmandes sûres à fermer tout en protégeant tes outils en jeu.",
-                "Click \"Auto config\": I'll detect safe background apps to close while protecting all your in-game tools.",
-            )
-            .to_string(),
-        )
-    } else if app.snap.metrics.ram_load_percent > 80 {
-        (
-            tr(
-                lang,
-                "Mémoire bien chargée !",
-                "Memory usage is high!",
-            )
-            .to_string(),
-            if lang == Lang::En {
-                format!(
-                    "RAM is at {}%. Try \"Clean RAM\" or press Ctrl+Shift+M to free memory right away.",
-                    app.snap.metrics.ram_load_percent
-                )
-            } else {
-                format!(
-                    "La RAM est à {} %. Lance « Nettoyer RAM » ou appuie sur Ctrl+Shift+M pour libérer de l'espace tout de suite.",
-                    app.snap.metrics.ram_load_percent
-                )
-            },
-        )
-    } else if app.snap.detected_game_process.is_some() {
-        (
-            tr(
-                lang,
-                "Jeu détecté !",
-                "Game detected!",
-            )
-            .to_string(),
-            if lang == Lang::En {
-                format!(
-                    "{} is running. Enable Game Mode or let auto mode handle it.",
-                    app.snap.detected_game
-                )
-            } else {
-                format!(
-                    "{} est ouvert. Active le mode jeu ou laisse le mode auto s'en occuper.",
-                    app.snap.detected_game
-                )
-            },
-        )
-    } else {
-        (
-            tr(lang, "Le saviez-vous ?", "Did you know?").to_string(),
-            opti::home_tip(lang, app.opti_tip_index).to_string(),
-        )
-    };
+    let health = opti::compute_health_report(&app.snap, kill_count, lang);
+    let ctx = app.opti_advisor_ctx(None);
+    let banner = opti::build_context_banner(
+        NavTab::Dashboard,
+        app.sub_apps,
+        app.sub_clean,
+        app.sub_system,
+        &ctx,
+    );
     let opti_home_card = opti::view_home_card(
         p,
         OptiCardProps {
-            handles: &app.opti,
-            mood: opti_mood,
-            game_active: app.snap.active,
-            title: opti_title,
-            message: opti_msg,
+            banner,
+            anim: app.opti_anim.clone(),
+            dark: app.dark,
+            health_score: health.score,
             lang,
             inner_w,
-            on_next_tip: Message::OptiNextTip,
-            on_auto_config: Message::OpenOnboarding(2),
-            on_open_guide: Message::OpenOnboarding(0),
+            on_poke: Message::OptiPoke,
+            on_open_hub: Message::OptiOpenHub(OptiHubTab::Checkup),
+            on_action: Message::OptiExecuteAction,
         },
     );
 
@@ -3630,7 +4132,11 @@ fn view_apps_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, 
         AppsSubTab::Whitelist => view_global_whitelist(app, p),
     };
 
-    column![header, subtabs, body].spacing(14).width(Length::Fill).into()
+    let mut col = column![header, subtabs].spacing(14).width(Length::Fill);
+    if let Some(strip) = app.render_opti_strip(p, inner_w, None) {
+        col = col.push(strip);
+    }
+    col.push(body).into()
 }
 
 fn view_analyzer<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
@@ -4372,8 +4878,13 @@ fn view_games_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a,
     .spacing(12)
     .align_y(Alignment::Center);
 
+    let selected_game = app.current_selected_game_ref();
     let body = view_game_whitelist(app, p, inner_w);
-    column![header, body].spacing(14).width(Length::Fill).into()
+    let mut col = column![header].spacing(14).width(Length::Fill);
+    if let Some(strip) = app.render_opti_strip(p, inner_w, selected_game.as_ref()) {
+        col = col.push(strip);
+    }
+    col.push(body).into()
 }
 
 fn view_game_whitelist<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
@@ -5022,7 +5533,11 @@ fn view_cleaning_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
         CleanSubTab::Disk => view_disk(app, p),
     };
 
-    column![header, subtabs, body].spacing(14).width(Length::Fill).into()
+    let mut col = column![header, subtabs].spacing(14).width(Length::Fill);
+    if let Some(strip) = app.render_opti_strip(p, inner_w, None) {
+        col = col.push(strip);
+    }
+    col.push(body).into()
 }
 
 fn view_ram<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a, Message> {
@@ -5583,7 +6098,11 @@ fn view_system_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<'a
         SystemSubTab::GamerCheck => view_gamer_check(app, p),
     };
 
-    column![header, subtabs, body].spacing(14).width(Length::Fill).into()
+    let mut col = column![header, subtabs].spacing(14).width(Length::Fill);
+    if let Some(strip) = app.render_opti_strip(p, inner_w, None) {
+        col = col.push(strip);
+    }
+    col.push(body).into()
 }
 
 fn view_gamer_check<'a>(app: &'a DfwApp, p: Palette) -> Element<'a, Message> {
@@ -6600,62 +7119,145 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
     .width(Length::Fill)
     .style(move |_| theme::card(p));
 
-    let opti_settings_card = container(
+    let banner_mode_picker = container(
         row![
-            opti::avatar(&app.opti, OptiMood::Happy, 40.0),
-            column![
-                text(tr(
-                    lang,
-                    "Assistant Opti & Configuration guidée",
-                    "Opti Assistant & Guided Setup",
-                ))
-                .size(14)
-                .color(p.text),
-                text(tr(
-                    lang,
-                    "Relance la visite guidée ou laisse Opti scanner ton PC pour armer les applis sûres tout en protégeant Discord, Spotify, Blitz.gg, Overwolf et Valorant Tracker.",
-                    "Relaunch the guided tour or let Opti scan your PC to arm safe apps while protecting Discord, Spotify, Blitz.gg, Overwolf, and Valorant Tracker.",
-                ))
-                .size(11.8)
-                .color(p.text_dim),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
+            text_btn(
+                p,
+                tr(lang, "Complet", "Full"),
+                None,
+                BtnKind::Seg(app.opti_banner_mode == OptiBannerMode::Full),
+                BtnSize::Compact,
+                false,
+                Some(Message::OptiSetBannerMode(OptiBannerMode::Full)),
+                tr(lang, "Afficher Opti complet dans chaque onglet.", "Show full Opti banner in every tab."),
+            ),
+            text_btn(
+                p,
+                tr(lang, "Compact", "Compact"),
+                None,
+                BtnKind::Seg(app.opti_banner_mode == OptiBannerMode::Compact),
+                BtnSize::Compact,
+                false,
+                Some(Message::OptiSetBannerMode(OptiBannerMode::Compact)),
+                tr(lang, "Afficher Opti sur une ligne compacte.", "Show compact one-line Opti banner."),
+            ),
+            text_btn(
+                p,
+                tr(lang, "Masqué", "Hidden"),
+                None,
+                BtnKind::Seg(app.opti_banner_mode == OptiBannerMode::Hidden),
+                BtnSize::Compact,
+                false,
+                Some(Message::OptiSetBannerMode(OptiBannerMode::Hidden)),
+                tr(lang, "Masquer les bandeaux contextuels (widget sidebar toujours actif).", "Hide tab banners (sidebar widget stays active)."),
+            ),
+        ]
+        .spacing(2),
+    )
+    .padding(3)
+    .style(move |_| theme::segmented_wrap(p));
+
+    let opti_settings_card = container(
+        column![
             row![
-                text_btn(
-                    p,
-                    tr(lang, "Relancer le tutoriel (Opti)", "Relaunch tutorial (Opti)"),
-                    None,
-                    BtnKind::Secondary,
-                    BtnSize::Regular,
-                    false,
-                    Some(Message::OpenOnboarding(0)),
-                    tr(
-                        lang,
-                        "Revoir le tutoriel de bienvenue étape par étape.",
-                        "Replay the step-by-step welcome tutorial.",
-                    ),
+                opti::animated_avatar(
+                    app.current_opti_mood(),
+                    app.opti_anim.clone(),
+                    app.dark,
+                    48.0,
+                    true,
+                    Some(Message::OptiPoke),
                 ),
-                text_btn(
-                    p,
-                    tr(lang, "Configurateur automatique", "Auto configurator"),
-                    Some(&app.icons.bolt),
-                    BtnKind::Restore,
-                    BtnSize::Regular,
-                    false,
-                    Some(Message::OpenOnboarding(2)),
-                    tr(
+                column![
+                    text(tr(
                         lang,
-                        "Ouvrir directement le scan automatique d'Opti.",
-                        "Open Opti's automatic PC scan directly.",
+                        "Assistant Opti & Configuration guidée",
+                        "Opti Assistant & Guided Setup",
+                    ))
+                    .size(14)
+                    .color(p.text),
+                    text(tr(
+                        lang,
+                        "Anime Opti, règle sa présence dans les 6 onglets, ouvre le Centre d'aide ou relance le scan automatique (compagnons protégés).",
+                        "Animate Opti, tune tab banners across all 6 tabs, open the Help Center, or relaunch auto scan (companions protected).",
+                    ))
+                    .size(11.8)
+                    .color(p.text_dim),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                row![
+                    text_btn(
+                        p,
+                        tr(lang, "Centre d'aide", "Help Center"),
+                        None,
+                        BtnKind::Secondary,
+                        BtnSize::Regular,
+                        false,
+                        Some(Message::OptiOpenHub(OptiHubTab::Checkup)),
+                        tr(lang, "Ouvrir le bilan santé, Demander à Opti et les profils.", "Open health checkup, Ask Opti, and presets."),
                     ),
-                ),
+                    text_btn(
+                        p,
+                        tr(lang, "Relancer le tutoriel", "Relaunch tutorial"),
+                        None,
+                        BtnKind::Secondary,
+                        BtnSize::Regular,
+                        false,
+                        Some(Message::OpenOnboarding(0)),
+                        tr(
+                            lang,
+                            "Revoir le tutoriel de bienvenue étape par étape.",
+                            "Replay the step-by-step welcome tutorial.",
+                        ),
+                    ),
+                    text_btn(
+                        p,
+                        tr(lang, "Configurateur auto", "Auto configurator"),
+                        Some(&app.icons.bolt),
+                        BtnKind::Restore,
+                        BtnSize::Regular,
+                        false,
+                        Some(Message::OpenOnboarding(2)),
+                        tr(
+                            lang,
+                            "Ouvrir directement le scan automatique d'Opti.",
+                            "Open Opti's automatic PC scan directly.",
+                        ),
+                    ),
+                ]
+                .spacing(8)
+                .wrap(),
             ]
-            .spacing(8)
+            .spacing(12)
+            .align_y(Alignment::Center),
+            widgets::hairline_h(p),
+            widgets::setting_row(
+                p,
+                tr(lang, "Animations d'Opti", "Opti animations").to_string(),
+                Some(
+                    tr(
+                        lang,
+                        "Respiration, clignement, suivi des yeux et célébrations (coupées automatiquement à 0 Hz quand la fenêtre est fermée ou sans focus).",
+                        "Breathing, blinking, eye-tracking, and celebrations (automatically paused at 0 Hz when closed or unfocused).",
+                    )
+                    .to_string(),
+                ),
+                app.opti_animations,
+                Some(Message::OptiSetAnimations),
+            ),
+            row![
+                text(tr(lang, "Affichage dans les onglets", "Banner style across tabs"))
+                    .size(12.5)
+                    .color(p.text)
+                    .width(Length::Fill),
+                banner_mode_picker,
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
             .wrap(),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center),
+        .spacing(12),
     )
     .padding(16)
     .width(Length::Fill)
@@ -6664,9 +7266,16 @@ fn view_settings_page<'a>(app: &'a DfwApp, p: Palette, inner_w: f32) -> Element<
     let updates_card = view_updates_card(app, p);
     let logs_card = view_logs_card(app, p);
 
-    column![header, opti_settings_card, top_grid, updates_card, relaunch_card, logs_card]
-        .spacing(14)
-        .width(Length::Fill)
+    let mut page_col = column![header].spacing(14).width(Length::Fill);
+    if let Some(strip) = app.render_opti_strip(p, inner_w, None) {
+        page_col = page_col.push(strip);
+    }
+    page_col
+        .push(opti_settings_card)
+        .push(top_grid)
+        .push(updates_card)
+        .push(relaunch_card)
+        .push(logs_card)
         .into()
 }
 
@@ -7125,6 +7734,7 @@ pub fn run(mut opts: GuiOptions) -> Result<(), String> {
                     return Ok(());
                 }
                 AppEvent::ExpireToasts
+                | AppEvent::OptiTick
                 | AppEvent::GameIconsLoaded(_)
                 | AppEvent::ExportPathPicked(_)
                 | AppEvent::ImportPathPicked(_) => {}
