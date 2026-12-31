@@ -2320,6 +2320,7 @@ fn handle_opti_chat_prompt(app: &mut DfwApp, prompt: String) -> Task<Message> {
         text: prompt,
         executed_badge: None,
         actions: Vec::new(),
+        turn_ctx: None,
     });
     app.opti_chat_mood = Some(reply.mood);
     let has_auto = !reply.auto_actions.is_empty();
@@ -2328,6 +2329,7 @@ fn handle_opti_chat_prompt(app: &mut DfwApp, prompt: String) -> Task<Message> {
         text: reply.text,
         executed_badge: reply.executed_badge,
         actions: reply.suggested_buttons,
+        turn_ctx: reply.turn_ctx,
     });
     if app.opti_chat_messages.len() > 40 {
         let drop_n = app.opti_chat_messages.len() - 40;

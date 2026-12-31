@@ -578,9 +578,10 @@ const resetChatWelcome = (lang) => {
     sender: 'opti',
     badge: null,
     text: lang === 'en'
-      ? 'Hey! Talk naturally to test live: "which app uses the most?", "kill useless apps", "which apps eat lots of RAM?", or even "overclock my GPU" to see how I explain limits.'
-      : 'Salut ! Parle-moi naturellement : « quelle app consomme le plus ? », « vire les apps inutiles », « quelles apps bouffent beaucoup de RAM ? » ou même « overclock mon GPU » pour voir comment je signale mes limites.'
+      ? 'Hey! Talk naturally to test live: "which app uses the most?", "optimize my RAM and clean disk", "remove Freecode, Antigravity and OBS from Valorant whitelist", or even "overclock my GPU".'
+      : 'Salut ! Parle-moi naturellement : « quelle app consomme le plus ? », « optimise ma RAM et nettoie le disque », « retire Freecode, Antigravity et OBS de la whitelist Valorant » ou « overclock mon GPU ».'
   }];
+  state.lastChatContext = null;
   renderOptiChat();
 };
 
@@ -628,15 +629,68 @@ const detectDemoUnsupported = (norm, loose, en) => {
   return null;
 };
 
-const handleDemoChatPrompt = (rawPrompt) => {
-  const trimmed = rawPrompt.trim();
-  if (!trimmed) return;
-  const lang = state.getLang();
-  const en = lang === 'en';
+const DEMO_CLAUSE_STARTER = /^(optimis|netoi|purge|vide|liber|boost|activ|desactiv|aret|coup|bais|redui|pas|met|chang|test|analys|scan|verif|lanc|ouvr|restaur|remet|rouvr|proteg|whitelist|retir|enlev|supprim|ajout|ferm|tue|vir|degag|arm|desarm|appliq|fais|clean|optimiz|enabl|disabl|start|stop|restor|set|switch|check|run|open|protect|remov|add|clos|kil)/;
+
+const splitDemoCompound = (raw) => {
+  const parts = raw
+    .replaceAll('\n', ';')
+    .split(/\s*(?:;|\bet puis\b|\bpuis\b|\bensuite\b|\band then\b|\bthen\b)\s*/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const out = [];
+  for (const part of parts) {
+    let remaining = part;
+    while (out.length < 4) {
+      const m = remaining.match(/\s+(?:et|and)\s+|,\s*/i);
+      if (!m || m.index === undefined) break;
+      const left = remaining.slice(0, m.index).trim();
+      const right = remaining.slice(m.index + m[0].length).trim();
+      const rightLoose = collapseDoubleLetters(normalizeChatText(right));
+      const leftLoose = collapseDoubleLetters(normalizeChatText(left));
+      if (left.split(/\s+/).length >= 2 && DEMO_CLAUSE_STARTER.test(rightLoose)) {
+        out.push(left);
+        remaining = right;
+      } else if (/(optimis|netoi|purge|vide|liber|clean)/.test(leftLoose) && /^(?:ma |mon |mes |la |le |les |my |the )?(?:ram|memoire|memory|disque|disk|cache|vram|reseau|network|ping|services?)$/.test(rightLoose) && !/whitelist/.test(leftLoose)) {
+        const leadVerb = left.split(/\s+/)[0];
+        out.push(left);
+        remaining = `${leadVerb} ${right}`;
+      } else {
+        break;
+      }
+    }
+    if (remaining.trim()) out.push(remaining.trim());
+  }
+  return out.slice(0, 5);
+};
+
+const evaluateDemoClause = (trimmed, lang, en) => {
   const norm = normalizeChatText(trimmed);
   const loose = collapseDoubleLetters(norm);
 
-  state.chatMessages.push({ sender: 'user', badge: null, text: trimmed });
+  // Suivi anaphorique ("Retire Antigravity aussi", "Et OBS aussi")
+  if (state.lastChatContext?.type === 'game_whitelist'
+    && !/(whitelist|liste blanche|ram|vram|disque|disk|reseau|ping|dns|mode jeu|service)/.test(loose)
+    && (/\b(aussi|egalement|pareil|also|too|same)\b/.test(norm) || /^(et|and)\s+/i.test(norm))) {
+    const cleaned = norm
+      .replaceAll(/\b(retire|enleve|supprime|remove|ajoute|add|protege|protect|aussi|egalement|pareil|also|too|same|et|and)\b/g, ' ')
+      .replaceAll(/\s+/g, ' ')
+      .trim();
+    if (cleaned.length >= 2) {
+      const gameLabel = state.lastChatContext.gameLabel;
+      const isAdd = /\b(ajoute|add|protege|protect)\b/.test(norm);
+      return {
+        mood: 'proud',
+        badge: en ? `Whitelist ${gameLabel}` : `Whitelist ${gameLabel}`,
+        text: isAdd
+          ? (en
+            ? `Added ${cleaned} to ${gameLabel}'s whitelist too (in the Windows app, saved directly to config.json)!`
+            : `Ajouté ${cleaned} à la whitelist de ${gameLabel} aussi (dans l’app Windows, enregistré directement dans config.json) !`)
+          : (en
+            ? `Follow-up understood! Removed ${cleaned} from ${gameLabel}'s whitelist too (verified live in the Windows app)!`
+            : `Suivi compris ! Retiré ${cleaned} de la whitelist de ${gameLabel} aussi (vérifié en direct dans l’app Windows) !`)
+      };
+    }
+  }
 
   const isKillVerb = /(vire|tue|degage|bute|ferme|stope|coupe|enleve|kill|close|nuke|menage)/.test(loose);
   const isBulkUseless = /(inutile|sert a rien|servent a rien|superflu|tout ce qui|toutes? les? ap|bloat|junk|useles|unecesary|menage|gourmand|lourd)/.test(loose);
@@ -794,12 +848,21 @@ const handleDemoChatPrompt = (rawPrompt) => {
         : 'Dans l’app, dis « passe le DNS sur Cloudflare » ou « teste mon réseau » : scan ICMP (< 1 s) et tweaks réversibles.'
     };
   } else if (/(retire|enleve|supprime|remove|ajoute|add|protege|protect)/.test(loose) && /(whitelist|liste blanche)/.test(loose) && /(du jeux?|de jeu|for |from |valorant|lol|league|cs2|fortnite|minecraft|roblox|apex)/.test(norm)) {
+    const gameMatch = norm.match(/\b(valorant|league of legends|league|lol|cs2|fortnite|minecraft|roblox|apex)\b/);
+    const gameLabel = gameMatch ? gameMatch[1].toUpperCase() : (en ? 'GAME' : 'JEU');
+    const itemsPart = norm
+      .replaceAll(/\b(de la|dans la|a la|from the|from|to the|to|du jeux?|de jeu|whitelist|liste blanche|retire|enleve|supprime|remove|ajoute|add|protege|protect|pour|for|valorant|league of legends|league|lol|cs2|fortnite|minecraft|roblox|apex)\b/g, ' ')
+      .split(/\s*(?:,|\bet\b|\band\b|\+|&|\/)\s*/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2);
+    state.lastChatContext = { type: 'game_whitelist', gameLabel };
+    const listLabel = itemsPart.length > 0 ? itemsPart.join(', ') : (en ? 'selected apps' : 'applis sélectionnées');
     reply = {
       mood: 'proud',
-      badge: en ? 'Per-game whitelist' : 'Whitelist par jeu',
+      badge: en ? `Whitelist ${gameLabel}` : `Whitelist ${gameLabel}`,
       text: en
-        ? 'In the Windows app, I update that exact game’s whitelist (not the global one) and verify that the entry actually exists before confirming!'
-        : 'Dans l’app Windows, je modifie directement la whitelist exacte de ce jeu (pas la globale) et je vérifie que l’entrée existe vraiment avant de confirmer !'
+        ? `Batch per-game whitelist understood (${gameLabel}): ${listLabel}. In the Windows app, each entry is verified live — and follow-ups like "remove Antigravity too" keep the same game!`
+        : `Whitelist par jeu comprise (${gameLabel}) : ${listLabel}. Dans l’app Windows, chaque entrée est vérifiée en direct — et un suivi comme « retire Antigravity aussi » garde le même jeu !`
     };
   } else if (/(discord|spotify|blitz|overwolf|medal|proteg)/.test(norm)) {
     reply = {
@@ -814,16 +877,16 @@ const handleDemoChatPrompt = (rawPrompt) => {
       mood: 'happy',
       badge: null,
       text: en
-        ? 'Try: "which app uses the most?", "which apps eat lots of RAM?", "kill useless apps", "enable game mode", "protect Discord", or ask "overclock my GPU" to see how I report limits.'
-        : 'Essaie : « quelle app consomme le plus ? », « quelles apps bouffent ma RAM ? », « vire les apps inutiles », « active le mode jeu », « protège Discord », ou « overclock mon GPU » pour tester mes limites.'
+        ? 'Try: "optimize my RAM and clean disk", "remove Freecode, Antigravity and OBS from Valorant whitelist", "remove X too", or ask "overclock my GPU" to see how I report limits.'
+        : 'Essaie : « optimise ma RAM et nettoie le disque », « retire Freecode, Antigravity et OBS de la whitelist Valorant », « retire X aussi », ou « overclock mon GPU » pour tester mes limites.'
     };
   } else if (/\b(salut|bonjour|coucou|yo|hello|hey|hi)\b/.test(norm)) {
     reply = {
       mood: 'happy',
       badge: null,
       text: en
-        ? 'Hey! Ask me what uses the most resources, tell me to kill useless apps, or test a limit like "overclock my GPU"!'
-        : 'Salut ! Demande-moi quelle app consomme le plus, dis-moi de virer les apps inutiles, ou teste une limite comme « overclock mon GPU » !'
+        ? 'Hey! Ask me what uses the most resources, chain multiple actions ("optimize my RAM and clean disk"), or test a limit like "overclock my GPU"!'
+        : 'Salut ! Demande-moi quelle app consomme le plus, enchaîne plusieurs actions (« optimise ma RAM et nettoie le disque »), ou teste une limite comme « overclock mon GPU » !'
     };
   } else if (/\b(merci|thanks|thank|top|super|genial|parfait)\b/.test(norm)) {
     reply = {
@@ -836,8 +899,34 @@ const handleDemoChatPrompt = (rawPrompt) => {
       mood: 'thinking',
       badge: null,
       text: en
-        ? 'I can’t do that (either unrecognized phrasing or outside DFWOptimizer’s scope). Try "which app uses the most?", "kill useless apps", "enable game mode", or "ping"!'
-        : 'Je ne peux pas faire cette demande (formulation non reconnue ou hors périmètre de DFWOptimizer). Essaie « quelle app consomme le plus ? », « vire les apps inutiles », « active le mode jeu » ou « ping » !'
+        ? 'I can’t do that (either unrecognized phrasing or outside DFWOptimizer’s scope). Try "which app uses the most?", "optimize my RAM and clean disk", "enable game mode", or "ping"!'
+        : 'Je ne peux pas faire cette demande (formulation non reconnue ou hors périmètre de DFWOptimizer). Essaie « quelle app consomme le plus ? », « optimise ma RAM et nettoie le disque », « active le mode jeu » ou « ping » !'
+    };
+  }
+  return reply;
+};
+
+const handleDemoChatPrompt = (rawPrompt) => {
+  const trimmed = rawPrompt.trim();
+  if (!trimmed) return;
+  const lang = state.getLang();
+  const en = lang === 'en';
+
+  state.chatMessages.push({ sender: 'user', badge: null, text: trimmed });
+
+  const clauses = splitDemoCompound(trimmed);
+  let reply;
+  if (clauses.length <= 1) {
+    reply = evaluateDemoClause(trimmed, lang, en);
+  } else {
+    const subReplies = clauses.map((c) => evaluateDemoClause(c, lang, en));
+    const badges = [...new Set(subReplies.map((r) => r.badge).filter(Boolean))];
+    reply = {
+      mood: subReplies.some((r) => r.mood === 'alert') ? 'alert'
+        : subReplies.some((r) => r.mood === 'gaming') ? 'gaming'
+          : subReplies.some((r) => r.mood === 'scanning') ? 'scanning' : 'proud',
+      badge: badges.length ? badges.join(' · ') : null,
+      text: subReplies.map((r) => `• ${r.text}`).join('\n')
     };
   }
 

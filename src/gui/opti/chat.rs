@@ -25,12 +25,30 @@ pub enum ChatSender {
     Opti,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatActionKind {
+    RemoveWhitelist { game: Option<(String, String)> },
+    AddWhitelist { game: Option<(String, String)> },
+    AddKill { game: Option<(String, String)> },
+    RemoveKill { game: Option<(String, String)> },
+    AddRelaunchExclusion,
+    RemoveRelaunchExclusion,
+    InspectWhitelist { game: Option<(String, String)> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTurnContext {
+    pub kind: ChatActionKind,
+    pub last_apps: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct OptiChatMessage {
     pub sender: ChatSender,
     pub text: String,
     pub executed_badge: Option<String>,
     pub actions: Vec<OptiActionBtn>,
+    pub turn_ctx: Option<ChatTurnContext>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,17 +58,18 @@ pub struct ChatReply {
     pub executed_badge: Option<String>,
     pub auto_actions: Vec<OptiAction>,
     pub suggested_buttons: Vec<OptiActionBtn>,
+    pub turn_ctx: Option<ChatTurnContext>,
 }
 
 pub fn welcome_message(snap: &UiSnapshot, lang: Lang) -> OptiChatMessage {
     let text = if lang == Lang::En {
         format!(
-            "Hey! I'm Opti (local PC assistant, RAM at {}%). Ask me naturally — e.g. \"which app uses the most?\", \"kill useless apps\", \"which apps eat lots of RAM?\", \"protect OBS\", or \"set DNS to Cloudflare\". If DFWOptimizer can't do something, I'll tell you honestly!",
+            "Hey! I'm Opti (local PC assistant, RAM at {}%). Ask me naturally — e.g. \"which app uses the most?\", \"kill useless apps\", \"optimize my RAM and clean disk\", \"protect OBS\", or \"set DNS to Cloudflare\". If DFWOptimizer can't do something, I'll tell you honestly!",
             snap.metrics.ram_load_percent
         )
     } else {
         format!(
-            "Salut ! Je suis Opti (assistant PC 100 % local, RAM à {} %). Parle-moi naturellement : « quelle app consomme le plus ? », « vire les apps inutiles », « quelles apps bouffent ma RAM ? », « protège OBS » ou « passe le DNS sur Cloudflare ». Si DFWOptimizer ne peut pas faire une action, je te le dirai clairement !",
+            "Salut ! Je suis Opti (assistant PC 100 % local, RAM à {} %). Parle-moi naturellement : « quelle app consomme le plus ? », « vire les apps inutiles », « optimise ma RAM et nettoie le disque », « protège OBS » ou « passe le DNS sur Cloudflare ». Si DFWOptimizer ne peut pas faire une action, je te le dirai clairement !",
             snap.metrics.ram_load_percent
         )
     };
@@ -59,6 +78,7 @@ pub fn welcome_message(snap: &UiSnapshot, lang: Lang) -> OptiChatMessage {
         text,
         executed_badge: None,
         actions: Vec::new(),
+        turn_ctx: None,
     }
 }
 
@@ -818,11 +838,153 @@ fn find_known_app_in_text(text: &str, snap: &UiSnapshot) -> Option<(String, Reso
     None
 }
 
-fn extract_target_app(
-    norm: &str,
+fn normalize_preserving_separators(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        let mapped = match lower {
+            'à' | 'â' | 'ä' | 'á' | 'ã' | 'À' | 'Â' | 'Ä' | 'Á' | 'Ã' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'î' | 'ï' | 'í' | 'ì' | 'Î' | 'Ï' | 'Í' | 'Ì' => 'i',
+            'ô' | 'ö' | 'ó' | 'ò' | 'õ' | 'Ô' | 'Ö' | 'Ó' | 'Ò' | 'Õ' => 'o',
+            'ù' | 'û' | 'ü' | 'ú' | 'Ù' | 'Û' | 'Ü' | 'Ú' => 'u',
+            'ç' | 'Ç' => 'c',
+            'œ' | 'Œ' => 'o',
+            '’' | '`' => '\'',
+            ',' | ';' | '+' | '&' | '/' => {
+                out.push_str(" , ");
+                continue;
+            }
+            c if c.is_ascii_alphanumeric() || c == '\'' || c == '.' || c == '-' => c,
+            _ => ' ',
+        };
+        out.push(mapped);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn resolve_single_app_token(
+    tok: &str,
     snap: &UiSnapshot,
     target_game: Option<&(String, String)>,
-) -> Option<(String, ResourceCategory)> {
+) -> (String, ResourceCategory) {
+    if let Some((game_exe, _)) = target_game {
+        let gnorm = safety::normalize_process_name(game_exe);
+        if let Some(gw) = snap
+            .config
+            .game_whitelists
+            .iter()
+            .find(|g| safety::normalize_process_name(&g.game) == gnorm)
+        {
+            if let Some(stored) = resolve_stored_process(tok, &gw.processes) {
+                return (stored, ResourceCategory::Ram);
+            }
+        }
+        if let Some(gp) = snap
+            .config
+            .game_profiles
+            .iter()
+            .find(|g| safety::normalize_process_name(&g.game) == gnorm)
+        {
+            if let Some(stored) = resolve_stored_process(tok, &gp.extra_kill_processes) {
+                return (stored, ResourceCategory::Ram);
+            }
+        }
+    }
+    if let Some(stored) = resolve_stored_process(tok, &snap.config.whitelist_processes) {
+        return (stored, ResourceCategory::Ram);
+    }
+    let kill_names: Vec<String> = snap
+        .config
+        .kill_processes
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    if let Some(stored) = resolve_stored_process(tok, &kill_names) {
+        let cat = snap
+            .config
+            .kill_processes
+            .iter()
+            .find(|r| r.name == stored)
+            .map(|r| r.category)
+            .unwrap_or(ResourceCategory::Ram);
+        return (stored, cat);
+    }
+    if let Some(stored) = resolve_stored_process(tok, &snap.config.relaunch_exclusions) {
+        return (stored, ResourceCategory::Ram);
+    }
+    let analyzed_names: Vec<String> = snap
+        .analyzed_apps
+        .iter()
+        .map(|a| a.name.clone())
+        .collect();
+    if let Some(stored) = resolve_stored_process(tok, &analyzed_names) {
+        let cat = snap
+            .analyzed_apps
+            .iter()
+            .find(|a| a.name == stored)
+            .map(|a| a.suggested_category)
+            .unwrap_or(ResourceCategory::Ram);
+        return (stored, cat);
+    }
+    let proc_name = if tok.ends_with(".exe") {
+        tok.to_string()
+    } else {
+        format!("{tok}.exe")
+    };
+    (proc_name, ResourceCategory::Ram)
+}
+
+const APP_EXTRACTION_STOPWORDS: &[&str] = &[
+    "protege", "proteger", "deprotege", "whitelist", "whiteliste", "liste", "blanche",
+    "garde", "garder", "protect", "unprotect", "keep", "ferme", "fermer", "arme",
+    "armer", "desarme", "desarmer", "unarm", "kill", "kills", "close", "arm", "tue",
+    "tuer", "vire", "virer", "degage", "bute", "retire", "retirer", "enleve", "enlever",
+    "supprime", "supprimer", "remove", "touche", "ouvert", "ouverte", "relance",
+    "relancer", "relaunch", "exclus", "exclure", "exclude", "exclusion", "exclusions",
+    "apres", "after", "uniquement", "seulement", "only", "en", "jeu", "jeux", "game",
+    "games", "mode", "l", "le", "la", "les", "mon", "ma", "mes", "un", "une", "de",
+    "du", "des", "d", "ne", "pas", "plus", "never", "my", "the", "app", "appli",
+    "applis", "apps", "application", "process", "processus", "please", "svp", "stp",
+    "don", "t", "do", "not", "always", "toujours", "global", "globale", "ajoute",
+    "ajouter", "add", "met", "mets", "mettre", "a", "au", "aux", "dans", "in", "into",
+    "to", "for", "pour", "est", "ce", "que", "sera", "fermee", "protegee", "with",
+    "from", "of", "sur", "on", "pendant", "while", "profil", "regle", "regles",
+    "aussi", "egalement", "pareil", "meme", "chose", "also", "too", "same", "as",
+    "well", "et", "and", "ainsi", "puis",
+];
+
+fn split_list_segments(text: &str) -> Vec<String> {
+    let mut normalized = format!(" {} ", text);
+    for sep in [" ainsi que ", " et ", " and ", " puis ", ";", "+", "&", "/"] {
+        normalized = normalized.replace(sep, " , ");
+    }
+    normalized
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn push_unique_app(
+    out: &mut Vec<(String, ResourceCategory)>,
+    seen: &mut Vec<String>,
+    item: (String, ResourceCategory),
+) {
+    let norm = safety::normalize_process_name(&item.0);
+    if !norm.is_empty() && !seen.contains(&norm) {
+        seen.push(norm);
+        out.push(item);
+    }
+}
+
+fn extract_target_apps(
+    raw: &str,
+    _norm: &str,
+    snap: &UiSnapshot,
+    target_game: Option<&(String, String)>,
+) -> Vec<(String, ResourceCategory)> {
+    let sep_norm = normalize_preserving_separators(raw);
     let clause_markers = [
         " de la whitelist",
         " dans la whitelist",
@@ -857,110 +1019,64 @@ fn extract_target_app(
     ];
     let head = clause_markers
         .iter()
-        .fold(norm, |acc, m| acc.split_once(m).map(|(h, _)| h).unwrap_or(acc));
+        .fold(sep_norm.as_str(), |acc, m| acc.split_once(m).map(|(h, _)| h).unwrap_or(acc));
 
-    // Protège "Valorant Tracker" avant de chercher une app dans le reste
-    if let Some(found) = find_known_app_in_text(head, snap) {
-        return Some(found);
-    }
+    let cleaned_area = strip_game_mentions(&sep_norm, target_game);
 
-    let cleaned_area = strip_game_mentions(norm, target_game);
-    let stopwords = [
-        "protege", "proteger", "deprotege", "whitelist", "whiteliste", "liste", "blanche",
-        "garde", "garder", "protect", "unprotect", "keep", "ferme", "fermer", "arme",
-        "armer", "desarme", "desarmer", "unarm", "kill", "kills", "close", "arm", "tue",
-        "tuer", "vire", "virer", "degage", "bute", "retire", "retirer", "enleve", "enlever",
-        "supprime", "supprimer", "remove", "touche", "ouvert", "ouverte", "relance",
-        "relancer", "relaunch", "exclus", "exclure", "exclude", "exclusion", "exclusions",
-        "apres", "after", "uniquement", "seulement", "only", "en", "jeu", "jeux", "game",
-        "games", "mode", "l", "le", "la", "les", "mon", "ma", "mes", "un", "une", "de",
-        "du", "des", "d", "ne", "pas", "plus", "never", "my", "the", "app", "appli",
-        "applis", "apps", "application", "process", "processus", "please", "svp", "stp",
-        "don", "t", "do", "not", "always", "toujours", "global", "globale", "ajoute",
-        "ajouter", "add", "met", "mets", "mettre", "a", "au", "aux", "dans", "in", "into",
-        "to", "for", "pour", "est", "ce", "que", "sera", "fermee", "protegee", "with",
-        "from", "of", "sur", "on", "pendant", "while", "profil", "regle", "regles",
-    ];
-
-    // Essaie d'abord sur head, puis sur le texte complet (ordre inversé)
     for area in [head, cleaned_area.as_str()] {
-        if let Some(found) = find_known_app_in_text(area, snap) {
-            return Some(found);
+        let mut results = Vec::new();
+        let mut seen = Vec::new();
+        for seg in split_list_segments(area) {
+            let clean_seg = strip_game_mentions(&seg, target_game);
+            let stripped_words: Vec<&str> = clean_seg
+                .split([' ', '-'])
+                .map(|w| w.trim_start_matches("l'").trim_start_matches("d'").trim_matches('\''))
+                .filter(|w| !w.is_empty() && !APP_EXTRACTION_STOPWORDS.contains(w))
+                .collect();
+            if stripped_words.is_empty() {
+                continue;
+            }
+            let joined = stripped_words.join(" ");
+            if let Some(found) = find_known_app_in_text(&joined, snap) {
+                push_unique_app(&mut results, &mut seen, found);
+                // S'il reste d'autres mots non couverts dans le segment (sans virgule)
+                if stripped_words.len() > 2 {
+                    for w in &stripped_words {
+                        if w.len() >= 3 {
+                            let resolved = if let Some(known) = find_known_app_in_text(w, snap) {
+                                known
+                            } else {
+                                resolve_single_app_token(w, snap, target_game)
+                            };
+                            push_unique_app(&mut results, &mut seen, resolved);
+                        }
+                    }
+                }
+                continue;
+            }
+            for w in &stripped_words {
+                if w.len() >= 3 {
+                    let resolved = resolve_single_app_token(w, snap, target_game);
+                    push_unique_app(&mut results, &mut seen, resolved);
+                }
+            }
         }
-        let candidate = area
-            .split([' ', '-'])
-            .map(|s| s.trim_start_matches("l'").trim_start_matches("d'").trim_matches('\''))
-            .find(|tok| tok.len() >= 3 && !stopwords.contains(tok));
-        if let Some(tok) = candidate {
-            // Résolution contre les listes stockées du jeu ciblé puis globales / apps analysées
-            if let Some((game_exe, _)) = target_game {
-                let gnorm = safety::normalize_process_name(game_exe);
-                if let Some(gw) = snap
-                    .config
-                    .game_whitelists
-                    .iter()
-                    .find(|g| safety::normalize_process_name(&g.game) == gnorm)
-                {
-                    if let Some(stored) = resolve_stored_process(tok, &gw.processes) {
-                        return Some((stored, ResourceCategory::Ram));
-                    }
-                }
-                if let Some(gp) = snap
-                    .config
-                    .game_profiles
-                    .iter()
-                    .find(|g| safety::normalize_process_name(&g.game) == gnorm)
-                {
-                    if let Some(stored) = resolve_stored_process(tok, &gp.extra_kill_processes) {
-                        return Some((stored, ResourceCategory::Ram));
-                    }
-                }
-            }
-            if let Some(stored) = resolve_stored_process(tok, &snap.config.whitelist_processes) {
-                return Some((stored, ResourceCategory::Ram));
-            }
-            let kill_names: Vec<String> = snap
-                .config
-                .kill_processes
-                .iter()
-                .map(|r| r.name.clone())
-                .collect();
-            if let Some(stored) = resolve_stored_process(tok, &kill_names) {
-                let cat = snap
-                    .config
-                    .kill_processes
-                    .iter()
-                    .find(|r| r.name == stored)
-                    .map(|r| r.category)
-                    .unwrap_or(ResourceCategory::Ram);
-                return Some((stored, cat));
-            }
-            if let Some(stored) = resolve_stored_process(tok, &snap.config.relaunch_exclusions) {
-                return Some((stored, ResourceCategory::Ram));
-            }
-            let analyzed_names: Vec<String> = snap
-                .analyzed_apps
-                .iter()
-                .map(|a| a.name.clone())
-                .collect();
-            if let Some(stored) = resolve_stored_process(tok, &analyzed_names) {
-                let cat = snap
-                    .analyzed_apps
-                    .iter()
-                    .find(|a| a.name == stored)
-                    .map(|a| a.suggested_category)
-                    .unwrap_or(ResourceCategory::Ram);
-                return Some((stored, cat));
-            }
-            let proc_name = if tok.ends_with(".exe") {
-                tok.to_string()
-            } else {
-                format!("{tok}.exe")
-            };
-            return Some((proc_name, ResourceCategory::Ram));
+        if !results.is_empty() {
+            return results;
         }
     }
-    None
+    Vec::new()
+}
+
+#[allow(dead_code)]
+fn extract_target_app(
+    norm: &str,
+    snap: &UiSnapshot,
+    target_game: Option<&(String, String)>,
+) -> Option<(String, ResourceCategory)> {
+    extract_target_apps(norm, norm, snap, target_game)
+        .into_iter()
+        .next()
 }
 
 fn parse_dns_preset(norm: &str) -> Option<DnsPreset> {
@@ -1068,6 +1184,7 @@ fn ensure_apps_loaded(lang: Lang) -> ChatReply {
         executed_badge: Some(tr(lang, "Scan applis lancé", "App scan started").to_string()),
         auto_actions: vec![OptiAction::RefreshAppsScan],
         suggested_buttons: Vec::new(),
+        turn_ctx: None,
     }
 }
 
@@ -1137,6 +1254,7 @@ fn detect_unsupported_request(
                 tr(lang, "Optimiser sans fermer", "Optimize without closing"),
                 OptiAction::OptimizeWithoutClosing,
             )],
+            turn_ctx: None,
         });
     }
 
@@ -1183,6 +1301,7 @@ fn detect_unsupported_request(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         });
     }
 
@@ -1230,6 +1349,7 @@ fn detect_unsupported_request(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         });
     }
 
@@ -1275,6 +1395,7 @@ fn detect_unsupported_request(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         });
     }
 
@@ -1332,6 +1453,7 @@ fn detect_unsupported_request(
                     OptiAction::LoadDisk
                 },
             )],
+            turn_ctx: None,
         });
     }
 
@@ -1396,6 +1518,7 @@ fn detect_unsupported_request(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         });
     }
 
@@ -1442,6 +1565,7 @@ fn detect_unsupported_request(
                 tr(lang, "Tester mon réseau", "Test my network"),
                 OptiAction::AnalyzeNetwork,
             )],
+            turn_ctx: None,
         });
     }
 
@@ -1499,6 +1623,7 @@ fn detect_unsupported_request(
                 tr(lang, "Diagnostic Gamer", "Gaming Diagnostics"),
                 OptiAction::RunGamerDiagnostics,
             )],
+            turn_ctx: None,
         });
     }
 
@@ -1554,6 +1679,7 @@ fn detect_unsupported_request(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         });
     }
 
@@ -1613,6 +1739,7 @@ fn detect_unsupported_request(
                 executed_badge: None,
                 auto_actions: Vec::new(),
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             });
         }
     }
@@ -1710,6 +1837,7 @@ fn try_handle_analytics(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         });
     }
 
@@ -1741,6 +1869,7 @@ fn try_handle_analytics(
                     tr(lang, "Scanner mes jeux", "Scan my games"),
                     OptiAction::ScanInstalledGames,
                 )],
+                turn_ctx: None,
             });
         }
         let names: Vec<String> = snap
@@ -1781,6 +1910,7 @@ fn try_handle_analytics(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         });
     }
 
@@ -1892,6 +2022,7 @@ fn try_handle_analytics(
                 executed_badge: None,
                 auto_actions: Vec::new(),
                 suggested_buttons: btns,
+        turn_ctx: None,
             });
         }
     }
@@ -1948,6 +2079,12 @@ fn try_handle_analytics(
                 executed_badge: None,
                 auto_actions: Vec::new(),
                 suggested_buttons: Vec::new(),
+                turn_ctx: Some(ChatTurnContext {
+                    kind: ChatActionKind::InspectWhitelist {
+                        game: Some((game_exe, game_label)),
+                    },
+                    last_apps: wl_list.to_vec(),
+                }),
             });
         }
         let mut lines = Vec::new();
@@ -1997,6 +2134,7 @@ fn try_handle_analytics(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         });
     }
 
@@ -2031,6 +2169,7 @@ fn try_handle_analytics(
                     tr(lang, "Profil Équilibré", "Balanced preset"),
                     OptiAction::ApplyOptiPreset(OptiPreset::Balanced),
                 )],
+                turn_ctx: None,
             });
         }
         let open_now: Vec<String> = snap
@@ -2089,6 +2228,7 @@ fn try_handle_analytics(
             } else {
                 Vec::new()
             },
+            turn_ctx: None,
         });
     }
 
@@ -2141,6 +2281,7 @@ fn try_handle_analytics(
                 executed_badge: None,
                 auto_actions: Vec::new(),
                 suggested_buttons: btns,
+        turn_ctx: None,
             });
         }
         return Some(ChatReply {
@@ -2154,6 +2295,7 @@ fn try_handle_analytics(
             executed_badge: Some(tr(lang, "Diagnostic lancé", "Scan started").to_string()),
             auto_actions: vec![OptiAction::RunGamerDiagnostics],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         });
     }
 
@@ -2174,6 +2316,7 @@ fn try_handle_analytics(
                     tr(lang, "Confirmer le nettoyage", "Confirm disk cleanup"),
                     OptiAction::CleanDiskNow,
                 )],
+                turn_ctx: None,
             });
         }
         let auto = if snap.disk_loaded {
@@ -2192,6 +2335,7 @@ fn try_handle_analytics(
             executed_badge: Some(tr(lang, "Analyse disque", "Disk scan").to_string()),
             auto_actions: vec![auto],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         });
     }
 
@@ -2221,6 +2365,7 @@ fn try_handle_analytics(
                 executed_badge: None,
                 auto_actions: Vec::new(),
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             });
         }
         let total_ram: u64 = cands.iter().map(|a| a.ram_mb).sum();
@@ -2269,6 +2414,7 @@ fn try_handle_analytics(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: btns,
+        turn_ctx: None,
         });
     }
 
@@ -2375,6 +2521,7 @@ fn try_handle_analytics(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: btns,
+        turn_ctx: None,
         });
     }
 
@@ -2444,6 +2591,7 @@ fn try_handle_analytics(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: btns,
+        turn_ctx: None,
         });
     }
 
@@ -2497,6 +2645,7 @@ fn try_handle_analytics(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: btns,
+        turn_ctx: None,
         });
     }
 
@@ -2526,6 +2675,7 @@ fn try_handle_analytics(
                 executed_badge: None,
                 auto_actions: Vec::new(),
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             });
         }
         let safe_cands = running_safe_candidates(snap);
@@ -2592,15 +2742,1316 @@ fn try_handle_analytics(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: btns,
+        turn_ctx: None,
         });
     }
 
     None
 }
 
+// -------- Gestionnaires par lot (1 ou N apps) & mémoire conversationnelle --------
+
+fn handle_remove_whitelist(
+    apps: &[(String, ResourceCategory)],
+    target_game: Option<(String, String)>,
+    snap: &UiSnapshot,
+    lang: Lang,
+) -> ChatReply {
+    let en = lang == Lang::En;
+    let last_apps: Vec<String> = apps.iter().map(|(p, _)| p.clone()).collect();
+    let ctx = ChatTurnContext {
+        kind: ChatActionKind::RemoveWhitelist {
+            game: target_game.clone(),
+        },
+        last_apps,
+    };
+
+    if let Some((game_exe, game_label)) = target_game {
+        let gnorm = safety::normalize_process_name(&game_exe);
+        let game_entry = snap
+            .config
+            .game_whitelists
+            .iter()
+            .find(|g| safety::normalize_process_name(&g.game) == gnorm);
+        let stored_game = game_entry
+            .map(|g| g.game.clone())
+            .unwrap_or_else(|| game_exe.clone());
+
+        let mut removed = Vec::new();
+        let mut auto_actions = Vec::new();
+        let mut global_matches = Vec::new();
+        let mut suggested_buttons = Vec::new();
+        let mut missing = Vec::new();
+
+        for (proc_name, _) in apps {
+            if let Some(stored_proc) =
+                game_entry.and_then(|gw| resolve_stored_process(proc_name, &gw.processes))
+            {
+                auto_actions.push(OptiAction::RemoveGameWhitelist {
+                    game: stored_game.clone(),
+                    process: stored_proc.clone(),
+                });
+                removed.push(stored_proc);
+            } else if let Some(global_proc) =
+                resolve_stored_process(proc_name, &snap.config.whitelist_processes)
+            {
+                suggested_buttons.push(OptiActionBtn::primary(
+                    if en {
+                        format!("Remove {global_proc} globally")
+                    } else {
+                        format!("Retirer {global_proc} de la Whitelist globale")
+                    },
+                    OptiAction::UnwhitelistApp(global_proc.clone()),
+                ));
+                global_matches.push(global_proc);
+            } else {
+                missing.push(proc_name.clone());
+            }
+        }
+
+        let mut lines = Vec::new();
+        if !removed.is_empty() {
+            lines.push(if removed.len() == 1 {
+                if en {
+                    format!("Done! Removed {} from {game_label}'s whitelist.", removed[0])
+                } else {
+                    format!("C'est fait ! J'ai retiré {} de la whitelist de {game_label}.", removed[0])
+                }
+            } else if en {
+                format!(
+                    "Done! Removed {} app(s) from {game_label}'s whitelist: {}.",
+                    removed.len(),
+                    removed.join(", ")
+                )
+            } else {
+                format!(
+                    "C'est fait ! J'ai retiré {} appli(s) de la whitelist de {game_label} : {}.",
+                    removed.len(),
+                    removed.join(", ")
+                )
+            });
+        }
+        if !global_matches.is_empty() {
+            lines.push(if en {
+                format!(
+                    "Found in global Whitelist instead of {game_label}: {}.",
+                    global_matches.join(", ")
+                )
+            } else {
+                format!(
+                    "Présente(s) dans ta Whitelist globale (pas celle de {game_label}) : {}.",
+                    global_matches.join(", ")
+                )
+            });
+        }
+        if !missing.is_empty() {
+            let current = game_entry
+                .filter(|g| !g.processes.is_empty())
+                .map(|g| g.processes.join(", "));
+            let detail = if removed.is_empty() && global_matches.is_empty() {
+                if let Some(list) = current {
+                    if en {
+                        format!(" Current entries for {game_label}: {list}.")
+                    } else {
+                        format!(" Entrées actuelles pour {game_label} : {list}.")
+                    }
+                } else if en {
+                    format!(" ({game_label}'s whitelist is currently empty.)")
+                } else {
+                    format!(" (La whitelist de {game_label} est vide actuellement.)")
+                }
+            } else {
+                String::new()
+            };
+            lines.push(if en {
+                format!(
+                    "Not found in {game_label}'s whitelist: {}.{detail}",
+                    missing.join(", ")
+                )
+            } else {
+                format!(
+                    "Non trouvée(s) dans la whitelist de {game_label} : {}.{detail}",
+                    missing.join(", ")
+                )
+            });
+        }
+
+        let badge = match removed.len() {
+            0 => None,
+            1 => Some(format!("Whitelist {game_label} − {}", removed[0])),
+            n => Some(if en {
+                format!("Whitelist {game_label} − {n} apps")
+            } else {
+                format!("Whitelist {game_label} − {n} applis")
+            }),
+        };
+        return ChatReply {
+            mood: if removed.is_empty() {
+                OptiMood::Thinking
+            } else {
+                OptiMood::Happy
+            },
+            text: lines.join("\n"),
+            executed_badge: badge,
+            auto_actions,
+            suggested_buttons,
+            turn_ctx: Some(ctx),
+        };
+    }
+
+    // Suppression globale
+    let mut removed = Vec::new();
+    let mut auto_actions = Vec::new();
+    let mut suggested_buttons = Vec::new();
+    let mut found_in_games_notes = Vec::new();
+    let mut missing = Vec::new();
+
+    for (proc_name, _) in apps {
+        if let Some(stored_proc) =
+            resolve_stored_process(proc_name, &snap.config.whitelist_processes)
+        {
+            auto_actions.push(OptiAction::UnwhitelistApp(stored_proc.clone()));
+            removed.push(stored_proc);
+            continue;
+        }
+        let mut matched_games = Vec::new();
+        for gw in &snap.config.game_whitelists {
+            if let Some(sp) = resolve_stored_process(proc_name, &gw.processes) {
+                let label = view_model::pretty_game_name(&gw.game);
+                matched_games.push(label.clone());
+                if suggested_buttons.len() < 4 {
+                    suggested_buttons.push(OptiActionBtn::primary(
+                        if en {
+                            format!("Remove {sp} from {label}")
+                        } else {
+                            format!("Retirer {sp} de {label}")
+                        },
+                        OptiAction::RemoveGameWhitelist {
+                            game: gw.game.clone(),
+                            process: sp,
+                        },
+                    ));
+                }
+            }
+        }
+        if !matched_games.is_empty() {
+            found_in_games_notes.push(format!("{proc_name} ({})", matched_games.join(", ")));
+        } else {
+            missing.push(proc_name.clone());
+        }
+    }
+
+    let mut lines = Vec::new();
+    if !removed.is_empty() {
+        lines.push(if removed.len() == 1 {
+            if en {
+                format!("Removed {} from the global Whitelist.", removed[0])
+            } else {
+                format!("Je retire {} de la Whitelist globale.", removed[0])
+            }
+        } else if en {
+            format!(
+                "Removed {} app(s) from the global Whitelist: {}.",
+                removed.len(),
+                removed.join(", ")
+            )
+        } else {
+            format!(
+                "Je retire {} appli(s) de la Whitelist globale : {}.",
+                removed.len(),
+                removed.join(", ")
+            )
+        });
+    }
+    if !found_in_games_notes.is_empty() {
+        lines.push(if en {
+            format!(
+                "Not in global Whitelist, found per-game: {}.",
+                found_in_games_notes.join(", ")
+            )
+        } else {
+            format!(
+                "Pas dans la Whitelist globale, trouvée(s) par jeu : {}.",
+                found_in_games_notes.join(", ")
+            )
+        });
+    }
+    if !missing.is_empty() {
+        lines.push(if en {
+            format!("Not found in any whitelist: {}.", missing.join(", "))
+        } else {
+            format!("Non présente(s) dans aucune whitelist : {}.", missing.join(", "))
+        });
+    }
+
+    let badge = match removed.len() {
+        0 => None,
+        1 => Some(format!("Whitelist − {}", removed[0])),
+        n => Some(if en {
+            format!("Whitelist − {n} apps")
+        } else {
+            format!("Whitelist − {n} applis")
+        }),
+    };
+    ChatReply {
+        mood: if removed.is_empty() {
+            OptiMood::Thinking
+        } else {
+            OptiMood::Happy
+        },
+        text: lines.join("\n"),
+        executed_badge: badge,
+        auto_actions,
+        suggested_buttons,
+        turn_ctx: Some(ctx),
+    }
+}
+
+fn handle_add_whitelist(
+    apps: &[(String, ResourceCategory)],
+    target_game: Option<(String, String)>,
+    lang: Lang,
+) -> ChatReply {
+    let en = lang == Lang::En;
+    let names: Vec<String> = apps.iter().map(|(p, _)| p.clone()).collect();
+    let ctx = ChatTurnContext {
+        kind: ChatActionKind::AddWhitelist {
+            game: target_game.clone(),
+        },
+        last_apps: names.clone(),
+    };
+
+    if let Some((game_exe, game_label)) = target_game {
+        let auto_actions: Vec<OptiAction> = names
+            .iter()
+            .map(|p| OptiAction::AddGameWhitelist {
+                game: game_exe.clone(),
+                process: p.clone(),
+            })
+            .collect();
+        let badge = if names.len() == 1 {
+            format!("{} → {game_label}", names[0])
+        } else {
+            format!("Whitelist {game_label} + {}", names.len())
+        };
+        let text = if names.len() == 1 {
+            if en {
+                format!(
+                    "Added {} to {game_label}'s protected list — it will stay open while you play {game_label}.",
+                    names[0]
+                )
+            } else {
+                format!(
+                    "J'ajoute {} à la whitelist de {game_label} : elle restera ouverte pendant tes parties !",
+                    names[0]
+                )
+            }
+        } else if en {
+            format!(
+                "Added {} app(s) to {game_label}'s whitelist: {}.",
+                names.len(),
+                names.join(", ")
+            )
+        } else {
+            format!(
+                "J'ajoute {} appli(s) à la whitelist de {game_label} : {}.",
+                names.len(),
+                names.join(", ")
+            )
+        };
+        return ChatReply {
+            mood: OptiMood::Proud,
+            text,
+            executed_badge: Some(badge),
+            auto_actions,
+            suggested_buttons: Vec::new(),
+            turn_ctx: Some(ctx),
+        };
+    }
+
+    let auto_actions: Vec<OptiAction> = names
+        .iter()
+        .map(|p| OptiAction::WhitelistApp(p.clone()))
+        .collect();
+    let badge = if names.len() == 1 {
+        format!("Whitelist + {}", names[0])
+    } else {
+        format!("Whitelist + {}", names.len())
+    };
+    let text = if names.len() == 1 {
+        if en {
+            format!(
+                "Done! Added {} to the global Whitelist so it won't be closed for any game.",
+                names[0]
+            )
+        } else {
+            format!(
+                "C'est fait ! J'ajoute {} à la Whitelist globale : elle ne sera fermée pour aucun jeu.",
+                names[0]
+            )
+        }
+    } else if en {
+        format!(
+            "Done! Added {} app(s) to the global Whitelist: {}.",
+            names.len(),
+            names.join(", ")
+        )
+    } else {
+        format!(
+            "C'est fait ! J'ajoute {} appli(s) à la Whitelist globale : {}.",
+            names.len(),
+            names.join(", ")
+        )
+    };
+    ChatReply {
+        mood: OptiMood::Proud,
+        text,
+        executed_badge: Some(badge),
+        auto_actions,
+        suggested_buttons: Vec::new(),
+        turn_ctx: Some(ctx),
+    }
+}
+
+fn handle_arm_apps(
+    apps: &[(String, ResourceCategory)],
+    target_game: Option<(String, String)>,
+    snap: &UiSnapshot,
+    lang: Lang,
+) -> ChatReply {
+    let en = lang == Lang::En;
+    let names: Vec<String> = apps.iter().map(|(p, _)| p.clone()).collect();
+    let ctx = ChatTurnContext {
+        kind: ChatActionKind::AddKill {
+            game: target_game.clone(),
+        },
+        last_apps: names,
+    };
+
+    let mut auto_actions = Vec::new();
+    let mut suggested_buttons = Vec::new();
+    let mut armed_now = Vec::new();
+    let mut already_armed = Vec::new();
+    let mut denied = Vec::new();
+    let mut companions = Vec::new();
+
+    for (proc_name, category) in apps {
+        if safety::is_process_denied(proc_name) || safety::is_self_process(proc_name) {
+            denied.push(proc_name.clone());
+            continue;
+        }
+        if safety::is_in_game_companion_app(proc_name) {
+            companions.push(proc_name.clone());
+            if let Some((ref game_exe, ref game_label)) = target_game {
+                suggested_buttons.push(OptiActionBtn::secondary(
+                    if en {
+                        format!("Close {proc_name} for {game_label}")
+                    } else {
+                        format!("Fermer {proc_name} pour {game_label}")
+                    },
+                    OptiAction::AddGameKill {
+                        game: game_exe.clone(),
+                        process: proc_name.clone(),
+                    },
+                ));
+            } else {
+                suggested_buttons.push(OptiActionBtn::secondary(
+                    if en {
+                        format!("Arm {proc_name} anyway")
+                    } else {
+                        format!("Armer {proc_name} quand même")
+                    },
+                    OptiAction::SetAppArmed {
+                        name: proc_name.clone(),
+                        category: *category,
+                        armed: true,
+                    },
+                ));
+            }
+            continue;
+        }
+        if let Some((ref game_exe, _)) = target_game {
+            auto_actions.push(OptiAction::AddGameKill {
+                game: game_exe.clone(),
+                process: proc_name.clone(),
+            });
+            armed_now.push(proc_name.clone());
+        } else if is_app_armed(snap, proc_name) {
+            already_armed.push(proc_name.clone());
+        } else {
+            auto_actions.push(OptiAction::SetAppArmed {
+                name: proc_name.clone(),
+                category: *category,
+                armed: true,
+            });
+            armed_now.push(proc_name.clone());
+        }
+    }
+
+    let mut lines = Vec::new();
+    if !armed_now.is_empty() {
+        if let Some((_, ref game_label)) = target_game {
+            lines.push(if armed_now.len() == 1 {
+                if en {
+                    format!("Added {} to {game_label}'s extra kill rules — it will close only when playing {game_label}.", armed_now[0])
+                } else {
+                    format!("J'ajoute {} aux fermetures spécifiques de {game_label} : elle se fermera uniquement sur ce jeu.", armed_now[0])
+                }
+            } else if en {
+                format!("Added {} app(s) to {game_label}'s extra kill rules: {}.", armed_now.len(), armed_now.join(", "))
+            } else {
+                format!("J'ajoute {} appli(s) aux fermetures spécifiques de {game_label} : {}.", armed_now.len(), armed_now.join(", "))
+            });
+        } else {
+            lines.push(if armed_now.len() == 1 {
+                if en {
+                    format!("Got it! Armed {} to close during Game Mode and reopen automatically afterward.", armed_now[0])
+                } else {
+                    format!("C'est fait ! J'ai armé {} : elle se fermera en Mode Jeu et se rouvrira automatiquement ensuite.", armed_now[0])
+                }
+            } else if en {
+                format!("Armed {} app(s) (Kill ON): {}.", armed_now.len(), armed_now.join(", "))
+            } else {
+                format!("J'ai armé {} appli(s) (Kill ON) : {}.", armed_now.len(), armed_now.join(", "))
+            });
+        }
+    }
+    if !already_armed.is_empty() {
+        lines.push(if already_armed.len() == 1 {
+            if en {
+                format!("{} is already armed (Kill ON) — it will close automatically during Game Mode.", already_armed[0])
+            } else {
+                format!("{} est déjà armée (Kill ON) : elle se fermera automatiquement en Mode Jeu.", already_armed[0])
+            }
+        } else if en {
+            format!("Already armed (Kill ON): {}.", already_armed.join(", "))
+        } else {
+            format!("Déjà armée(s) (Kill ON) : {}.", already_armed.join(", "))
+        });
+        if armed_now.is_empty() && companions.is_empty() && !snap.active {
+            suggested_buttons.push(OptiActionBtn::primary(
+                tr(lang, "Activer le Mode Jeu", "Enable Game Mode"),
+                OptiAction::ActivateGameMode,
+            ));
+        }
+    }
+    if !companions.is_empty() {
+        lines.push(if en {
+            format!("Gaming companion(s) not auto-closed (confirm below): {}.", companions.join(", "))
+        } else {
+            format!("Compagnon(s) de jeu non fermé(s) d'office (confirme ci-dessous) : {}.", companions.join(", "))
+        });
+    }
+    if !denied.is_empty() {
+        lines.push(if en {
+            format!("Protected by Windows / anti-cheat safety blocklist (cannot arm): {}.", denied.join(", "))
+        } else {
+            format!("Protégé(s) par la liste de sécurité Windows / anti-cheat (impossible d'armer) : {}.", denied.join(", "))
+        });
+    }
+
+    let badge = match armed_now.len() {
+        0 => None,
+        1 => {
+            if let Some((_, ref game_label)) = target_game {
+                Some(format!("Kill {game_label} + {}", armed_now[0]))
+            } else {
+                Some(format!("Kill ON · {}", armed_now[0]))
+            }
+        }
+        n => {
+            if let Some((_, ref game_label)) = target_game {
+                Some(format!("Kill {game_label} + {n}"))
+            } else {
+                Some(format!("Kill ON · {n}"))
+            }
+        }
+    };
+    let mood = if !denied.is_empty() || !companions.is_empty() {
+        OptiMood::Alert
+    } else if !armed_now.is_empty() {
+        OptiMood::Proud
+    } else {
+        OptiMood::Happy
+    };
+
+    ChatReply {
+        mood,
+        text: lines.join("\n"),
+        executed_badge: badge,
+        auto_actions,
+        suggested_buttons,
+        turn_ctx: Some(ctx),
+    }
+}
+
+fn handle_disarm_apps(
+    apps: &[(String, ResourceCategory)],
+    target_game: Option<(String, String)>,
+    snap: &UiSnapshot,
+    lang: Lang,
+) -> ChatReply {
+    let en = lang == Lang::En;
+    let names: Vec<String> = apps.iter().map(|(p, _)| p.clone()).collect();
+    let ctx = ChatTurnContext {
+        kind: ChatActionKind::RemoveKill {
+            game: target_game.clone(),
+        },
+        last_apps: names,
+    };
+
+    let armed_names: Vec<String> = snap
+        .config
+        .kill_processes
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.name.clone())
+        .collect();
+
+    let mut auto_actions = Vec::new();
+    let mut suggested_buttons = Vec::new();
+    let mut removed = Vec::new();
+    let mut global_matches = Vec::new();
+    let mut missing = Vec::new();
+
+    if let Some((game_exe, game_label)) = target_game {
+        let gnorm = safety::normalize_process_name(&game_exe);
+        let gp_opt = snap
+            .config
+            .game_profiles
+            .iter()
+            .find(|g| safety::normalize_process_name(&g.game) == gnorm);
+        for (proc_name, category) in apps {
+            if let Some(gp) = gp_opt {
+                if let Some(stored) = resolve_stored_process(proc_name, &gp.extra_kill_processes) {
+                    auto_actions.push(OptiAction::RemoveGameKill {
+                        game: gp.game.clone(),
+                        process: stored.clone(),
+                    });
+                    removed.push(stored);
+                    continue;
+                }
+            }
+            if let Some(global_proc) = resolve_stored_process(proc_name, &armed_names) {
+                let cat = snap
+                    .config
+                    .kill_processes
+                    .iter()
+                    .find(|r| r.name == global_proc)
+                    .map(|r| r.category)
+                    .unwrap_or(*category);
+                suggested_buttons.push(OptiActionBtn::primary(
+                    if en {
+                        format!("Disarm {global_proc} globally")
+                    } else {
+                        format!("Désarmer {global_proc} globalement")
+                    },
+                    OptiAction::SetAppArmed {
+                        name: global_proc.clone(),
+                        category: cat,
+                        armed: false,
+                    },
+                ));
+                global_matches.push(global_proc);
+            } else {
+                missing.push(proc_name.clone());
+            }
+        }
+        let mut lines = Vec::new();
+        if !removed.is_empty() {
+            lines.push(if removed.len() == 1 {
+                if en {
+                    format!("Removed {} from {game_label}'s extra kill rules.", removed[0])
+                } else {
+                    format!("J'ai retiré {} des fermetures spécifiques de {game_label}.", removed[0])
+                }
+            } else if en {
+                format!("Removed {} app(s) from {game_label}'s extra kill rules: {}.", removed.len(), removed.join(", "))
+            } else {
+                format!("J'ai retiré {} appli(s) des fermetures spécifiques de {game_label} : {}.", removed.len(), removed.join(", "))
+            });
+        }
+        if !global_matches.is_empty() {
+            lines.push(if en {
+                format!("Not in {game_label}'s extra kills, armed globally instead: {}.", global_matches.join(", "))
+            } else {
+                format!("Pas dans les kills de {game_label}, mais armée(s) globalement : {}.", global_matches.join(", "))
+            });
+        }
+        if !missing.is_empty() {
+            lines.push(if en {
+                format!("Not in {game_label}'s kill rules: {}.", missing.join(", "))
+            } else {
+                format!("Pas dans les règles de fermeture de {game_label} : {}.", missing.join(", "))
+            });
+        }
+        let badge = match removed.len() {
+            0 => None,
+            1 => Some(format!("Kill {game_label} − {}", removed[0])),
+            n => Some(format!("Kill {game_label} − {n}")),
+        };
+        return ChatReply {
+            mood: if removed.is_empty() {
+                OptiMood::Thinking
+            } else {
+                OptiMood::Happy
+            },
+            text: lines.join("\n"),
+            executed_badge: badge,
+            auto_actions,
+            suggested_buttons,
+            turn_ctx: Some(ctx),
+        };
+    }
+
+    for (proc_name, category) in apps {
+        if let Some(stored) = resolve_stored_process(proc_name, &armed_names) {
+            let stored_cat = snap
+                .config
+                .kill_processes
+                .iter()
+                .find(|r| r.name == stored)
+                .map(|r| r.category)
+                .unwrap_or(*category);
+            auto_actions.push(OptiAction::SetAppArmed {
+                name: stored.clone(),
+                category: stored_cat,
+                armed: false,
+            });
+            removed.push(stored);
+        } else {
+            missing.push(proc_name.clone());
+        }
+    }
+
+    let mut lines = Vec::new();
+    if !removed.is_empty() {
+        lines.push(if removed.len() == 1 {
+            if en {
+                format!("Disarmed {} — it won't be paused during Game Mode anymore.", removed[0])
+            } else {
+                format!("J'ai désarmé {} : elle ne sera plus fermée en Mode Jeu.", removed[0])
+            }
+        } else if en {
+            format!("Disarmed {} app(s): {}.", removed.len(), removed.join(", "))
+        } else {
+            format!("J'ai désarmé {} appli(s) : {}.", removed.len(), removed.join(", "))
+        });
+    }
+    if !missing.is_empty() {
+        lines.push(if en {
+            format!("Not currently armed (Kill ON): {}.", missing.join(", "))
+        } else {
+            format!("Non armée(s) actuellement (Kill ON) : {}.", missing.join(", "))
+        });
+    }
+    let badge = match removed.len() {
+        0 => None,
+        1 => Some(format!("Kill OFF · {}", removed[0])),
+        n => Some(format!("Kill OFF · {n}")),
+    };
+    ChatReply {
+        mood: if removed.is_empty() {
+            OptiMood::Thinking
+        } else {
+            OptiMood::Happy
+        },
+        text: lines.join("\n"),
+        executed_badge: badge,
+        auto_actions,
+        suggested_buttons: Vec::new(),
+        turn_ctx: Some(ctx),
+    }
+}
+
+fn handle_relaunch_exclusions(
+    apps: &[(String, ResourceCategory)],
+    add: bool,
+    snap: &UiSnapshot,
+    lang: Lang,
+) -> ChatReply {
+    let en = lang == Lang::En;
+    let names: Vec<String> = apps.iter().map(|(p, _)| p.clone()).collect();
+    let ctx = ChatTurnContext {
+        kind: if add {
+            ChatActionKind::AddRelaunchExclusion
+        } else {
+            ChatActionKind::RemoveRelaunchExclusion
+        },
+        last_apps: names.clone(),
+    };
+
+    if add {
+        let auto_actions: Vec<OptiAction> = names
+            .iter()
+            .map(|p| OptiAction::AddRelaunchExclusion(p.clone()))
+            .collect();
+        let text = if names.len() == 1 {
+            if en {
+                format!("{} won't be automatically relaunched after your gaming session.", names[0])
+            } else {
+                format!("{} ne sera plus relancée automatiquement après tes sessions de jeu.", names[0])
+            }
+        } else if en {
+            format!("Excluded {} app(s) from auto-relaunch: {}.", names.len(), names.join(", "))
+        } else {
+            format!("Exclus de la relance automatique ({}) : {}.", names.len(), names.join(", "))
+        };
+        let badge = if names.len() == 1 {
+            format!("No relaunch · {}", names[0])
+        } else {
+            format!("No relaunch · {}", names.len())
+        };
+        return ChatReply {
+            mood: OptiMood::Happy,
+            text,
+            executed_badge: Some(badge),
+            auto_actions,
+            suggested_buttons: Vec::new(),
+            turn_ctx: Some(ctx),
+        };
+    }
+
+    let mut auto_actions = Vec::new();
+    let mut removed = Vec::new();
+    let mut missing = Vec::new();
+    for (proc_name, _) in apps {
+        if let Some(stored) = resolve_stored_process(proc_name, &snap.config.relaunch_exclusions) {
+            auto_actions.push(OptiAction::RemoveRelaunchExclusion(stored.clone()));
+            removed.push(stored);
+        } else {
+            missing.push(proc_name.clone());
+        }
+    }
+    let mut lines = Vec::new();
+    if !removed.is_empty() {
+        lines.push(if removed.len() == 1 {
+            if en {
+                format!("{} will be relaunched automatically after your games again.", removed[0])
+            } else {
+                format!("{} sera de nouveau relancée automatiquement à la fin de tes jeux.", removed[0])
+            }
+        } else if en {
+            format!("Re-enabled auto-relaunch for: {}.", removed.join(", "))
+        } else {
+            format!("Relance automatique réactivée pour : {}.", removed.join(", "))
+        });
+    }
+    if !missing.is_empty() {
+        lines.push(if en {
+            format!("Not in relaunch exclusions: {}.", missing.join(", "))
+        } else {
+            format!("Pas dans les exclusions de relance : {}.", missing.join(", "))
+        });
+    }
+    let badge = match removed.len() {
+        0 => None,
+        1 => Some(format!("Relaunch ON · {}", removed[0])),
+        n => Some(format!("Relaunch ON · {n}")),
+    };
+    ChatReply {
+        mood: if removed.is_empty() {
+            OptiMood::Thinking
+        } else {
+            OptiMood::Happy
+        },
+        text: lines.join("\n"),
+        executed_badge: badge,
+        auto_actions,
+        suggested_buttons: Vec::new(),
+        turn_ctx: Some(ctx),
+    }
+}
+
+fn try_handle_context_followup(
+    raw: &str,
+    norm: &str,
+    tokens: &[String],
+    history: &[OptiChatMessage],
+    snap: &UiSnapshot,
+    lang: Lang,
+) -> Option<ChatReply> {
+    let prev_ctx = history
+        .iter()
+        .rev()
+        .find(|m| m.sender == ChatSender::Opti && m.turn_ctx.is_some())
+        .and_then(|m| m.turn_ctx.as_ref())?;
+
+    // Si l'utilisateur précise déjà un domaine système/liste explicite, laisse le routeur normal gérer
+    if has_any(
+        norm,
+        &[
+            "whitelist",
+            "liste blanche",
+            "ram",
+            "vram",
+            "disque",
+            "disk",
+            "reseau",
+            "network",
+            "ping",
+            "dns",
+            "service",
+            "services",
+            "mode jeu",
+            "game mode",
+            "theme",
+            "langue",
+            "language",
+            "diagnostic",
+            "bilan",
+            "score",
+            "historique",
+            "cache",
+            "espace",
+            "mises a jour",
+            "mise a jour",
+            "update",
+        ],
+    ) {
+        return None;
+    }
+
+    let has_continuation_cue = matches_any(
+        norm,
+        tokens,
+        &["meme chose", "et en plus", "as well"],
+        &["aussi", "egalement", "pareil", "also", "too", "same"],
+    ) || norm.starts_with("et ")
+        || norm.starts_with("and ")
+        || norm.starts_with("plus ");
+
+    let verb_remove = matches_any(
+        norm,
+        tokens,
+        &[],
+        &["retire", "retirer", "enleve", "enlever", "supprime", "supprimer", "remove"],
+    );
+    let verb_add = matches_any(
+        norm,
+        tokens,
+        &[],
+        &["ajoute", "ajouter", "add", "protege", "proteger", "protect", "garde", "garder", "keep"],
+    );
+    let verb_arm = matches_any(
+        norm,
+        tokens,
+        &[],
+        &["ferme", "fermer", "arme", "armer", "kill", "close", "arm", "tue", "tuer", "vire", "degage"],
+    );
+    let verb_disarm = matches_any(
+        norm,
+        tokens,
+        &["ne ferme plus", "arrete de fermer", "ne tue plus", "stop closing"],
+        &["desarme", "desarmer", "unarm"],
+    );
+
+    let has_elliptic_verb = verb_remove || verb_add || verb_arm || verb_disarm;
+    if !has_continuation_cue && !has_elliptic_verb {
+        return None;
+    }
+
+    let prev_game = match &prev_ctx.kind {
+        ChatActionKind::RemoveWhitelist { game }
+        | ChatActionKind::AddWhitelist { game }
+        | ChatActionKind::AddKill { game }
+        | ChatActionKind::RemoveKill { game }
+        | ChatActionKind::InspectWhitelist { game } => game.clone(),
+        ChatActionKind::AddRelaunchExclusion | ChatActionKind::RemoveRelaunchExclusion => None,
+    };
+
+    // Si l'utilisateur ne donne qu'un autre jeu ("Et pour CS2 ?" / "Pareil pour CS2")
+    let explicit_new_game = extract_target_game(norm, snap);
+    let effective_game = explicit_new_game.clone().or(prev_game);
+    let apps = extract_target_apps(raw, norm, snap, effective_game.as_ref());
+
+    if apps.is_empty() && explicit_new_game.is_some() && !prev_ctx.last_apps.is_empty() {
+        let replay_apps: Vec<(String, ResourceCategory)> = prev_ctx
+            .last_apps
+            .iter()
+            .map(|p| (p.clone(), ResourceCategory::Ram))
+            .collect();
+        return match prev_ctx.kind {
+            ChatActionKind::RemoveWhitelist { .. } => {
+                Some(handle_remove_whitelist(&replay_apps, effective_game, snap, lang))
+            }
+            ChatActionKind::AddWhitelist { .. } => {
+                Some(handle_add_whitelist(&replay_apps, effective_game, lang))
+            }
+            ChatActionKind::AddKill { .. } => {
+                Some(handle_arm_apps(&replay_apps, effective_game, snap, lang))
+            }
+            ChatActionKind::RemoveKill { .. } => {
+                Some(handle_disarm_apps(&replay_apps, effective_game, snap, lang))
+            }
+            _ => None,
+        };
+    }
+
+    if apps.is_empty() {
+        return None;
+    }
+
+    // Ne détourne pas "Ferme Discord" vers la whitelist si le tour précédent n'avait rien de whitelist ET pas de mot de continuation
+    match &prev_ctx.kind {
+        ChatActionKind::RemoveWhitelist { .. } => {
+            if verb_add {
+                Some(handle_add_whitelist(&apps, effective_game, lang))
+            } else if verb_remove || has_continuation_cue {
+                Some(handle_remove_whitelist(&apps, effective_game, snap, lang))
+            } else {
+                None
+            }
+        }
+        ChatActionKind::AddWhitelist { .. } => {
+            if verb_remove {
+                Some(handle_remove_whitelist(&apps, effective_game, snap, lang))
+            } else if verb_add || has_continuation_cue {
+                Some(handle_add_whitelist(&apps, effective_game, lang))
+            } else {
+                None
+            }
+        }
+        ChatActionKind::InspectWhitelist { .. } => {
+            if verb_remove {
+                Some(handle_remove_whitelist(&apps, effective_game, snap, lang))
+            } else if verb_add {
+                Some(handle_add_whitelist(&apps, effective_game, lang))
+            } else {
+                None
+            }
+        }
+        ChatActionKind::AddKill { .. } => {
+            if verb_disarm || verb_remove {
+                Some(handle_disarm_apps(&apps, effective_game, snap, lang))
+            } else if verb_arm || has_continuation_cue {
+                Some(handle_arm_apps(&apps, effective_game, snap, lang))
+            } else {
+                None
+            }
+        }
+        ChatActionKind::RemoveKill { .. } => {
+            if verb_arm || verb_add {
+                Some(handle_arm_apps(&apps, effective_game, snap, lang))
+            } else if verb_disarm || has_continuation_cue {
+                Some(handle_disarm_apps(&apps, effective_game, snap, lang))
+            } else {
+                None
+            }
+        }
+        ChatActionKind::AddRelaunchExclusion => {
+            if has_continuation_cue {
+                Some(handle_relaunch_exclusions(&apps, true, snap, lang))
+            } else if verb_remove {
+                Some(handle_relaunch_exclusions(&apps, false, snap, lang))
+            } else {
+                None
+            }
+        }
+        ChatActionKind::RemoveRelaunchExclusion => {
+            if has_continuation_cue || verb_remove {
+                Some(handle_relaunch_exclusions(&apps, false, snap, lang))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+// -------- Découpage de phrases composées & fusion de réponses --------
+
+fn starts_with_intent_starter(clause: &str) -> bool {
+    let norm = normalize_text(clause);
+    let tokens = tokenize_words(&norm);
+    let Some(first) = tokens.first().map(|s| s.as_str()) else {
+        return false;
+    };
+    const STARTERS: &[&str] = &[
+        "optimise", "optimiser", "optimize", "nettoie", "nettoyer", "clean", "purge",
+        "purger", "vide", "vider", "libere", "liberer", "free", "flush", "boost",
+        "booster", "booste", "active", "activer", "enable", "desactive", "desactiver",
+        "disable", "arrete", "arreter", "stop", "coupe", "couper", "baisse", "reduis",
+        "diminue", "passe", "passer", "met", "mets", "mettre", "set", "switch", "change",
+        "teste", "tester", "test", "analyse", "analyser", "scanne", "scanner", "scan",
+        "verifie", "verifier", "check", "lance", "lancer", "run", "start", "ouvre",
+        "ouvrir", "open", "restaure", "restaurer", "restore", "remets", "remet", "rouvre",
+        "protege", "proteger", "protect", "whitelist", "whiteliste", "retire", "retirer",
+        "enleve", "enlever", "supprime", "supprimer", "remove", "ajoute", "ajouter", "add",
+        "ferme", "fermer", "close", "tue", "tuer", "kill", "vire", "virer", "degage",
+        "arme", "armer", "arm", "desarme", "desarmer", "disarm", "unarm", "applique",
+        "appliquer", "apply", "fais", "faire", "copie", "copier", "copy", "ne", "montre",
+        "affiche", "show", "list", "liste", "quel", "quelle", "quels", "quelles",
+        "combien", "qui", "quoi", "qu", "what", "which", "how", "who", "regle", "prepare",
+        "configure", "actualise", "refresh", "efface", "clear", "garde", "garder", "keep",
+    ];
+    STARTERS.contains(&first)
+}
+
+fn is_domain_noun_phrase(clause: &str) -> bool {
+    let norm = normalize_text(clause);
+    let tokens = tokenize_words(&norm);
+    if tokens.is_empty() || tokens.len() > 3 {
+        return false;
+    }
+    const DOMAINS: &[&str] = &[
+        "ram", "memoire", "memory", "disque", "disk", "stockage", "storage", "cache",
+        "caches", "espace", "vram", "reseau", "network", "ping", "connexion", "connection",
+        "service", "services", "dns",
+    ];
+    let dets = ["ma", "mon", "mes", "la", "le", "les", "l", "my", "the", "de", "du", "un", "une"];
+    let mut has_domain = false;
+    for tok in &tokens {
+        if DOMAINS.contains(&tok.as_str()) {
+            has_domain = true;
+        } else if !dets.contains(&tok.as_str()) {
+            return false;
+        }
+    }
+    has_domain
+}
+
+fn leading_verb_word(clause: &str) -> Option<String> {
+    let norm = normalize_text(clause);
+    let tokens = tokenize_words(&norm);
+    let first = tokens.first()?;
+    if is_optimize_or_clean_verb(first, std::slice::from_ref(first)) {
+        Some(first.clone())
+    } else {
+        None
+    }
+}
+
+fn split_compound_clauses(raw: &str) -> Vec<String> {
+    // 1. Séparateurs forts
+    let mut hard_parts = vec![raw.replace('\n', ";")];
+    for sep in [";", " et puis ", " puis ", " ensuite ", " and then ", " then "] {
+        let mut next = Vec::new();
+        for part in hard_parts {
+            for piece in split_case_insensitive_ascii(&part, sep) {
+                let t = piece.trim();
+                if !t.is_empty() {
+                    next.push(t.to_string());
+                }
+            }
+        }
+        hard_parts = next;
+    }
+
+    // 2. Séparateurs faibles uniquement si la droite est un vrai début d'ordre/question
+    //    ou un nom de domaine court partageant le verbe d'optimisation/nettoyage de gauche.
+    let mut final_clauses = Vec::new();
+    for part in hard_parts {
+        let mut current = part;
+        loop {
+            if final_clauses.len() >= 4 {
+                break;
+            }
+            let Some((left, right, split_kind)) = find_soft_clause_split(&current) else {
+                break;
+            };
+            let left_trimmed = left.trim();
+            let right_trimmed = right.trim();
+            if left_trimmed.is_empty() || right_trimmed.is_empty() {
+                break;
+            }
+            final_clauses.push(left_trimmed.to_string());
+            current = if split_kind == SoftSplitKind::SharedVerb {
+                if let Some(verb) = leading_verb_word(left_trimmed) {
+                    format!("{verb} {right_trimmed}")
+                } else {
+                    right_trimmed.to_string()
+                }
+            } else {
+                right_trimmed.to_string()
+            };
+        }
+        let rem = current.trim();
+        if !rem.is_empty() {
+            final_clauses.push(rem.to_string());
+        }
+        if final_clauses.len() >= 5 {
+            break;
+        }
+    }
+    final_clauses.truncate(5);
+    final_clauses
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SoftSplitKind {
+    Independent,
+    SharedVerb,
+}
+
+fn split_case_insensitive_ascii(text: &str, needle: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let needle_low = needle.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(&needle_low) {
+        let idx = start + rel;
+        out.push(text[start..idx].to_string());
+        start = idx + needle_low.len();
+    }
+    out.push(text[start..].to_string());
+    out
+}
+
+fn find_soft_clause_split(text: &str) -> Option<(&str, &str, SoftSplitKind)> {
+    let lower = text.to_ascii_lowercase();
+    let seps = [" et ", " and ", " + ", ", "];
+    let mut best: Option<(usize, usize, SoftSplitKind)> = None;
+
+    for sep in seps {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(sep) {
+            let idx = search_from + rel;
+            let left = text[..idx].trim();
+            let right = text[idx + sep.len()..].trim();
+            let left_norm = normalize_text(left);
+            let left_tokens = tokenize_words(&left_norm);
+            let left_ok = left_tokens.len() >= 2
+                || (left_tokens.len() == 1 && starts_with_intent_starter(left));
+            if left_ok && !right.is_empty() {
+                if starts_with_intent_starter(right) {
+                    if best.is_none_or(|(pos, _, _)| idx < pos) {
+                        best = Some((idx, sep.len(), SoftSplitKind::Independent));
+                    }
+                    break;
+                }
+                if is_optimize_or_clean_verb(&left_norm, &left_tokens)
+                    && is_domain_noun_phrase(right)
+                    && !left_norm.contains("whitelist")
+                    && !left_norm.contains("liste blanche")
+                {
+                    if best.is_none_or(|(pos, _, _)| idx < pos) {
+                        best = Some((idx, sep.len(), SoftSplitKind::SharedVerb));
+                    }
+                    break;
+                }
+            }
+            search_from = idx + sep.len();
+        }
+    }
+
+    best.map(|(idx, sep_len, kind)| (&text[..idx], &text[idx + sep_len..], kind))
+}
+
+fn mood_priority(mood: OptiMood) -> u8 {
+    match mood {
+        OptiMood::Alert => 6,
+        OptiMood::Gaming => 5,
+        OptiMood::Scanning => 4,
+        OptiMood::Proud => 3,
+        OptiMood::Happy => 2,
+        OptiMood::Thinking => 1,
+        OptiMood::Sleepy => 0,
+    }
+}
+
+fn merge_chat_replies(replies: Vec<ChatReply>) -> ChatReply {
+    let mut mood = OptiMood::Sleepy;
+    let mut text_parts = Vec::new();
+    let mut badges = Vec::new();
+    let mut auto_actions: Vec<OptiAction> = Vec::new();
+    let mut suggested_buttons: Vec<OptiActionBtn> = Vec::new();
+    let mut turn_ctx: Option<ChatTurnContext> = None;
+
+    let any_multiline = replies.iter().any(|r| r.text.contains('\n'));
+
+    for r in replies {
+        if mood_priority(r.mood) >= mood_priority(mood) {
+            mood = r.mood;
+        }
+        if let Some(b) = r.executed_badge {
+            if !b.is_empty() && !badges.contains(&b) {
+                badges.push(b);
+            }
+        }
+        if !r.text.trim().is_empty() {
+            if any_multiline {
+                text_parts.push(r.text);
+            } else {
+                text_parts.push(format!("• {}", r.text));
+            }
+        }
+        for act in r.auto_actions {
+            if !auto_actions.contains(&act) {
+                auto_actions.push(act);
+            }
+        }
+        for btn in r.suggested_buttons {
+            if !suggested_buttons.iter().any(|b| b.action == btn.action) {
+                suggested_buttons.push(btn);
+            }
+        }
+        if r.turn_ctx.is_some() {
+            turn_ctx = r.turn_ctx;
+        }
+    }
+
+    let text = if any_multiline {
+        text_parts.join("\n\n")
+    } else {
+        text_parts.join("\n")
+    };
+    ChatReply {
+        mood,
+        text,
+        executed_badge: (!badges.is_empty()).then(|| badges.join(" · ")),
+        auto_actions,
+        suggested_buttons,
+        turn_ctx,
+    }
+}
+
 // -------- Routeur principal --------
 
 pub fn process_chat_message(
+    input: &str,
+    history: &[OptiChatMessage],
+    snap: &UiSnapshot,
+    armed_kill: usize,
+    dark: bool,
+    animations: bool,
+    lang: Lang,
+) -> ChatReply {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return process_single_clause(trimmed, history, snap, armed_kill, dark, animations, lang);
+    }
+    let clauses = split_compound_clauses(trimmed);
+    if clauses.len() <= 1 {
+        return process_single_clause(trimmed, history, snap, armed_kill, dark, animations, lang);
+    }
+
+    let mut rolling_history = history.to_vec();
+    let mut replies = Vec::with_capacity(clauses.len());
+    for clause in &clauses {
+        let reply = process_single_clause(
+            clause,
+            &rolling_history,
+            snap,
+            armed_kill,
+            dark,
+            animations,
+            lang,
+        );
+        if reply.turn_ctx.is_some() || !reply.suggested_buttons.is_empty() {
+            rolling_history.push(OptiChatMessage {
+                sender: ChatSender::Opti,
+                text: String::new(),
+                executed_badge: None,
+                actions: reply.suggested_buttons.clone(),
+                turn_ctx: reply.turn_ctx.clone(),
+            });
+        }
+        replies.push(reply);
+    }
+    merge_chat_replies(replies)
+}
+
+fn process_single_clause(
     input: &str,
     history: &[OptiChatMessage],
     snap: &UiSnapshot,
@@ -2626,6 +4077,7 @@ pub fn process_chat_message(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -2659,6 +4111,7 @@ pub fn process_chat_message(
                     executed_badge: Some(first.label.clone()),
                     auto_actions: vec![first.action.clone()],
                     suggested_buttons: Vec::new(),
+        turn_ctx: None,
                 };
             }
             let negative = has_any(&norm, &["laisse tomber", "pas maintenant", "never mind"])
@@ -2675,9 +4128,15 @@ pub fn process_chat_message(
                     executed_badge: None,
                     auto_actions: Vec::new(),
                     suggested_buttons: Vec::new(),
+        turn_ctx: None,
                 };
             }
         }
+    }
+
+    // 0a-bis. Suivi anaphorique : "Retire Antigravity aussi", "Et OBS aussi", "Et pour CS2 ?"
+    if let Some(reply) = try_handle_context_followup(trimmed, &norm, &tokens, history, snap, lang) {
+        return reply;
     }
 
     // 0b. Capacités / aide ("tu peux faire quoi ?", "t'es une IA ?")
@@ -2710,6 +4169,7 @@ pub fn process_chat_message(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -2732,6 +4192,7 @@ pub fn process_chat_message(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -2753,6 +4214,7 @@ pub fn process_chat_message(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -2839,6 +4301,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Profil Doux appliqué", "Soft preset applied").to_string()),
                 auto_actions: vec![OptiAction::ApplyOptiPreset(OptiPreset::Soft)],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
 
@@ -2902,6 +4365,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "STK sûrs armés", "Safe STK armed").to_string()),
                 auto_actions: vec![OptiAction::ArmAllStkSafe],
                 suggested_buttons: btns,
+        turn_ctx: None,
             };
         }
 
@@ -2920,6 +4384,7 @@ pub fn process_chat_message(
                 tr(lang, "Tout restaurer", "Restore everything"),
                 OptiAction::RestoreGameMode,
             )],
+            turn_ctx: None,
         };
     }
 
@@ -2940,6 +4405,7 @@ pub fn process_chat_message(
             ),
             auto_actions: vec![OptiAction::OptimizeWithoutClosing],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -2976,6 +4442,7 @@ pub fn process_chat_message(
             }),
             auto_actions: vec![OptiAction::SetRamAntiStutter(enable)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -3004,6 +4471,7 @@ pub fn process_chat_message(
                     tr(lang, "Relancer en Admin", "Relaunch as Admin"),
                     OptiAction::RelaunchAdmin,
                 )],
+                turn_ctx: None,
             };
         }
         return ChatReply {
@@ -3024,6 +4492,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Purge RAM lancée", "RAM purge started").to_string()),
             auto_actions: vec![OptiAction::CleanRamNow],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -3087,6 +4556,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Optimisation VRAM lancée", "VRAM optimization started").to_string()),
             auto_actions: vec![OptiAction::OptimizeWithoutClosing],
             suggested_buttons: btns,
+        turn_ctx: None,
         };
     }
 
@@ -3126,6 +4596,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Restauration lancée", "Restore started").to_string()),
             auto_actions: vec![OptiAction::RestoreGameMode],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if (mentions_game_mode
@@ -3163,6 +4634,7 @@ pub fn process_chat_message(
                 executed_badge: None,
                 auto_actions: Vec::new(),
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         return ChatReply {
@@ -3175,6 +4647,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Mode Jeu activé", "Game Mode activated").to_string()),
             auto_actions: vec![OptiAction::ActivateGameMode],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -3187,6 +4660,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Thème clair", "Light theme").to_string()),
             auto_actions: vec![OptiAction::SetTheme(false)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["theme sombre", "mode sombre", "dark theme", "dark mode"]) {
@@ -3197,6 +4671,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Thème sombre", "Dark theme").to_string()),
             auto_actions: vec![OptiAction::SetTheme(true)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["en anglais", "langue anglaise", "switch to english", "english"])
@@ -3213,6 +4688,7 @@ pub fn process_chat_message(
             executed_badge: Some("Language: EN".to_string()),
             auto_actions: vec![OptiAction::SetLanguage(Lang::En)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["en francais", "langue francaise", "switch to french", "french"])
@@ -3229,6 +4705,7 @@ pub fn process_chat_message(
             executed_badge: Some("Langue : FR".to_string()),
             auto_actions: vec![OptiAction::SetLanguage(Lang::Fr)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if matches_any(
@@ -3248,6 +4725,7 @@ pub fn process_chat_message(
             executed_badge: Some(if off { "Autostart OFF" } else { "Autostart ON" }.to_string()),
             auto_actions: vec![OptiAction::SetStartWithWindows(!off)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if matches_any(
@@ -3267,6 +4745,7 @@ pub fn process_chat_message(
             executed_badge: Some(if off { "Auto-Opti OFF" } else { "Auto-Opti ON" }.to_string()),
             auto_actions: vec![OptiAction::SetAutoOptimizeOnGameStart(!off)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if matches_any(
@@ -3286,6 +4765,7 @@ pub fn process_chat_message(
             executed_badge: Some(if off { "Auto-tray OFF" } else { "Auto-tray ON" }.to_string()),
             auto_actions: vec![OptiAction::SetMinimizeToTray(!off)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["surveillance", "monitoring"]) {
@@ -3319,6 +4799,7 @@ pub fn process_chat_message(
             }),
             auto_actions: vec![OptiAction::SetWatching(!pause)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if matches_any(&norm, &tokens, &[], &["animation", "animations"])
@@ -3350,6 +4831,7 @@ pub fn process_chat_message(
             }),
             auto_actions: vec![OptiAction::SetOptiAnimations(!off)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -3371,6 +4853,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Profil Doux appliqué", "Soft preset applied").to_string()),
             auto_actions: vec![OptiAction::ApplyOptiPreset(OptiPreset::Soft)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if matches_any(
@@ -3390,6 +4873,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Profil Compétitif", "Competitive preset").to_string()),
             auto_actions: vec![OptiAction::ApplyOptiPreset(OptiPreset::Competitive)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if matches_any(
@@ -3418,6 +4902,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Profil Équilibré", "Balanced preset").to_string()),
             auto_actions: vec![OptiAction::ApplyOptiPreset(OptiPreset::Balanced)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -3429,6 +4914,7 @@ pub fn process_chat_message(
             executed_badge: Some("Routage → Split Route".to_string()),
             auto_actions: vec![OptiAction::SetRoutingMode(NetworkRoutingMode::SplitRoute)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["ethernet only", "ethernet uniquement", "eth only"]) {
@@ -3438,6 +4924,7 @@ pub fn process_chat_message(
             executed_badge: Some("Routage → Eth/USB".to_string()),
             auto_actions: vec![OptiAction::SetRoutingMode(NetworkRoutingMode::EthernetOnly)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["wifi only", "wifi uniquement"]) {
@@ -3447,6 +4934,7 @@ pub fn process_chat_message(
             executed_badge: Some("Routage → Wi-Fi".to_string()),
             auto_actions: vec![OptiAction::SetRoutingMode(NetworkRoutingMode::WifiOnly)],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["dns"]) {
@@ -3461,6 +4949,7 @@ pub fn process_chat_message(
                 executed_badge: Some(format!("DNS → {}", preset.label(lang))),
                 auto_actions: vec![OptiAction::SetDnsPreset(preset)],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if has_any(&norm, &["meilleur", "best", "rapide", "fastest"]) {
@@ -3479,6 +4968,7 @@ pub fn process_chat_message(
                             format!("DNS → {}", fastest.label(lang)),
                             OptiAction::SetDnsPreset(fastest),
                         )],
+                        turn_ctx: None,
                     };
                 }
             }
@@ -3493,6 +4983,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Test réseau lancé", "Network test started").to_string()),
                 auto_actions: vec![OptiAction::AnalyzeNetwork],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
     }
@@ -3528,6 +5019,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Réseau restauré", "Network restored").to_string()),
                 auto_actions: vec![OptiAction::RestoreNetwork],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if (is_optimize_or_clean_verb(&norm, &tokens)
@@ -3545,6 +5037,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Réseau optimisé", "Network optimized").to_string()),
                 auto_actions: vec![OptiAction::ApplyNetwork],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if matches_any(
@@ -3564,6 +5057,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Test réseau lancé", "Network test started").to_string()),
                 auto_actions: vec![OptiAction::AnalyzeNetwork],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         let mut net_parts = Vec::new();
@@ -3623,6 +5117,7 @@ pub fn process_chat_message(
                     tr(lang, "Relancer le test réseau", "Re-run network test"),
                     OptiAction::AnalyzeNetwork,
                 )],
+                turn_ctx: None,
             };
         }
         let text = if net_parts.is_empty() {
@@ -3649,6 +5144,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Test réseau lancé", "Network test started").to_string()),
             auto_actions: vec![OptiAction::AnalyzeNetwork],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -3685,6 +5181,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Preset Défaut", "Default preset").to_string()),
                 auto_actions: vec![OptiAction::ResetDiskPresetDefault],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if is_optimize_or_clean_verb(&norm, &tokens)
@@ -3705,6 +5202,7 @@ pub fn process_chat_message(
                         tr(lang, "Confirmer le nettoyage", "Confirm disk cleanup"),
                         OptiAction::CleanDiskNow,
                     )],
+                    turn_ctx: None,
                 };
             }
             let auto = if snap.disk_loaded {
@@ -3739,6 +5237,7 @@ pub fn process_chat_message(
                 ),
                 auto_actions: vec![auto],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         let auto = if snap.disk_loaded {
@@ -3757,167 +5256,23 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Analyse disque", "Disk scan").to_string()),
             auto_actions: vec![auto],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
-    // 5i. Retirer de la Whitelist (par jeu ou globale, avec vérification réelle)
+    // 5i. Retirer de la Whitelist (1 ou N applis, par jeu ou globale, avec vérification réelle)
     if (matches_any(&norm, &tokens, &[], &["retire", "retirer", "enleve", "enlever", "supprime", "supprimer", "remove"])
         && has_any(&norm, &["whitelist", "liste blanche"]))
         || matches_any(&norm, &tokens, &["ne protege plus"], &["deprotege", "unprotect"])
     {
         let target_game = extract_target_game(&norm, snap);
-        if let Some((proc_name, _)) = extract_target_app(&norm, snap, target_game.as_ref()) {
-            if let Some((game_exe, game_label)) = target_game {
-                let gnorm = safety::normalize_process_name(&game_exe);
-                let game_entry = snap
-                    .config
-                    .game_whitelists
-                    .iter()
-                    .find(|g| safety::normalize_process_name(&g.game) == gnorm);
-                if let Some(gw) = game_entry {
-                    if let Some(stored_proc) = resolve_stored_process(&proc_name, &gw.processes) {
-                        return ChatReply {
-                            mood: OptiMood::Happy,
-                            text: if en {
-                                format!("Done! Removed {stored_proc} from {game_label}'s whitelist.")
-                            } else {
-                                format!("C'est fait ! J'ai retiré {stored_proc} de la whitelist de {game_label}.")
-                            },
-                            executed_badge: Some(format!("Whitelist {game_label} − {stored_proc}")),
-                            auto_actions: vec![OptiAction::RemoveGameWhitelist {
-                                game: gw.game.clone(),
-                                process: stored_proc,
-                            }],
-                            suggested_buttons: Vec::new(),
-                        };
-                    }
-                }
-                if let Some(global_proc) =
-                    resolve_stored_process(&proc_name, &snap.config.whitelist_processes)
-                {
-                    return ChatReply {
-                        mood: OptiMood::Thinking,
-                        text: if en {
-                            format!("{global_proc} isn't in {game_label}'s whitelist, but it IS in your global Whitelist. Remove it globally instead?")
-                        } else {
-                            format!("{global_proc} n'est pas dans la whitelist de {game_label}, mais elle est dans ta Whitelist globale. Tu veux la retirer globalement ?")
-                        },
-                        executed_badge: None,
-                        auto_actions: Vec::new(),
-                        suggested_buttons: vec![OptiActionBtn::primary(
-                            if en {
-                                format!("Remove {global_proc} globally")
-                            } else {
-                                format!("Retirer {global_proc} de la Whitelist globale")
-                            },
-                            OptiAction::UnwhitelistApp(global_proc),
-                        )],
-                    };
-                }
-                let current = game_entry
-                    .filter(|g| !g.processes.is_empty())
-                    .map(|g| g.processes.join(", "));
-                let detail = if let Some(list) = current {
-                    if en {
-                        format!(" Current entries for {game_label}: {list}.")
-                    } else {
-                        format!(" Entrées actuelles pour {game_label} : {list}.")
-                    }
-                } else if en {
-                    format!(" ({game_label}'s whitelist is currently empty.)")
-                } else {
-                    format!(" (La whitelist de {game_label} est vide actuellement.)")
-                };
-                return ChatReply {
-                    mood: OptiMood::Thinking,
-                    text: if en {
-                        format!("I didn't find {proc_name} in {game_label}'s whitelist.{detail}")
-                    } else {
-                        format!("Je n'ai pas trouvé {proc_name} dans la whitelist de {game_label}.{detail}")
-                    },
-                    executed_badge: None,
-                    auto_actions: Vec::new(),
-                    suggested_buttons: Vec::new(),
-                };
-            }
-
-            // Suppression globale
-            if let Some(stored_proc) =
-                resolve_stored_process(&proc_name, &snap.config.whitelist_processes)
-            {
-                return ChatReply {
-                    mood: OptiMood::Happy,
-                    text: if en {
-                        format!("Removed {stored_proc} from the global Whitelist.")
-                    } else {
-                        format!("Je retire {stored_proc} de la Whitelist globale.")
-                    },
-                    executed_badge: Some(format!("Whitelist − {stored_proc}")),
-                    auto_actions: vec![OptiAction::UnwhitelistApp(stored_proc)],
-                    suggested_buttons: Vec::new(),
-                };
-            }
-            let mut found_in_games: Vec<(String, String, String)> = Vec::new();
-            for gw in &snap.config.game_whitelists {
-                if let Some(sp) = resolve_stored_process(&proc_name, &gw.processes) {
-                    found_in_games.push((
-                        gw.game.clone(),
-                        view_model::pretty_game_name(&gw.game),
-                        sp,
-                    ));
-                }
-            }
-            if !found_in_games.is_empty() {
-                let labels = found_in_games
-                    .iter()
-                    .map(|(_, l, _)| l.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let btns: Vec<OptiActionBtn> = found_in_games
-                    .into_iter()
-                    .take(3)
-                    .map(|(game, label, sp)| {
-                        OptiActionBtn::primary(
-                            if en {
-                                format!("Remove {sp} from {label}")
-                            } else {
-                                format!("Retirer {sp} de {label}")
-                            },
-                            OptiAction::RemoveGameWhitelist { game, process: sp },
-                        )
-                    })
-                    .collect();
-                return ChatReply {
-                    mood: OptiMood::Thinking,
-                    text: if en {
-                        format!(
-                            "{proc_name} isn't in the global Whitelist, but it IS whitelisted for: {labels}."
-                        )
-                    } else {
-                        format!(
-                            "{proc_name} n'est pas dans la Whitelist globale, mais elle est dans la whitelist de : {labels}."
-                        )
-                    },
-                    executed_badge: None,
-                    auto_actions: Vec::new(),
-                    suggested_buttons: btns,
-                };
-            }
-            return ChatReply {
-                mood: OptiMood::Thinking,
-                text: if en {
-                    format!("{proc_name} isn't in any whitelist right now.")
-                } else {
-                    format!("{proc_name} n'est présente dans aucune whitelist actuellement.")
-                },
-                executed_badge: None,
-                auto_actions: Vec::new(),
-                suggested_buttons: Vec::new(),
-            };
+        let apps = extract_target_apps(trimmed, &norm, snap, target_game.as_ref());
+        if !apps.is_empty() {
+            return handle_remove_whitelist(&apps, target_game, snap, lang);
         }
     }
 
-    // 5j. Protéger / Whitelister une app (global ou pour un jeu précis)
+    // 5j. Protéger / Whitelister une ou plusieurs apps (global ou pour un jeu précis)
     if matches_any(
         &norm,
         &tokens,
@@ -3949,37 +5304,13 @@ pub fn process_chat_message(
                     }),
                     auto_actions: vec![OptiAction::ProtectCompanionsForGame(game_exe)],
                     suggested_buttons: Vec::new(),
+                    turn_ctx: None,
                 };
             }
         }
-        if let Some((proc_name, _)) = extract_target_app(&norm, snap, target_game.as_ref()) {
-            if let Some((game_exe, game_label)) = target_game {
-                return ChatReply {
-                    mood: OptiMood::Proud,
-                    text: if en {
-                        format!("Added {proc_name} to {game_label}'s protected list — it will stay open while you play {game_label}.")
-                    } else {
-                        format!("J'ajoute {proc_name} à la whitelist de {game_label} : elle restera ouverte pendant tes parties !")
-                    },
-                    executed_badge: Some(format!("{proc_name} → {game_label}")),
-                    auto_actions: vec![OptiAction::AddGameWhitelist {
-                        game: game_exe,
-                        process: proc_name,
-                    }],
-                    suggested_buttons: Vec::new(),
-                };
-            }
-            return ChatReply {
-                mood: OptiMood::Proud,
-                text: if en {
-                    format!("Done! Added {proc_name} to the global Whitelist so it won't be closed for any game.")
-                } else {
-                    format!("C'est fait ! J'ajoute {proc_name} à la Whitelist globale : elle ne sera fermée pour aucun jeu.")
-                },
-                executed_badge: Some(format!("Whitelist + {proc_name}")),
-                auto_actions: vec![OptiAction::WhitelistApp(proc_name)],
-                suggested_buttons: Vec::new(),
-            };
+        let apps = extract_target_apps(trimmed, &norm, snap, target_game.as_ref());
+        if !apps.is_empty() {
+            return handle_add_whitelist(&apps, target_game, lang);
         }
         return ChatReply {
             mood: OptiMood::Happy,
@@ -3992,6 +5323,7 @@ pub fn process_chat_message(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+            turn_ctx: None,
         };
     }
 
@@ -4014,6 +5346,7 @@ pub fn process_chat_message(
                     executed_badge: Some(format!("Update → {}", info.display_version)),
                     auto_actions: vec![OptiAction::InstallUpdate],
                     suggested_buttons: Vec::new(),
+        turn_ctx: None,
                 };
             }
             return ChatReply {
@@ -4033,6 +5366,7 @@ pub fn process_chat_message(
                     },
                     OptiAction::InstallUpdate,
                 )],
+                turn_ctx: None,
             };
         }
         if let UpdateStatus::UpToDate { ref checked_version } = snap.update_status {
@@ -4046,6 +5380,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Vérification MAJ", "Checking updates").to_string()),
                 auto_actions: vec![OptiAction::CheckForUpdates],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         return ChatReply {
@@ -4059,6 +5394,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Vérification MAJ", "Checking updates").to_string()),
             auto_actions: vec![OptiAction::CheckForUpdates],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if matches_any(&norm, &tokens, &["dry run", "dry-run", "simule sans fermer", "simulation"], &[]) {
@@ -4073,6 +5409,7 @@ pub fn process_chat_message(
             executed_badge: Some("Dry-run".to_string()),
             auto_actions: vec![OptiAction::RunDryRun],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if matches_any(&norm, &tokens, &[], &["efface", "vide", "supprime", "clear", "delete"])
@@ -4092,6 +5429,7 @@ pub fn process_chat_message(
                 tr(lang, "Effacer l'historique", "Clear history"),
                 OptiAction::ClearSessionHistory,
             )],
+            turn_ctx: None,
         };
     }
     if has_any(&norm, &["config.json", "fichier config", "ouvre config", "open config"]) {
@@ -4101,6 +5439,7 @@ pub fn process_chat_message(
             executed_badge: Some("config.json".to_string()),
             auto_actions: vec![OptiAction::OpenConfigFile],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["copie les logs", "copier les logs", "copy logs", "copie le journal"]) {
@@ -4110,6 +5449,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Logs copiés", "Logs copied").to_string()),
             auto_actions: vec![OptiAction::CopyLogs],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -4128,6 +5468,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Scan jeux lancé", "Game scan started").to_string()),
             auto_actions: vec![OptiAction::ScanInstalledGames],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["plan alimentation", "power plan", "performances elevees", "high perf"]) {
@@ -4142,6 +5483,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Plan alim. basculé", "Power plan toggled").to_string()),
             auto_actions: vec![OptiAction::TogglePowerPlan],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["services", "service windows", "service inutile"])
@@ -4160,10 +5502,11 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Services sûrs armés", "Safe services armed").to_string()),
             auto_actions: vec![OptiAction::ArmRecommendedServices],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
-    // 5l-bis. Exclusions de relance automatique ("ne relance pas Chrome", "relance Chrome après le jeu")
+    // 5l-bis. Exclusions de relance automatique (1 ou N apps)
     if matches_any(
         &norm,
         &tokens,
@@ -4177,18 +5520,9 @@ pub fn process_chat_message(
         ],
         &[],
     ) {
-        if let Some((proc_name, _)) = extract_target_app(&norm, snap, None) {
-            return ChatReply {
-                mood: OptiMood::Happy,
-                text: if en {
-                    format!("{proc_name} won't be automatically relaunched after your gaming session.")
-                } else {
-                    format!("{proc_name} ne sera plus relancée automatiquement après tes sessions de jeu.")
-                },
-                executed_badge: Some(format!("No relaunch · {proc_name}")),
-                auto_actions: vec![OptiAction::AddRelaunchExclusion(proc_name)],
-                suggested_buttons: Vec::new(),
-            };
+        let apps = extract_target_apps(trimmed, &norm, snap, None);
+        if !apps.is_empty() {
+            return handle_relaunch_exclusions(&apps, true, snap, lang);
         }
     }
     if matches_any(
@@ -4205,35 +5539,13 @@ pub fn process_chat_message(
         &["relance", "relaunch"],
     ) && matches_any(&norm, &tokens, &[], &["retire", "enleve", "relance", "remove", "relaunch"])
     {
-        if let Some((proc_name, _)) = extract_target_app(&norm, snap, None) {
-            if let Some(stored) = resolve_stored_process(&proc_name, &snap.config.relaunch_exclusions) {
-                return ChatReply {
-                    mood: OptiMood::Happy,
-                    text: if en {
-                        format!("{stored} will be relaunched automatically after your games again.")
-                    } else {
-                        format!("{stored} sera de nouveau relancée automatiquement à la fin de tes jeux.")
-                    },
-                    executed_badge: Some(format!("Relaunch ON · {stored}")),
-                    auto_actions: vec![OptiAction::RemoveRelaunchExclusion(stored)],
-                    suggested_buttons: Vec::new(),
-                };
-            }
-            return ChatReply {
-                mood: OptiMood::Thinking,
-                text: if en {
-                    format!("{proc_name} isn't in your relaunch exclusions list.")
-                } else {
-                    format!("{proc_name} n'est pas dans ta liste d'exclusions de relance.")
-                },
-                executed_badge: None,
-                auto_actions: Vec::new(),
-                suggested_buttons: Vec::new(),
-            };
+        let apps = extract_target_apps(trimmed, &norm, snap, None);
+        if !apps.is_empty() {
+            return handle_relaunch_exclusions(&apps, false, snap, lang);
         }
     }
 
-    // 5m. Désarmer une appli précise (par jeu ou globale, avec vérification réelle)
+    // 5m. Désarmer une ou plusieurs applis (par jeu ou globales, avec vérification réelle)
     if matches_any(
         &norm,
         &tokens,
@@ -4243,124 +5555,13 @@ pub fn process_chat_message(
         && has_any(&norm, &["kill", "kills"]))
     {
         let target_game = extract_target_game(&norm, snap);
-        if let Some((proc_name, category)) = extract_target_app(&norm, snap, target_game.as_ref()) {
-            if let Some((game_exe, game_label)) = target_game {
-                let gnorm = safety::normalize_process_name(&game_exe);
-                if let Some(gp) = snap
-                    .config
-                    .game_profiles
-                    .iter()
-                    .find(|g| safety::normalize_process_name(&g.game) == gnorm)
-                {
-                    if let Some(stored) =
-                        resolve_stored_process(&proc_name, &gp.extra_kill_processes)
-                    {
-                        return ChatReply {
-                            mood: OptiMood::Happy,
-                            text: if en {
-                                format!("Removed {stored} from {game_label}'s extra kill rules.")
-                            } else {
-                                format!("J'ai retiré {stored} des fermetures spécifiques de {game_label}.")
-                            },
-                            executed_badge: Some(format!("Kill {game_label} − {stored}")),
-                            auto_actions: vec![OptiAction::RemoveGameKill {
-                                game: gp.game.clone(),
-                                process: stored,
-                            }],
-                            suggested_buttons: Vec::new(),
-                        };
-                    }
-                }
-                let armed_names: Vec<String> = snap
-                    .config
-                    .kill_processes
-                    .iter()
-                    .filter(|r| r.enabled)
-                    .map(|r| r.name.clone())
-                    .collect();
-                if let Some(global_proc) = resolve_stored_process(&proc_name, &armed_names) {
-                    return ChatReply {
-                        mood: OptiMood::Thinking,
-                        text: if en {
-                            format!("{global_proc} isn't in {game_label}'s extra kill list, but it IS armed globally. Disarm it everywhere?")
-                        } else {
-                            format!("{global_proc} n'est pas dans les kills spécifiques de {game_label}, mais elle est armée globalement. La désarmer partout ?")
-                        },
-                        executed_badge: None,
-                        auto_actions: Vec::new(),
-                        suggested_buttons: vec![OptiActionBtn::primary(
-                            if en {
-                                format!("Disarm {global_proc} globally")
-                            } else {
-                                format!("Désarmer {global_proc} globalement")
-                            },
-                            OptiAction::SetAppArmed {
-                                name: global_proc,
-                                category,
-                                armed: false,
-                            },
-                        )],
-                    };
-                }
-                return ChatReply {
-                    mood: OptiMood::Thinking,
-                    text: if en {
-                        format!("{proc_name} isn't in {game_label}'s kill rules right now.")
-                    } else {
-                        format!("{proc_name} n'est pas dans les règles de fermeture de {game_label} actuellement.")
-                    },
-                    executed_badge: None,
-                    auto_actions: Vec::new(),
-                    suggested_buttons: Vec::new(),
-                };
-            }
-
-            let armed_names: Vec<String> = snap
-                .config
-                .kill_processes
-                .iter()
-                .filter(|r| r.enabled)
-                .map(|r| r.name.clone())
-                .collect();
-            if let Some(stored) = resolve_stored_process(&proc_name, &armed_names) {
-                let stored_cat = snap
-                    .config
-                    .kill_processes
-                    .iter()
-                    .find(|r| r.name == stored)
-                    .map(|r| r.category)
-                    .unwrap_or(category);
-                return ChatReply {
-                    mood: OptiMood::Happy,
-                    text: if en {
-                        format!("Disarmed {stored} — it won't be paused during Game Mode anymore.")
-                    } else {
-                        format!("J'ai désarmé {stored} : elle ne sera plus fermée en Mode Jeu.")
-                    },
-                    executed_badge: Some(format!("Kill OFF · {stored}")),
-                    auto_actions: vec![OptiAction::SetAppArmed {
-                        name: stored,
-                        category: stored_cat,
-                        armed: false,
-                    }],
-                    suggested_buttons: Vec::new(),
-                };
-            }
-            return ChatReply {
-                mood: OptiMood::Thinking,
-                text: if en {
-                    format!("{proc_name} isn't currently armed (Kill ON).")
-                } else {
-                    format!("{proc_name} n'est pas armée actuellement (Kill ON).")
-                },
-                executed_badge: None,
-                auto_actions: Vec::new(),
-                suggested_buttons: Vec::new(),
-            };
+        let apps = extract_target_apps(trimmed, &norm, snap, target_game.as_ref());
+        if !apps.is_empty() {
+            return handle_disarm_apps(&apps, target_game, snap, lang);
         }
     }
 
-    // 5n. Armer une appli précise (par jeu ou globale, utilise SetAppArmed / AddGameKill)
+    // 5n. Armer une ou plusieurs applis (par jeu ou globales, utilise SetAppArmed / AddGameKill)
     if matches_any(
         &norm,
         &tokens,
@@ -4368,118 +5569,9 @@ pub fn process_chat_message(
         &["ferme", "fermer", "arme", "armer", "kill", "close", "arm", "tue", "tuer", "vire", "virer", "degage", "bute"],
     ) {
         let target_game = extract_target_game(&norm, snap);
-        if let Some((proc_name, category)) = extract_target_app(&norm, snap, target_game.as_ref()) {
-            if safety::is_process_denied(&proc_name) || safety::is_self_process(&proc_name) {
-                return ChatReply {
-                    mood: OptiMood::Alert,
-                    text: if en {
-                        format!("I can't arm {proc_name}: it's protected by the hardcoded Windows / anti-cheat / safety blocklist.")
-                    } else {
-                        format!("Impossible d'armer {proc_name} : ce processus est protégé par la liste de sécurité Windows / anti-cheat.")
-                    },
-                    executed_badge: None,
-                    auto_actions: Vec::new(),
-                    suggested_buttons: Vec::new(),
-                };
-            }
-            if let Some((game_exe, game_label)) = target_game {
-                if safety::is_in_game_companion_app(&proc_name) {
-                    return ChatReply {
-                        mood: OptiMood::Alert,
-                        text: if en {
-                            format!("{proc_name} is a gaming companion. Click below (or say \"yes\") only if you want to close it for {game_label}.")
-                        } else {
-                            format!("{proc_name} est un compagnon de jeu. Clique seulement (ou réponds « oui ») si tu veux le fermer pour {game_label}.")
-                        },
-                        executed_badge: None,
-                        auto_actions: Vec::new(),
-                        suggested_buttons: vec![OptiActionBtn::secondary(
-                            if en {
-                                format!("Close {proc_name} for {game_label}")
-                            } else {
-                                format!("Fermer {proc_name} pour {game_label}")
-                            },
-                            OptiAction::AddGameKill {
-                                game: game_exe,
-                                process: proc_name,
-                            },
-                        )],
-                    };
-                }
-                return ChatReply {
-                    mood: OptiMood::Proud,
-                    text: if en {
-                        format!("Added {proc_name} to {game_label}'s extra kill rules — it will close only when playing {game_label}.")
-                    } else {
-                        format!("J'ajoute {proc_name} aux fermetures spécifiques de {game_label} : elle se fermera uniquement sur ce jeu.")
-                    },
-                    executed_badge: Some(format!("Kill {game_label} + {proc_name}")),
-                    auto_actions: vec![OptiAction::AddGameKill {
-                        game: game_exe,
-                        process: proc_name,
-                    }],
-                    suggested_buttons: Vec::new(),
-                };
-            }
-            if safety::is_in_game_companion_app(&proc_name) {
-                return ChatReply {
-                    mood: OptiMood::Alert,
-                    text: if en {
-                        format!("{proc_name} is a gaming companion (chat/music/overlay). I never auto-close it — click below (or say \"yes\") only if you're sure.")
-                    } else {
-                        format!("{proc_name} est un compagnon de jeu (vocal/musique/overlay). Je ne le ferme jamais d'office — clique seulement (ou réponds « oui ») si tu es sûr.")
-                    },
-                    executed_badge: None,
-                    auto_actions: Vec::new(),
-                    suggested_buttons: vec![OptiActionBtn::secondary(
-                        if en {
-                            format!("Arm {proc_name} anyway")
-                        } else {
-                            format!("Armer {proc_name} quand même")
-                        },
-                        OptiAction::SetAppArmed {
-                            name: proc_name,
-                            category,
-                            armed: true,
-                        },
-                    )],
-                };
-            }
-            if is_app_armed(snap, &proc_name) {
-                return ChatReply {
-                    mood: OptiMood::Happy,
-                    text: if en {
-                        format!("{proc_name} is already armed (Kill ON) — it will close automatically during Game Mode.")
-                    } else {
-                        format!("{proc_name} est déjà armée (Kill ON) : elle se fermera automatiquement en Mode Jeu.")
-                    },
-                    executed_badge: None,
-                    auto_actions: Vec::new(),
-                    suggested_buttons: if !snap.active {
-                        vec![OptiActionBtn::primary(
-                            tr(lang, "Activer le Mode Jeu", "Enable Game Mode"),
-                            OptiAction::ActivateGameMode,
-                        )]
-                    } else {
-                        Vec::new()
-                    },
-                };
-            }
-            return ChatReply {
-                mood: OptiMood::Proud,
-                text: if en {
-                    format!("Got it! Armed {proc_name} to close during Game Mode and reopen automatically afterward.")
-                } else {
-                    format!("C'est fait ! J'ai armé {proc_name} : elle se fermera en Mode Jeu et se rouvrira automatiquement ensuite.")
-                },
-                executed_badge: Some(format!("Kill ON · {proc_name}")),
-                auto_actions: vec![OptiAction::SetAppArmed {
-                    name: proc_name,
-                    category,
-                    armed: true,
-                }],
-                suggested_buttons: Vec::new(),
-            };
+        let apps = extract_target_apps(trimmed, &norm, snap, target_game.as_ref());
+        if !apps.is_empty() {
+            return handle_arm_apps(&apps, target_game, snap, lang);
         }
     }
 
@@ -4496,6 +5588,7 @@ pub fn process_chat_message(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["game dvr", "dvr", "xbox game bar"])
@@ -4508,6 +5601,7 @@ pub fn process_chat_message(
             executed_badge: Some("Fix · game_dvr".to_string()),
             auto_actions: vec![OptiAction::ApplyGamerFix("game_dvr".to_string())],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_any(&norm, &["souris", "mouse accel", "acceleration souris"])
@@ -4524,6 +5618,7 @@ pub fn process_chat_message(
             executed_badge: Some("Fix · mouse_accel".to_string()),
             auto_actions: vec![OptiAction::ApplyGamerFix("mouse_accel".to_string())],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     // 5o-bis. Optimisation Windows / réglages système
@@ -4559,6 +5654,7 @@ pub fn process_chat_message(
                         },
                         OptiAction::ApplyGamerFix(first_fix.id.to_string()),
                     )],
+                    turn_ctx: None,
                 };
             }
         }
@@ -4573,6 +5669,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Diagnostic lancé", "Scan started").to_string()),
             auto_actions: vec![OptiAction::RunGamerDiagnostics],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -4589,6 +5686,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Restauration", "Restore").to_string()),
             auto_actions: vec![OptiAction::RestoreGameMode],
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -4628,6 +5726,7 @@ pub fn process_chat_message(
                 executed_badge: Some(format!("→ {lbl}")),
                 auto_actions: vec![OptiAction::Goto(tab, sa, sc, ss)],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
     }
@@ -4716,6 +5815,7 @@ pub fn process_chat_message(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: btns,
+        turn_ctx: None,
         };
     }
 
@@ -4764,6 +5864,7 @@ pub fn process_chat_message(
                 } else {
                     Vec::new()
                 },
+                turn_ctx: None,
             };
         }
     }
@@ -4845,6 +5946,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Nettoyage PC lancé", "PC cleanup started").to_string()),
                 auto_actions: auto,
                 suggested_buttons: btns,
+        turn_ctx: None,
             };
         }
 
@@ -4898,6 +6000,7 @@ pub fn process_chat_message(
             executed_badge: Some(tr(lang, "Optimisation PC lancée", "PC optimization started").to_string()),
             auto_actions: vec![OptiAction::OptimizeWithoutClosing],
             suggested_buttons: btns,
+        turn_ctx: None,
         };
     }
 
@@ -4937,6 +6040,7 @@ pub fn process_chat_message(
                 executed_badge: None,
                 auto_actions: Vec::new(),
                 suggested_buttons: btns,
+        turn_ctx: None,
             };
         }
         if has_word(&tokens, &["vram", "gpu"]) {
@@ -4955,6 +6059,7 @@ pub fn process_chat_message(
                 executed_badge: None,
                 auto_actions: Vec::new(),
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if has_word(&tokens, &["cpu", "proc", "processeur"]) {
@@ -4968,6 +6073,7 @@ pub fn process_chat_message(
                 executed_badge: None,
                 auto_actions: Vec::new(),
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if has_word(&tokens, &["doux", "soft"]) {
@@ -4977,6 +6083,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Profil Doux", "Soft preset").to_string()),
                 auto_actions: vec![OptiAction::ApplyOptiPreset(OptiPreset::Soft)],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if has_word(&tokens, &["equilibre", "balanced"]) {
@@ -4986,6 +6093,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Profil Équilibré", "Balanced preset").to_string()),
                 auto_actions: vec![OptiAction::ApplyOptiPreset(OptiPreset::Balanced)],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if has_word(&tokens, &["competitif", "competitive"]) {
@@ -4995,6 +6103,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Profil Compétitif", "Competitive preset").to_string()),
                 auto_actions: vec![OptiAction::ApplyOptiPreset(OptiPreset::Competitive)],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if has_word(&tokens, &["clair", "light"]) {
@@ -5004,6 +6113,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Thème clair", "Light theme").to_string()),
                 auto_actions: vec![OptiAction::SetTheme(false)],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if has_word(&tokens, &["sombre", "dark"]) {
@@ -5013,6 +6123,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Thème sombre", "Dark theme").to_string()),
                 auto_actions: vec![OptiAction::SetTheme(true)],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if has_word(&tokens, &["anglais", "english"]) {
@@ -5022,6 +6133,7 @@ pub fn process_chat_message(
                 executed_badge: Some("Language: EN".to_string()),
                 auto_actions: vec![OptiAction::SetLanguage(Lang::En)],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if has_word(&tokens, &["francais", "french"]) {
@@ -5031,6 +6143,7 @@ pub fn process_chat_message(
                 executed_badge: Some("Langue : FR".to_string()),
                 auto_actions: vec![OptiAction::SetLanguage(Lang::Fr)],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if has_word(&tokens, &["logs", "journal"]) {
@@ -5040,6 +6153,7 @@ pub fn process_chat_message(
                 executed_badge: Some(tr(lang, "Logs copiés", "Logs copied").to_string()),
                 auto_actions: vec![OptiAction::CopyLogs],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
         if has_word(&tokens, &["configuration"]) {
@@ -5049,6 +6163,7 @@ pub fn process_chat_message(
                 executed_badge: Some("config.json".to_string()),
                 auto_actions: vec![OptiAction::OpenConfigFile],
                 suggested_buttons: Vec::new(),
+        turn_ctx: None,
             };
         }
     }
@@ -5083,6 +6198,7 @@ pub fn process_chat_message(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -5099,6 +6215,7 @@ pub fn process_chat_message(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
     if has_word(&tokens, &["merci", "thanks", "thank", "top", "super", "genial", "parfait", "cool", "nice", "nickel"]) {
@@ -5108,6 +6225,7 @@ pub fn process_chat_message(
             executed_badge: None,
             auto_actions: Vec::new(),
             suggested_buttons: Vec::new(),
+        turn_ctx: None,
         };
     }
 
@@ -5123,6 +6241,7 @@ pub fn process_chat_message(
         executed_badge: None,
         auto_actions: Vec::new(),
         suggested_buttons: Vec::new(),
+        turn_ctx: None,
     }
 }
 
@@ -5454,6 +6573,7 @@ mod tests {
             text: first.text,
             executed_badge: None,
             actions: first.suggested_buttons,
+            turn_ctx: first.turn_ctx,
         }];
 
         let yes = process_chat_message("vas-y", &history, &snap, 2, true, true, Lang::Fr);
@@ -5829,5 +6949,217 @@ mod tests {
             process_chat_message("competitif", &[], &snap, 1, true, true, Lang::Fr).auto_actions.as_slice(),
             [OptiAction::ApplyOptiPreset(OptiPreset::Competitive)]
         ));
+    }
+
+    #[test]
+    fn chat_handles_followups_multi_items_and_compound_actions() {
+        use crate::config::GameWhitelist;
+
+        let mut snap = mock_snap_with_apps(true);
+        let mut cfg = (*snap.config).clone();
+        cfg.game_whitelists.push(GameWhitelist {
+            game: "VALORANT-Win64-Shipping.exe".to_string(),
+            processes: vec!["FreeCode.exe".to_string(), "Antigravity.exe".to_string()],
+        });
+        snap.config = Arc::new(cfg);
+
+        // 1. Suivi anaphorique exact de la capture utilisateur
+        let turn1 = process_chat_message(
+            "Retire Freecode de la whitelist valorant",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(matches!(
+            turn1.auto_actions.as_slice(),
+            [OptiAction::RemoveGameWhitelist { game, process }]
+                if game == "VALORANT-Win64-Shipping.exe" && process == "FreeCode.exe"
+        ));
+        assert!(turn1.turn_ctx.is_some());
+
+        let hist = vec![OptiChatMessage {
+            sender: ChatSender::Opti,
+            text: turn1.text,
+            executed_badge: turn1.executed_badge,
+            actions: turn1.suggested_buttons,
+            turn_ctx: turn1.turn_ctx,
+        }];
+
+        let turn2 = process_chat_message(
+            "Retire Antigravity aussi",
+            &hist,
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(
+            matches!(
+                turn2.auto_actions.as_slice(),
+                [OptiAction::RemoveGameWhitelist { game, process }]
+                    if game == "VALORANT-Win64-Shipping.exe" && process == "Antigravity.exe"
+            ),
+            "Unexpected turn2: {:?}",
+            turn2.auto_actions
+        );
+
+        // Inversion de verbe dans un suivi ("Ajoute Chrome aussi")
+        let turn3 = process_chat_message(
+            "Ajoute Chrome aussi",
+            &hist,
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(matches!(
+            turn3.auto_actions.as_slice(),
+            [OptiAction::AddGameWhitelist { game, process }]
+                if game == "VALORANT-Win64-Shipping.exe" && process == "chrome.exe"
+        ));
+
+        // 2. Multi-éléments dans une même demande
+        let multi_rm = process_chat_message(
+            "Retire Freecode, Antigravity et OBS de la whitelist valorant",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert_eq!(multi_rm.auto_actions.len(), 2);
+        assert!(multi_rm.auto_actions.contains(&OptiAction::RemoveGameWhitelist {
+            game: "VALORANT-Win64-Shipping.exe".to_string(),
+            process: "FreeCode.exe".to_string(),
+        }));
+        assert!(multi_rm.auto_actions.contains(&OptiAction::RemoveGameWhitelist {
+            game: "VALORANT-Win64-Shipping.exe".to_string(),
+            process: "Antigravity.exe".to_string(),
+        }));
+        assert!(multi_rm.text.contains("obs64.exe"));
+
+        let multi_add = process_chat_message(
+            "Ajoute Discord, Spotify et OBS à la whitelist",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert_eq!(multi_add.auto_actions.len(), 3);
+        assert!(multi_add.auto_actions.contains(&OptiAction::WhitelistApp("Discord.exe".to_string())));
+        assert!(multi_add.auto_actions.contains(&OptiAction::WhitelistApp("Spotify.exe".to_string())));
+        assert!(multi_add.auto_actions.contains(&OptiAction::WhitelistApp("obs64.exe".to_string())));
+
+        let multi_game_add = process_chat_message(
+            "Protège Chrome, VS Code et OBS pour Valorant",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert_eq!(multi_game_add.auto_actions.len(), 3);
+
+        let multi_arm = process_chat_message(
+            "Ferme Chrome, VS Code et Discord",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(matches!(
+            multi_arm.auto_actions.as_slice(),
+            [OptiAction::SetAppArmed { name, armed: true, .. }] if name == "Code.exe"
+        ));
+        assert!(multi_arm
+            .suggested_buttons
+            .iter()
+            .any(|b| matches!(&b.action, OptiAction::SetAppArmed { name, armed: true, .. } if name == "Discord.exe")));
+
+        // 3. Actions composées (phrases multiples)
+        let comp1 = process_chat_message(
+            "Optimise ma ram et nettoie le disque",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(comp1.auto_actions.contains(&OptiAction::CleanRamNow));
+        assert!(comp1
+            .suggested_buttons
+            .iter()
+            .any(|b| matches!(b.action, OptiAction::CleanDiskNow)));
+
+        let comp2 = process_chat_message(
+            "Nettoie ma RAM et mon disque",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert!(comp2.auto_actions.contains(&OptiAction::CleanRamNow));
+        assert!(comp2
+            .suggested_buttons
+            .iter()
+            .any(|b| matches!(b.action, OptiAction::CleanDiskNow)));
+
+        let comp3 = process_chat_message(
+            "Passe le DNS sur Cloudflare, active le mode jeu et coupe les services inutiles",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert_eq!(
+            comp3.auto_actions,
+            vec![
+                OptiAction::SetDnsPreset(DnsPreset::Cloudflare),
+                OptiAction::ActivateGameMode,
+                OptiAction::ArmRecommendedServices,
+            ]
+        );
+
+        let comp4 = process_chat_message(
+            "Ajoute Discord, Spotify et OBS à la whitelist et active le mode jeu",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert_eq!(comp4.auto_actions.len(), 4);
+        assert!(comp4.auto_actions.contains(&OptiAction::ActivateGameMode));
+
+        let comp5 = process_chat_message(
+            "Passe en thème clair et mets en anglais",
+            &[],
+            &snap,
+            1,
+            true,
+            true,
+            Lang::Fr,
+        );
+        assert_eq!(
+            comp5.auto_actions,
+            vec![OptiAction::SetTheme(false), OptiAction::SetLanguage(Lang::En)]
+        );
     }
 }

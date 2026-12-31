@@ -159,7 +159,7 @@ impl OptiAnimState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OptiAction {
     OpenHub(OptiHubTab),
     OpenOnboarding(usize),
